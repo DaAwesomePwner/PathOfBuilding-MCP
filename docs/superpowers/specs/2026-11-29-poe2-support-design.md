@@ -114,14 +114,19 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
 - **Active game.** Explicit `game` → the active game → `poe1`. The game of a
   call is resolved **once, at call entry**, before the call waits for any gate
   or lock, and never changes during the call. The active game is set by a
-  successful `load_build` / `new_build` / `reset_build`, and by any successful
-  call that changes a build (every tool without `readOnlyHint`, e.g.
-  `allocate_nodes`, `undo_last_change`) that was given an explicit `game`; an
-  explicit `game` on a read-only call does not change it. So after
+  successful `load_build` / `new_build` / `reset_build`, and, **at call entry**
+  (as soon as the call is accepted, whatever its outcome: success,
+  `unchanged`, a user error, or a failure after the change was applied and
+  journaled), by any call to a tool that can change a build (every tool
+  without `readOnlyHint`, e.g. `allocate_nodes`, `apply_changes`,
+  `undo_last_change`) that was given an explicit `game`; an explicit `game` on
+  a read-only call does not change it. So after
   `allocate_nodes({game:'poe1'})`, a bare `undo_last_change()` undoes the
   PoE1 change. Replies of `load_build`, `new_build`, `reset_build`,
   `undo_last_change`, `export_build` and every build-changing tool carry
-  `game`. A game-only tool whose resolved
+  `game`. When the resolved game's engine is unconfigured and the other
+  game's is configured, the not-configured error also names the other game
+  (e.g. "pass game: 'poe2'"). A game-only tool whose resolved
   game it does not support returns a `UserError` ("`<tool>` is PoE1 only; the
   active build is PoE2 — pass game: 'poe1' to use the PoE1 engine's build").
   Plain tools: `configure_pob_path` (`game` optional, default: detected from
@@ -176,7 +181,9 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
   but none in set 1 loses them on save, and they come back as main-tree nodes.
   The bridge's `exportXML` (used by `export_build`, engine-swap carry and the
   compare / sample snapshots) adds the missing `WeaponSetN` elements to each
-  spec from the spec state; PoB files are never patched. A round-trip test
+  spec from the spec state, taking the node ids from `allocNodes` and each
+  node's `allocMode` exactly as PoB's own `Save` does; PoB files are never
+  patched. A round-trip test
   covers it.
 - **Tree state** carries per-node `allocMode` (weapon set), `hashOverrides`
   (attribute choices) and excludes item-granted passives; capture, restore,
