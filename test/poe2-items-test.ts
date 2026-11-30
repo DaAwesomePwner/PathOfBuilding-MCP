@@ -317,10 +317,6 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(cap.test(ringSwap.note ?? ''), `ring swap over the cap is noted: ${ringSwap.note}`);
   assertSameStats('ring what-if over the cap vs swap_item', ring.results[0].stats as Stats, await committedStats(session), STATS);
   await session.undoLastChange();
-  // Commits whose command carries no note of its own (set_config, the tree edits) get it too.
-  const configured = await session.setConfigWithUndo({ usePowerCharges: true });
-  assert(cap.test(configured.note ?? ''), `set_config over the cap is noted: ${configured.note}`);
-  await session.undoLastChange();
   // apply_changes notes it too.
   await session.undoLastChange();
   const applied = await session.applyChanges({ flasks: [{ slot: 'Charm 3', active: true }] });
@@ -345,6 +341,14 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   await session.undoLastChange();
   await session.undoLastChange();
   assertSameState('undo to the fixture', await state(session, bridge), base);
+  // Commits whose command carries no note of its own (set_config, the tree edits) get it too. Last: setting a
+  // config key the build has no entry for and undoing it need not keep the config tables' pairs() order.
+  await session.swapItemWithDiff('Charm 2', RUBY_CHARM);
+  await session.swapItemWithDiff('Charm 3', SAPPHIRE_CHARM);
+  await session.setFlaskActive('Charm 2', true);
+  await session.setFlaskActive('Charm 3', true);
+  const configured = await session.setConfigWithUndo({ usePowerCharges: true });
+  assert(cap.test(configured.note ?? ''), `set_config over the cap is noted: ${configured.note}`);
   log('  ok');
 }
 
