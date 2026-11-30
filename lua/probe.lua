@@ -627,6 +627,8 @@ return function(ctx)
 							gem.grantedEffect = nil
 							gem.enabled = true
 							gem.new = nil
+							-- PoE2: a kept level the new gem lacks becomes its natural maximum.
+							if ch.level == nil then ctx.gameCompat.keptGemLevel(gem, gemData) end
 						end
 						if ch.name == nil and gem.gemData then ctx.gameCompat.checkGemLevel(gem.gemData, ch.level, label) end
 						if ch.level ~= nil then gem.level = ch.level end
@@ -891,12 +893,12 @@ return function(ctx)
 		for nodeId, effectId in pairs(build.spec.masterySelections or { }) do masteries[#masteries + 1] = nodeId .. "=" .. tostring(effectId) end
 		table.sort(masteries)
 		add("masteries", table.concat(masteries, ","))
-		-- PoB-PoE2 only (PoB has no node allocMode): every node's weapon set
-		-- (allocated or not: path finding reads both) and the attribute
-		-- choices (hash overrides) by name.
+		-- PoB-PoE2 only (PoB has no node allocMode): the allocated nodes'
+		-- weapon sets and the attribute choices (hash overrides) by name.
 		if build.spec.allocMode ~= nil then
 			local modes = { }
-			for nodeId, node in pairs(build.spec.nodes) do
+			for nodeId, allocated in pairs(build.spec.allocNodes) do
+				local node = build.spec.nodes[nodeId] or allocated
 				if node.allocMode ~= nil and node.allocMode ~= 0 then modes[#modes + 1] = nodeId .. "=" .. tostring(node.allocMode) end
 			end
 			table.sort(modes)

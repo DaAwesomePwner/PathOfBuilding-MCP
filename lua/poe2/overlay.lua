@@ -10,6 +10,9 @@
 --     Dexterity or Intelligence), rebuilt by name as
 --     PassiveSpec:SwitchAttributeNode builds them.
 --   gameCompat.refusePoE1Only: PoE1-only features (masteries) are user errors.
+--   gameCompat.classInternalIds / prepareSpecUndo / convertReport: tree
+--     conversion keeps the class and ascendancy by internal id, reports one the
+--     new tree lacks, and names dropped attribute choices as such.
 --   gameCompat.specClassAttrs: a blank build's <Spec> names its class and
 --     ascendancy by PoB-PoE2's internal ids, so PassiveSpec:Load never applies
 --     its legacy class id map (trees 0_1 to 0_3).
@@ -17,7 +20,9 @@
 --   gameCompat.finishNewGem / checkGemLevel: new gems start at the gem's
 --     natural maximum level (PoB-PoE2's default gem level setting), not
 --     corrupted; a level the gem does not have is refused instead of being
---     clamped by calcLib.validateGemLevel.
+--     clamped by calcLib.validateGemLevel; a gem replaced by another that
+--     lacks its level (setGem / probe `set` without a level) gets the new
+--     gem's natural maximum, reported as `levelChanged` by setGem.
 --   gameCompat.saveDB: PoB-PoE2's PassiveSpec:Save writes <WeaponSetN> only
 --     while `#weaponSets > 0`, so a tree with weapon set 2 nodes and none in
 --     set 1 loses their set on save. The missing elements are added, from
@@ -58,6 +63,51 @@ return function(ctx)
 		return nil
 	end
 
+	-- Tree conversion. Ascendancy numbers move between PoB-PoE2 tree versions
+	-- (Monk 0_4 [Invoker, Acolyte] vs 0_5 [Martial Artist, Invoker, Acolyte]),
+	-- so a state captured on another version is handed to RestoreUndoState
+	-- with its own version and its internal ids, which makes PoB-PoE2 remap the
+	-- class and ascendancy (PassiveSpec:RestoreUndoState), as its own
+	-- TreeTab:ConvertToVersion does.
+	function gameCompat.classInternalIds(spec)
+		local class = spec.tree and spec.tree.classes and spec.tree.classes[spec.curClassId]
+		if not (class and class.integerId ~= nil) then return nil end
+		local ascendancy = spec.curAscendClassId and class.classes and class.classes[spec.curAscendClassId]
+		return { class = class.integerId, ascendancy = ascendancy and ascendancy.internalId or "" }
+	end
+
+	function gameCompat.prepareSpecUndo(undo, state, version)
+		local ids = state.classInternalIds
+		if ids and state.treeVersion and state.treeVersion ~= version then
+			undo.treeVersion = state.treeVersion
+			undo.classInternalId = ids.class
+			undo.ascendancyInternalId = ids.ascendancy
+		end
+	end
+
+	-- PoE2 names: hash overrides are attribute choices, not tattoos; a class
+	-- or ascendancy the new tree does not have (PoB-PoE2 falls back to the
+	-- class's no-ascendancy) is reported instead of switching silently.
+	function gameCompat.convertReport(result, oldSpec, newSpec)
+		result.droppedAttributeChoiceCount = result.droppedTattooCount
+		result.droppedAttributeChoices = result.droppedTattoos
+		result.droppedAttributeChoicesOmitted = result.droppedTattoosOmitted
+		result.droppedTattooCount, result.droppedTattoos, result.droppedTattoosOmitted = nil, nil, nil
+		local before = gameCompat.classInternalIds(oldSpec) or { }
+		local after = gameCompat.classInternalIds(newSpec) or { }
+		if before.class ~= after.class then
+			result.classChanged = { from = oldSpec.curClassName, to = newSpec.curClassName }
+		end
+		if before.ascendancy ~= after.ascendancy then
+			result.ascendancyChanged = {
+				from = oldSpec.curAscendClassName,
+				to = newSpec.curAscendClassName,
+				reason = "tree " .. tostring(newSpec.treeVersion) .. " has no ascendancy with Path of Building's id "
+					.. tostring(before.ascendancy) .. " (" .. tostring(oldSpec.curAscendClassName) .. ")",
+			}
+		end
+	end
+
 	-- ------------------------------------------------------------------
 	-- New builds
 	-- ------------------------------------------------------------------
@@ -94,6 +144,17 @@ return function(ctx)
 		userError(string.format("%s: %s has no level %s in Path of Building%s", tostring(label),
 			tostring(gemData.name or "this gem"), tostring(level),
 			max > 0 and (" (levels 1 to " .. max .. "; its natural maximum is " .. tostring(gemData.naturalMaxLevel or max) .. ")") or ""))
+	end
+
+	function gameCompat.keptGemLevel(gem, gemData)
+		local levels = gemData and gemData.grantedEffect and gemData.grantedEffect.levels
+		if type(levels) ~= "table" or gem.level == nil or levels[gem.level] ~= nil then return nil end
+		local to = gemData.naturalMaxLevel
+		if levels[to] == nil then to = #levels end
+		if levels[to] == nil then return nil end
+		local from = gem.level
+		gem.level = to
+		return { from = from, to = to }
 	end
 
 	function gameCompat.finishNewGem(gem, gemData, level, label)

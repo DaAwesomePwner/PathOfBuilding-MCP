@@ -1468,9 +1468,21 @@ export class BuildSession {
           droppedMasteryCount: raw.droppedMasteryCount ?? 0,
           droppedMasteries: list(raw.droppedMasteries),
           droppedMasteriesOmitted: raw.droppedMasteriesOmitted ?? 0,
-          droppedTattooCount: raw.droppedTattooCount ?? 0,
-          droppedTattoos: list(raw.droppedTattoos),
-          droppedTattoosOmitted: raw.droppedTattoosOmitted ?? 0,
+          // PoE2: hash overrides are attribute choices; a class or ascendancy
+          // the new tree lacks is reported (PoE1 output is unchanged).
+          ...(raw.droppedAttributeChoiceCount !== undefined
+            ? {
+                droppedAttributeChoiceCount: raw.droppedAttributeChoiceCount,
+                droppedAttributeChoices: list(raw.droppedAttributeChoices),
+                droppedAttributeChoicesOmitted: raw.droppedAttributeChoicesOmitted ?? 0,
+              }
+            : {
+                droppedTattooCount: raw.droppedTattooCount ?? 0,
+                droppedTattoos: list(raw.droppedTattoos),
+                droppedTattoosOmitted: raw.droppedTattoosOmitted ?? 0,
+              }),
+          ...(raw.classChanged ? { classChanged: raw.classChanged } : {}),
+          ...(raw.ascendancyChanged ? { ascendancyChanged: raw.ascendancyChanged } : {}),
           before,
           after,
           diff: computeDiff(before, after),
@@ -3638,6 +3650,11 @@ interface RawTreeConversion {
   droppedTattooCount?: number;
   droppedTattoos?: Array<{ nodeId: number; name: string }>;
   droppedTattoosOmitted?: number;
+  droppedAttributeChoiceCount?: number;
+  droppedAttributeChoices?: Array<{ nodeId: number; name: string }>;
+  droppedAttributeChoicesOmitted?: number;
+  classChanged?: { from?: string; to?: string };
+  ascendancyChanged?: { from?: string; to?: string; reason?: string };
 }
 
 export type TreeConversionResult =
@@ -3659,9 +3676,17 @@ export type TreeConversionResult =
       droppedMasteryCount: number;
       droppedMasteries: DroppedMastery[];
       droppedMasteriesOmitted: number;
-      droppedTattooCount: number;
-      droppedTattoos: Array<{ nodeId: number; name: string }>;
-      droppedTattoosOmitted: number;
+      /** PoE1 (tattoos). */
+      droppedTattooCount?: number;
+      droppedTattoos?: Array<{ nodeId: number; name: string }>;
+      droppedTattoosOmitted?: number;
+      /** PoE2 (attribute node choices the new tree cannot keep). */
+      droppedAttributeChoiceCount?: number;
+      droppedAttributeChoices?: Array<{ nodeId: number; name: string }>;
+      droppedAttributeChoicesOmitted?: number;
+      /** PoE2: the new tree lacks the class / ascendancy (PoB fell back to another). */
+      classChanged?: { from?: string; to?: string };
+      ascendancyChanged?: { from?: string; to?: string; reason?: string };
       before: Stats;
       after: Stats;
       diff: StatDiff;

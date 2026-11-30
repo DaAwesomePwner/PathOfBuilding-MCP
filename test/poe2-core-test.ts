@@ -37,7 +37,12 @@
 //      allocating it and recalculating; the build is unchanged afterwards.
 //  11. Masteries are refused as PoE1 only.
 //  12. convert_tree_to_latest from a 0_3 tree keeps the class and the attribute
-//      choices (by name); undo gives the 0_3 tree back exactly.
+//      choices (by name, reported as droppedAttributeChoices when lost); undo
+//      gives the 0_3 tree back exactly.
+//  13. Conversion keeps the ascendancy by PoB-PoE2's internal id where its
+//      number moved (0_4 Invoker, 0_4 Ritualist, 0_1 Witchhunter to 0_5).
+//  14. setGem without a level: a kept level the new gem lacks becomes its
+//      natural maximum (reported); the probe's `set` does the same.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { BuildSession } from '../src/build-session.js';
@@ -401,6 +406,8 @@ async function test12ConvertTree(bridge: LuaBridge): Promise<void> {
   const baseStats = await session.getStats();
   const res = await session.convertTreeToLatest();
   assert(res.converted === true && res.fromVersion === '0_3', `conversion: ${JSON.stringify(res)}`);
+  assert(res.droppedAttributeChoiceCount !== undefined && res.droppedTattooCount === undefined, `PoE2 report keys: ${JSON.stringify(res)}`);
+  assert(!res.ascendancyChanged && !res.classChanged, `no class change reported: ${JSON.stringify(res)}`);
   const info = await session.getBuildInfo();
   assert(info.class === 'Witch' && info.treeVersion === res.toVersion, `after conversion: ${JSON.stringify(info)}`);
   const after = await specState(bridge);
@@ -411,6 +418,53 @@ async function test12ConvertTree(bridge: LuaBridge): Promise<void> {
   const undone = await specState(bridge);
   assert(JSON.stringify(undone) === JSON.stringify(before), `undo of the conversion: ${JSON.stringify(undone)} vs ${JSON.stringify(before)}`);
   assertSameStats('undo of the conversion', await session.getStats(), baseStats);
+  log('  ok');
+}
+
+async function test13ConvertAscendancy(bridge: LuaBridge): Promise<void> {
+  log('Test 13: conversion keeps the ascendancy when its number moves between tree versions');
+  const session = new BuildSession(bridge);
+  // Ascendancy numbers: Monk 0_4 [Invoker, Acolyte] vs 0_5 [Martial Artist, Invoker, Acolyte];
+  // Huntress 0_4 [Amazon, Ritualist] vs 0_5 [Amazon, Spirit Walker, Ritualist];
+  // Mercenary 0_1 [Witchhunter, Gemling] vs 0_5 [Tactician, Witchhunter, Gemling].
+  const cases = [
+    { className: 'Monk', ascendancy: 'Invoker', treeVersion: '0_4' },
+    { className: 'Huntress', ascendancy: 'Ritualist', treeVersion: '0_4' },
+    { className: 'Mercenary', ascendancy: 'Witchhunter', treeVersion: '0_1' },
+  ];
+  for (const c of cases) {
+    const info = await session.newBuild({ ...c, level: 40 });
+    assert(info.ascendancy === c.ascendancy && info.treeVersion === c.treeVersion, `new_build ${JSON.stringify(c)}: ${JSON.stringify(info)}`);
+    const before = await specState(bridge);
+    const res = await session.convertTreeToLatest();
+    assert(res.converted === true, `${c.ascendancy}: not converted`);
+    assert(!res.ascendancyChanged && !res.classChanged, `${c.ascendancy}: ${JSON.stringify(res)}`);
+    const after = await session.getBuildInfo();
+    assert(after.class === c.className && after.ascendancy === c.ascendancy, `${c.ascendancy} on ${res.toVersion}: ${JSON.stringify(after)}`);
+    assert(res.lostNodeCount === 0, `${c.ascendancy}: lost nodes ${JSON.stringify(res.lostNodes)}`);
+    await session.undoLastChange();
+    assert(JSON.stringify(await specState(bridge)) === JSON.stringify(before), `${c.ascendancy}: undo of the conversion`);
+    assert((await session.getBuildInfo()).ascendancy === c.ascendancy, `${c.ascendancy}: ascendancy after undo`);
+  }
+  log('  ok');
+}
+
+async function test14KeptGemLevel(bridge: LuaBridge): Promise<void> {
+  log('Test 14: a replaced gem keeps its level only when the new gem has it');
+  const session = await primedSession(bridge);
+  const base = await state(session, bridge);
+  const snap = await session.snapshotSkills();
+  // Lightning Arrow (level 20) replaced by Pierce II, which has level 1 only.
+  const r = await bridge.send<{ levelChanged?: { from: number; to: number } }>({ cmd: 'setGem', groupIndex: 2, gemIndex: 1, gemName: 'Pierce II' });
+  assert(r.levelChanged && r.levelChanged.from === 20 && r.levelChanged.to === 1, `setGem levelChanged: ${JSON.stringify(r)}`);
+  const kept = await bridge.send<{ levelChanged?: unknown }>({ cmd: 'setGem', groupIndex: 2, gemIndex: 2, gemName: 'Lightning Penetration' });
+  assert(kept.levelChanged === undefined, 'a level the new gem has is kept, unreported');
+  await session.restoreSkills(snap);
+  assertSameState('restore after setGem', await state(session, bridge), base);
+  // The probe's `set` with a name gives the same numbers as setGem (level 1, not a silent clamp of 20).
+  const res = await session.probe({ stats: KEY_STATS, variants: [{ gems: [{ op: 'set', group: 2, index: 2, name: 'Pierce II' }] }] });
+  assert(!res.results[0].error, `probe set: ${JSON.stringify(res.results[0])}`);
+  assertSameState('after the probe', await state(session, bridge), base);
   log('  ok');
 }
 
@@ -430,6 +484,8 @@ async function main(): Promise<void> {
     await test10ProbeParity(bridge);
     await test11Masteries(bridge);
     await test12ConvertTree(bridge);
+    await test13ConvertAscendancy(bridge);
+    await test14KeptGemLevel(bridge);
   } finally {
     await bridge.shutdown();
   }

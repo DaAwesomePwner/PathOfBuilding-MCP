@@ -63,6 +63,42 @@ function gameCompat.checkGemLevel(_gemData, _level, _label) end
 function gameCompat.updateSocketGroups(tab)
 	if type(tab.UpdateSocketGroups) == "function" then tab:UpdateSocketGroups() end
 end
+-- A gem given a new gem (setGem, probe `set` with a name) and no level keeps
+-- its level; PoE2 puts it at the new gem's natural maximum when the new gem
+-- has no such level (instead of PoB clamping it silently) and returns
+-- { from, to }; nil when the level stays.
+function gameCompat.keptGemLevel(_gem, _gemData) return nil end
+-- The class and ascendancy of `spec` by internal id (PoB-PoE2's
+-- classInternalId / ascendancyInternalId), or nil (PoE1).
+function gameCompat.classInternalIds(_spec) return nil end
+-- The RestoreUndoState state for installing `state` (captured on
+-- state.treeVersion) on tree `version`; PoE2 lets PoB remap the class and
+-- ascendancy by internal id when the versions differ.
+function gameCompat.prepareSpecUndo(_undo, _state, _version) end
+-- Adds what differs on PoE2 to a convertTreeToLatest report.
+function gameCompat.convertReport(_result, _oldSpec, _newSpec) end
+
+-- The name of an XML document's root element (after the declaration,
+-- comments and a doctype), matched exactly; nil when there is none.
+function gameCompat.rootElement(xmlText)
+	local s = tostring(xmlText or ""):gsub("^\239\187\191", "")
+	local pos = 1
+	while true do
+		local at = s:find("<", pos, true)
+		if not at then return nil end
+		if s:sub(at, at + 3) == "<!--" then
+			local close = s:find("-->", at + 4, true)
+			if not close then return nil end
+			pos = close + 3
+		elseif s:sub(at + 1, at + 1) == "?" or s:sub(at + 1, at + 1) == "!" then
+			local close = s:find(">", at + 2, true)
+			if not close then return nil end
+			pos = close + 1
+		else
+			return s:match("^<([%w_:%.%-]+)", at)
+		end
+	end
+end
 
 package.path = SCRIPT_PATH .. "/?.lua;"
 	.. SCRIPT_PATH .. "/?/init.lua;"
@@ -759,7 +795,7 @@ build = mainObject.main.modes["BUILD"]
 -- PoB-PoE2). Nothing is written: SaveDB only composes the XML text.
 do
 	local ok, xml = pcall(function() return build:SaveDB("mcp-detect") end)
-	local root = ok and type(xml) == "string" and xml:match("^%s*<%?xml.-%?>%s*<([%w_:%-]+)") or nil
+	local root = ok and type(xml) == "string" and gameCompat.rootElement(xml) or nil
 	if root == "PathOfBuilding2" then
 		GAME = "poe2"
 		gameCompat.ROOT, gameCompat.OTHER_ROOT = "PathOfBuilding2", "PathOfBuilding"
@@ -1882,6 +1918,7 @@ local function captureSpecState(spec)
 		secondaryAscendClassId = spec.curSecondaryAscendClassId,
 		hashList = hashList,
 		weaponSets = gameCompat.weaponSetsOf(spec, hashList),
+		classInternalIds = gameCompat.classInternalIds(spec),
 		masteryEffects = shallowCopy(spec.masterySelections),
 		hashOverrides = shallowCopy(spec.hashOverrides),
 		jewels = shallowCopy(spec.jewels),
@@ -2002,7 +2039,7 @@ local function installSpec(version, state)
 			end
 		end
 	end
-	newSpec:RestoreUndoState({
+	local undo = {
 		classId = state.classId,
 		ascendClassId = state.ascendClassId,
 		secondaryAscendClassId = state.secondaryAscendClassId,
@@ -2011,7 +2048,9 @@ local function installSpec(version, state)
 		hashOverrides = overrides,
 		masteryEffects = shallowCopy(state.masteryEffects),
 		treeVersion = version,
-	}, version)
+	}
+	gameCompat.prepareSpecUndo(undo, state, version)
+	newSpec:RestoreUndoState(undo, version)
 	newSpec:BuildClusterJewelGraphs()
 
 	-- Swap the spec in. Launch.lua's OnFrame catches errors into promptMsg
@@ -2135,7 +2174,7 @@ local function convertTreeToLatest()
 	local masteryShown, masteryOmitted = cappedList(droppedMasteries)
 	local tattooShown, tattooOmitted = cappedList(droppedOverrides)
 	local newPoints = newSpec.CountAllocNodes and newSpec:CountAllocNodes() or nil
-	return {
+	local result = {
 		converted = true,
 		fromVersion = fromVersion,
 		toVersion = newSpec.treeVersion,
@@ -2156,6 +2195,8 @@ local function convertTreeToLatest()
 		droppedTattoos = tattooShown,
 		droppedTattoosOmitted = tattooOmitted,
 	}
+	gameCompat.convertReport(result, oldSpec, newSpec)
+	return result
 end
 
 local function restoreSpecState(encoded)
@@ -2572,28 +2613,6 @@ end
 -- PoE2 overlay replaces it to work around a PoB-PoE2 save bug.
 function gameCompat.saveDB(name)
 	return build:SaveDB(name)
-end
-
--- The name of an XML document's root element (after the declaration,
--- comments and a doctype), matched exactly; nil when there is none.
-function gameCompat.rootElement(xmlText)
-	local s = tostring(xmlText or ""):gsub("^\239\187\191", "")
-	local pos = 1
-	while true do
-		local at = s:find("<", pos, true)
-		if not at then return nil end
-		if s:sub(at, at + 3) == "<!--" then
-			local close = s:find("-->", at + 4, true)
-			if not close then return nil end
-			pos = close + 3
-		elseif s:sub(at + 1, at + 1) == "?" or s:sub(at + 1, at + 1) == "!" then
-			local close = s:find(">", at + 2, true)
-			if not close then return nil end
-			pos = close + 1
-		else
-			return s:match("^<([%w_:%.%-]+)", at)
-		end
-	end
 end
 
 local function exportBuildXML()
@@ -3971,13 +3990,15 @@ local function setGemImpl(groupIndex, gemIndex, gemName, level, quality)
 	gem.nameSpec = gemData.name
 	gem.gemData = nil
 	gem.grantedEffect = nil
-	if level ~= nil then gem.level = level end
+	local levelChanged = nil
+	if level ~= nil then gem.level = level else levelChanged = gameCompat.keptGemLevel(gem, gemData) end
 	if quality ~= nil then gem.quality = quality end
 	gem.enabled = true
 	gem.new = nil
 	build.skillsTab:ProcessSocketGroup(group)
 	build.buildFlag = true
 	runCallback("OnFrame")
+	return levelChanged
 end
 
 local function setGemLevelImpl(groupIndex, gemIndex, level, quality)
@@ -6150,7 +6171,8 @@ local DISPATCH = {
 		handler = function(cmd) return { supports = getAvailableSupports(cmd.activeSkillTags, cmd.includeAwakened) } end,
 	},
 	setGem = {
-		handler = function(cmd) setGemImpl(cmd.groupIndex, cmd.gemIndex, cmd.gemName, cmd.level, cmd.quality) return { } end,
+		-- `levelChanged` (PoE2): the kept level the new gem lacks, and the level it got.
+		handler = function(cmd) return { levelChanged = setGemImpl(cmd.groupIndex, cmd.gemIndex, cmd.gemName, cmd.level, cmd.quality) } end,
 		mutating = true,
 	},
 	setGemLevel = {
