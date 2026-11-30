@@ -1049,6 +1049,8 @@ return function(ctx)
 			userError("each variant must be an object")
 		end
 		local addList, removeList, masteries, treeOpts = M.checkNodes(variant)
+		-- PoE2: variants that equip item text are refused (unequips are not).
+		ctx.gameCompat.checkVariantItems(variant)
 		local parsedItems, reason = M.checkItems(variant)
 		local itemReason = reason
 		-- A jewel for a passive-tree socket that is not allocated once this

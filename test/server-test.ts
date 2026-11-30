@@ -401,6 +401,7 @@ async function main(): Promise<void> {
     const evalRes = JSON.parse(await text('evaluate_changes', { variants: [{ allocate: [], attribute: 'dex' }] })) as { results: Array<{ error?: string }> };
     assert(/PoE2 only/.test(evalRes.results[0].error ?? ''), `evaluate_changes attribute on PoE1: ${JSON.stringify(evalRes.results)}`);
     await poe2Only('find_best_next_nodes', { weaponSet: 2 }, /PoE2 only/);
+    await poe2Only('simulate_passive_change', { weaponSet: 1 }, /PoE2 only/);
     await poe2Only('set_attribute_nodes', { nodes: [{ node: 2841, attribute: 'str' }] }, /set_attribute_nodes is PoE2 only/);
     assert((await text('export_build', { format: 'xml' })) === mBefore, 'PoE2-only refusals changed the build');
     log('PASS: PoE2-only arguments refused');

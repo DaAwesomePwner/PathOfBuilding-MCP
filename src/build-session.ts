@@ -2137,8 +2137,18 @@ export class BuildSession {
       const resolver = new NodeNameResolver((command) => this.bridge.send(command));
       const allocIds = await resolver.resolveAll(allocate, 'allocate');
       const deallocIds = await resolver.resolveAll(deallocate, 'deallocate');
+      const switches = (treeOpts.attributes?.length ?? 0) > 0;
       if (allocIds.length === 0 && Object.keys(treeOpts).length > 0) {
-        throw new UserError('weaponSet, attribute and attributes apply to `allocate`; give nodes to allocate');
+        // As the bridge refuses them on PoE1 (gameCompat.treeOptions).
+        if (this.bridge.getGame() !== 'poe2') {
+          throw new UserError(
+            'weaponSet, attribute and attributes are PoE2 only: the Path of Exile 1 passive tree has no weapon-set passives or attribute nodes; leave them out',
+          );
+        }
+        // PoE2: `attributes` alone switches allocated attribute nodes; weaponSet / attribute need nodes to allocate.
+        if (treeOpts.weaponSet !== undefined || treeOpts.attribute !== undefined) {
+          throw new UserError('weaponSet and attribute apply to `allocate`; give nodes to allocate');
+        }
       }
       const before = await this.bridge.getStats();
 
@@ -2149,7 +2159,9 @@ export class BuildSession {
       // probe refuses (already allocated, unreachable, ...) goes through the
       // mutate path below, which gives its result or error as before. Every
       // other request (deallocations, several nodes) uses the mutate path.
-      if (allocIds.length === 1 && deallocIds.length === 0 && (await this.treeConnectedUnlocked()).connected) {
+      // PoE2: attribute switches alone change no path, so they go through the calculator too.
+      const probeable = (allocIds.length === 1 && deallocIds.length === 0) || (allocIds.length === 0 && deallocIds.length === 0 && switches);
+      if (probeable && (await this.treeConnectedUnlocked()).connected) {
         const r = await this.probeOneUnlocked('simulate_passive_change', { variants: [{ allocate: allocIds, ...treeOpts }] });
         if (r.error === undefined) {
           const probed = withoutNulls(r.stats);
@@ -2167,7 +2179,7 @@ export class BuildSession {
         if (deallocIds.length > 0) {
           await this.bridge.send({ cmd: 'deallocNodes', nodeIds: deallocIds });
         }
-        if (allocIds.length > 0) {
+        if (allocIds.length > 0 || switches) {
           await this.bridge.send({ cmd: 'allocNodes', nodeIds: allocIds, ...treeOpts });
         }
         after = await this.bridge.getStats();

@@ -128,6 +128,9 @@ function gameCompat.allocRefusal(_spec, _node, _opts) return nil end
 -- Run after every command with a build (PoE2: no unallocated attribute node
 -- keeps a choice, no unallocated node keeps a weapon set).
 function gameCompat.afterCommand() end
+-- Refuses a probe / apply_changes variant's `items` the game cannot evaluate
+-- yet (PoE2: item text to equip); before anything is parsed or changed.
+function gameCompat.checkVariantItems(_variant) end
 -- Lines the probe fingerprint adds for state only PoE2 has.
 function gameCompat.fingerprintLines(_spec) return { } end
 -- The mod config Calcs.lua sums a "Spec:<X>Inc" output with (PoB: the tree's
@@ -6192,8 +6195,8 @@ local DISPATCH = {
 	restoreTreeFromList = {
 		-- PoB-PoE2: `weaponSets` [[nodeId, set]] and `hashOverrides` [{ nodeId,
 		-- dn }] (attribute choices by name), as captureSpecState encodes them,
-		-- give the listed nodes their weapon sets and choices; without them the
-		-- nodes keep the ones they have now.
+		-- give the listed nodes their weapon sets and choices; each one left out
+		-- keeps the ones the nodes have now.
 		handler = function(cmd)
 			local extra = nil
 			if cmd.weaponSets ~= nil or cmd.hashOverrides ~= nil then
@@ -6201,7 +6204,11 @@ local DISPATCH = {
 				for _, o in ipairs(type(cmd.hashOverrides) == "table" and cmd.hashOverrides or { }) do
 					if type(o) == "table" and tonumber(o.nodeId) and type(o.dn) == "string" then names[tonumber(o.nodeId)] = o.dn end
 				end
-				extra = { weaponSets = decodeIdPairs(cmd.weaponSets, "weaponSets"), hashOverrides = resolveOverrides(build.spec, names) }
+				-- Whichever is not given stays as it is now (restoreTreeFromIds falls back to the current one).
+				extra = {
+					weaponSets = cmd.weaponSets ~= nil and decodeIdPairs(cmd.weaponSets, "weaponSets") or nil,
+					hashOverrides = cmd.hashOverrides ~= nil and resolveOverrides(build.spec, names) or nil,
+				}
 			end
 			local missing = restoreTreeFromIds(cmd.nodeIds or { }, extra)
 			if #missing > 0 then

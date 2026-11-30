@@ -260,6 +260,11 @@ async function test1WeaponSets(bridge: LuaBridge): Promise<void> {
   await bridge.send({ cmd: 'restoreTreeFromList', nodeIds: snap.nodeIds, weaponSets: snap.weaponSets, hashOverrides: snap.hashOverrides });
   const listed = await specState(bridge);
   assert(weaponSets(listed)[SET1[0]] === 1 && overrides(listed)[6772] === 'Dexterity', `restoreTreeFromList: ${JSON.stringify(listed)}`);
+  // Given weapon sets only, the attribute choices the nodes have stay.
+  await bridge.send({ cmd: 'restoreTreeFromList', nodeIds: snap.nodeIds, weaponSets: snap.weaponSets });
+  const kept = await specState(bridge);
+  assert(overrides(kept)[16460] === 'Intelligence' && overrides(kept)[24825] === 'Strength' && weaponSets(kept)[SET1[0]] === 1,
+    `restoreTreeFromList with weaponSets only keeps the choices: ${JSON.stringify(kept.hashOverrides)}`);
   await session.undoLastChange();
   log('  ok');
 }
@@ -290,7 +295,19 @@ async function test2Attributes(bridge: LuaBridge): Promise<void> {
 
   await expectUserError('attributes on an allocated node', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: 6772, attribute: 'str' }] }), /already allocated; switch it with set_attribute_nodes/);
   await expectUserError('attributes on a non-attribute node', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: NOTABLE, attribute: 'str' }] }), /not an attribute node/);
-  await expectUserError('attributes off the path', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: ATTRIBUTE_NODE, attribute: 'str' }] }), /not allocated by this change/);
+  // Refused before any change (checked against the batch's paths), not rolled back.
+  const sentOff: string[] = [];
+  const realSend = bridge.send.bind(bridge);
+  (bridge as unknown as { send: typeof bridge.send }).send = ((cmd: { cmd?: string }, t?: number) => {
+    sentOff.push(String(cmd?.cmd));
+    return realSend(cmd, t);
+  }) as typeof bridge.send;
+  try {
+    await expectUserError('attributes off the path', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: ATTRIBUTE_NODE, attribute: 'str' }] }), /not allocated by this change/);
+  } finally {
+    (bridge as unknown as { send: typeof bridge.send }).send = realSend;
+  }
+  assert(!sentOff.includes('restoreTreeState'), `the refusal needed a rollback: ${sentOff}`);
   await expectUserError('bad attribute', () => session.allocateNodes([NOTABLE], [], { attribute: 'wis' as 'str' }), /attribute must be "str", "dex" or "int"/);
   assertSameState('after the refusals', await state(session, bridge), base);
 
@@ -363,6 +380,13 @@ async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
   await assertParity(session, bridge, base, 'flask off', { flasks: [{ slot: 'Flask 1', active: false }] });
   await assertParity(session, bridge, base, 'main skill', { mainSkill: { group: 3 } });
 
+  // Equipping item text is refused on PoE2 for now, before any change (unequips run, above).
+  const ring = ['Rarity: RARE', 'Test Loop', 'Iron Ring', '+10 to maximum Life'].join('\n');
+  const equip = await session.probe({ stats: STATS, variants: [{ items: [{ slot: 'Ring 1', itemText: ring }] }] });
+  assert(equip.results[0].userError === true && /not supported on Path of Exile 2 yet/.test(equip.results[0].error ?? ''), `probe equip: ${equip.results[0].error}`);
+  await expectUserError('apply_changes equip', () => session.applyChanges({ items: [{ slot: 'Ring 1', itemText: ring }], allocate: [NOTABLE] }), /not supported on Path of Exile 2 yet/);
+  assertSameState('after the refused equips', await state(session, bridge), base);
+
   // A switch on a node the same variant deallocates, an attribute choice off the path: refused.
   const refused = await session.probe({
     stats: STATS,
@@ -375,6 +399,12 @@ async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
   const probed = await session.probe({ variants: [{ allocate: [ATTRIBUTE_NODE], attribute: 'int', weaponSet: 1 }] });
   assertSameStats('simulate_passive_change', sim.after, Object.fromEntries(Object.entries(probed.results[0].stats).filter(([, v]) => v !== null)) as Stats);
   assert((sim.statDiff.Mana?.delta ?? 0) > 0, `simulate: Intelligence adds mana: ${JSON.stringify(sim.statDiff)}`);
+  // Attribute switches alone (the calculator) and with a deallocation (applied and restored).
+  const switchSim = await session.simulatePassiveChange([], [], { attributes: [{ node: 6772, attribute: 'int' }] });
+  assert((switchSim.statDiff.Mana?.delta ?? 0) > 0, `simulate a switch: ${JSON.stringify(switchSim.statDiff)}`);
+  const switchDealloc = await session.simulatePassiveChange([], [SET2[0]], { attributes: [{ node: 6772, attribute: 'int' }] });
+  assert((switchDealloc.statDiff.Mana?.delta ?? 0) > 0, `simulate a switch with a deallocation: ${JSON.stringify(switchDealloc.statDiff)}`);
+  await expectUserError('weaponSet without allocate', () => session.simulatePassiveChange([], [], { weaponSet: 1 }), /apply to `allocate`/);
   const multi = await session.simulatePassiveChange([NEXT_TO_SET1, NOTABLE], [], { weaponSet: 1 });
   assert(multi.valid, 'two weapon-set nodes simulated');
   assertSameState('after simulate_passive_change', await state(session, bridge), base);

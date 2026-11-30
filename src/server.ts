@@ -580,7 +580,7 @@ tools.engine<{
         .describe('Node names or numeric node IDs to deallocate.'),
       weaponSet: weaponSetArg.optional(),
       attribute: attributeArg.optional(),
-      attributes: attributesArg(false).optional(),
+      attributes: attributesArg(true).optional(),
     },
   },
   async ({ allocate, deallocate, ...treeOpts }, session) => {
