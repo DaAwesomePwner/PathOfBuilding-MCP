@@ -2,6 +2,20 @@
 
 Date: 2026-11-29. Goal slug: `poe2-support`.
 
+**Status: implemented** (phases 1-4) on the `t3/poe2-support-design` integration
+branch, merge commits `83222e0d` (T1, TS game dimension), `fd50744a` (T2, Lua
+core parity), `fb2417dd` / `1559b9bc` (T3a / T3b, routing test, gate-1
+fallout), `0f913963` (T5, game-aware samples, PoE2 CI install), `2c083593`
+(T4, passive-tree tools), `c7e31a85` (T5w, sample tools on both games),
+`40e39fe1` (T6, items, slots, charms), `1fb47d9e` / `c8f20c0f` (T7 / T7c,
+skills and gems, charm-limit refusals for search tools), `71d7cad2` (T8, item
+data and trade), `8ac5a8a4` (T9, presets, diagnostics, get_stats, upgrades,
+stat weights), then T10 (`compare_builds` and `community_gap_report` on PoE2)
+and T11 (documentation). Phase 5 (PoB-PoE2 1.0) is open: see
+`docs/backlog.md`. Where the code and this text differ, the code and
+`CLAUDE.md` describe what was built; the clarifications made while building
+are folded in below (marked *Clarified*).
+
 ## Why and what
 
 The server drives Path of Building Community (PoE1) headlessly. This goal adds
@@ -120,7 +134,15 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
   journaled), by any call to a tool that can change a build (every tool
   without `readOnlyHint`, e.g. `allocate_nodes`, `apply_changes`,
   `undo_last_change`) that was given an explicit `game`; an explicit `game` on
-  a read-only call does not change it. So after
+  a read-only call does not change it. *Clarified:* "accepted" means the call
+  passed its schema, its routing (`load_build`'s download and root check,
+  `add_sample_builds`' game decision) and the game-only tag check
+  (`gameRefusal`); the tools it applies to are an explicit list,
+  `BUILD_CHANGING_TOOLS` in `src/tool-registry.ts` (every tool without
+  `readOnlyHint` is in it or in `NOT_BUILD_CHANGING`; `test:server` checks).
+  `load_build`, `new_build` and `reset_build` are in that list, so an explicit
+  `game` on them follows the same at-entry rule: it becomes the active game
+  even when the load then fails, besides their own set-on-success rule. So after
   `allocate_nodes({game:'poe1'})`, a bare `undo_last_change()` undoes the
   PoE1 change. Replies of `load_build`, `new_build`, `reset_build`,
   `undo_last_change`, `export_build` and every build-changing tool carry
@@ -232,6 +254,10 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
   bugs (never patch PoB files), and PoE2's specials replace PoE1's.
 
 ### Target tool tags (end of goal)
+
+*Final (63 tools, `TOOL_GAMES`):* `set_attribute_nodes` is `[PoE2 only]`;
+every other tool is `[PoE1+PoE2]` (`compare_builds` and
+`community_gap_report` promoted by T10); no tool is `[PoE1 only]`.
 
 - `[PoE2 only]`: `set_attribute_nodes`.
 - `[PoE1 only]`: none at tool level today; PoE1-only behaviour is argument
