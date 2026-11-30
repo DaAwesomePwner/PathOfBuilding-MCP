@@ -231,7 +231,7 @@ return function(ctx)
 		local target = slot.parentSlot or slot
 		if type(target.shown) ~= "function" then return false end
 		local ok, shown = pcall(target.shown, target)
-		return ok and shown == false
+		return ok and not shown
 	end
 
 	local function kindOf(slot)
@@ -260,7 +260,15 @@ return function(ctx)
 			if o then addNote(row, overflowText(o, "")) end
 		end
 		if not item or row.itemId == nil then return end
-		-- list_equipped_items rows (they carry the item id): PoE2 item fields.
+		-- list_equipped_items rows (they carry the item id). A jewel PoB keeps in
+		-- a gear socket the parent's item no longer has (its Populate only marks
+		-- the socket inactive) counts for nothing: CalcSetup skips it.
+		local index, count, parent = slotChecks.abyssalSocket(slot)
+		if parent and index > count then
+			addNote(row, string.format("The item in %s has %d jewel socket%s, so Path of Building ignores this jewel. "
+				.. "unequip_item removes it", parent.slotName, count, count == 1 and "" or "s"))
+		end
+		-- PoE2 item fields.
 		if (item.itemSocketCount or 0) > 0 then
 			row.runeSockets = item.itemSocketCount
 			local runes = { }

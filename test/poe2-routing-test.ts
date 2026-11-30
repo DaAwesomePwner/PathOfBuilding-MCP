@@ -347,7 +347,11 @@ async function part1Registrar(luajit: string): Promise<void> {
   const poe2 = makeFakePoB('0.23.1', true);
   const reg = fakeRegistry({ POB_PATH: poe1, POB2_PATH: poe2, POB_MCP_CONFIG_DIR: tmp('cfg-') }, luajit);
   const server = new McpServer({ name: 'route-test', version: '0.0.0' });
-  const tools = createToolRegistrar(server, reg);
+  // Test-only tools with fixed tags, so the routing rules are checked whatever the real tools' tags are.
+  const tools = createToolRegistrar(server, reg, {
+    games: { test_poe1_edit: 'poe1', test_poe2_read: 'poe2' },
+    buildChanging: ['test_poe1_edit'],
+  });
   const seen: Array<{ tool: string; game: string; args: Record<string, unknown> }> = [];
   const dummy =
     (tool: string, fail = false) =>
@@ -358,7 +362,8 @@ async function part1Registrar(luajit: string): Promise<void> {
     };
   const { z } = await import('zod');
   tools.engine('get_stats', { description: 'Stats.', inputSchema: {} }, dummy('get_stats'));
-  tools.engine('swap_item', { description: 'Swap.', inputSchema: { slot: z.string().optional() } }, dummy('swap_item'));
+  tools.engine('test_poe1_edit', { description: 'Swap.', inputSchema: { slot: z.string().optional() } }, dummy('test_poe1_edit'));
+  tools.engine('test_poe2_read', { description: 'Read.', inputSchema: {} }, dummy('test_poe2_read'));
   tools.engine('undo_last_change', { description: 'Undo.', inputSchema: {} }, dummy('undo_last_change', true));
   tools.engine('new_build', { description: 'New.', inputSchema: {} }, dummy('new_build'));
   tools.engine('snapshot_and_compare', { description: 'Snapshot.', inputSchema: {} }, dummy('snapshot_and_compare'));
@@ -382,15 +387,16 @@ async function part1Registrar(luajit: string): Promise<void> {
 
   const listed = new Map((await client.listTools()).tools.map((t) => [t.name, t]));
   assert.match(listed.get('get_stats')!.description!, /^\[PoE1\+PoE2\] Stats\./);
-  assert.match(listed.get('swap_item')!.description!, /^\[PoE1 only\] Swap\./);
+  assert.match(listed.get('test_poe1_edit')!.description!, /^\[PoE1 only\] Swap\./);
+  assert.match(listed.get('test_poe2_read')!.description!, /^\[PoE2 only\] Read\./);
   assert.match(listed.get('list_scenarios')!.description!, /^\[PoE1\+PoE2\] Scenarios\./);
-  const gameProp = (listed.get('swap_item')!.inputSchema.properties as Record<string, { enum?: string[] }>).game;
+  const gameProp = (listed.get('test_poe1_edit')!.inputSchema.properties as Record<string, { enum?: string[] }>).game;
   assert.deepEqual(gameProp?.enum, ['poe1', 'poe2'], 'engine tools get an optional game argument');
   assert.match(
     (gameProp as { description?: string }).description ?? '',
     /default: the active game \(set by load_build \/ new_build \/ reset_build, and by build-changing calls given an explicit game\), else PoE1/,
   );
-  assert.ok(!(listed.get('swap_item')!.inputSchema.required ?? []).includes('game'));
+  assert.ok(!(listed.get('test_poe1_edit')!.inputSchema.required ?? []).includes('game'));
   assert.equal((listed.get('list_scenarios')!.inputSchema.properties as Record<string, unknown> | undefined)?.game, undefined, 'plain tools do not');
 
   // Default: PoE1. `game` is stripped before the handler; read-only replies carry no game.
@@ -404,10 +410,19 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.deepEqual(seen.at(-1), { tool: 'get_stats', game: 'poe2', args: {} });
   assert.equal(reg.activeGame(), null);
   // A PoE1-only tool refuses game: 'poe2' and the active game is not switched (not accepted).
-  r = await call('swap_item', { game: 'poe2', slot: 'Ring 1' });
+  r = await call('test_poe1_edit', { game: 'poe2', slot: 'Ring 1' });
   assert.equal((r as ToolResult).isError, true);
-  assert.match(textOf(r), /swap_item is PoE1 only, so it cannot run with game: 'poe2' — pass game: 'poe1'/);
+  assert.match(textOf(r), /test_poe1_edit is PoE1 only, so it cannot run with game: 'poe2' — pass game: 'poe1'/);
   assert.equal(reg.activeGame(), null);
+  // A PoE2-only tool refuses the default game (PoE1) and game: 'poe1', and runs on PoE2.
+  r = await call('test_poe2_read');
+  assert.match(textOf(r), /test_poe2_read is PoE2 only; the active build is PoE1 — pass game: 'poe2' to use the PoE2 engine's build/);
+  r = await call('test_poe2_read', { game: 'poe1' });
+  assert.match(textOf(r), /test_poe2_read is PoE2 only, so it cannot run with game: 'poe1' — pass game: 'poe2'/);
+  r = await call('test_poe2_read', { game: 'poe2' });
+  assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok' });
+  assert.deepEqual(seen.at(-1), { tool: 'test_poe2_read', game: 'poe2', args: {} });
+  assert.equal(reg.activeGame(), null, 'a read-only tool does not switch the active game');
   // Not build-changing (no readOnlyHint, but the build is untouched): no switch, no game in the reply.
   r = await call('snapshot_and_compare', { game: 'poe1' });
   assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok' });
@@ -419,9 +434,9 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.equal(seen.at(-1)?.game, 'poe2');
   assert.equal(reg.activeGame(), 'poe2');
   // Now the PoE1-only tool refuses the active game, naming the remedy.
-  r = await call('swap_item', { slot: 'Ring 1' });
-  assert.match(textOf(r), /swap_item is PoE1 only; the active build is PoE2 — pass game: 'poe1' to use the PoE1 engine's build/);
-  r = await call('swap_item', { slot: 'Ring 1', game: 'poe1' });
+  r = await call('test_poe1_edit', { slot: 'Ring 1' });
+  assert.match(textOf(r), /test_poe1_edit is PoE1 only; the active build is PoE2 — pass game: 'poe1' to use the PoE1 engine's build/);
+  r = await call('test_poe1_edit', { slot: 'Ring 1', game: 'poe1' });
   assert.ok(!(r as ToolResult).isError, textOf(r));
   assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok', game: 'poe1' }, 'build-changing replies carry game');
   assert.deepEqual(seen.at(-1)?.args, { slot: 'Ring 1' });
@@ -458,7 +473,6 @@ async function part1Registrar(luajit: string): Promise<void> {
   for (const t of ['configure_pob_path', 'get_engine_info', 'reload_engine', 'list_scenarios', 'load_build', 'reset_build', 'new_build', 'export_build', 'get_stats', 'undo_last_change']) {
     assert.equal(TOOL_GAMES[t], 'both', t);
   }
-  assert.equal(TOOL_GAMES.swap_item, 'poe1');
   await client.close();
   await reg.shutdown();
   log('PASS 1d');

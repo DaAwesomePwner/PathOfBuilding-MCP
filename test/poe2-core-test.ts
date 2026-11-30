@@ -357,7 +357,7 @@ async function test9JewelSockets(bridge: LuaBridge): Promise<void> {
   assert(sockets.find((s) => s.slot === 'Body Armour Jewel Socket 1')?.occupied === true, 'socket 1 holds the jewel');
   const jewel = await session.getItemInSlot('Body Armour Jewel Socket 1');
   assert(jewel && jewel.raw, 'the jewel text');
-  await expectUserError('socket the helmet lacks', () => session.equipItem('Helmet Jewel Socket 1', jewel.raw as string), /has 0 jewel socket/);
+  await expectUserError('socket the helmet lacks', () => session.equipItem('Helmet Jewel Socket 1', jewel.raw as string), /there is no item in Helmet/);
   log('  ok');
 }
 

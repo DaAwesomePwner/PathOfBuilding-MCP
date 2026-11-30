@@ -555,7 +555,7 @@ async function test7Mcp(): Promise<void> {
   try {
     const tools = (await client.listTools()).tools;
     const tagOf = (name: string) => tools.find((t) => t.name === name)?.description?.match(/^\[[^\]]+\]/)?.[0];
-    assert(tagOf('set_attribute_nodes') === '[PoE2 only]' && tagOf('allocate_nodes') === '[PoE1+PoE2]' && tagOf('swap_item') === '[PoE1 only]', 'tool tags');
+    assert(tagOf('set_attribute_nodes') === '[PoE2 only]' && tagOf('allocate_nodes') === '[PoE1+PoE2]' && tagOf('swap_item') === '[PoE1+PoE2]', 'tool tags');
 
     await call('load_build', { source: fixtureXml });
     const tree = await call('get_passive_tree');
