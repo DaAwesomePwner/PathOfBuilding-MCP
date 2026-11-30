@@ -17,6 +17,8 @@ concurrency:
 env:
   # Path of Building Community release the integration tests run against.
   POB_TAG: v2.69.0
+  # Path of Building Community (PoE2) release the PoE2 integration tests run against.
+  POB2_TAG: v0.23.1
   # LuaJIT commit built from source on Windows (rolling v2.1 branch). Later
   # v2.1 commits (from c41d727, 2026-10-20) only skip a `#!` first line, and
   # PoB's Launch.lua starts with `#@`, so stay on the commit before that.
@@ -87,12 +89,26 @@ jobs:
           cp -R "$RUNNER_TEMP/pob-src/src/." "$RUNNER_TEMP/pob-src/runtime/." "$RUNNER_TEMP/pob/"
           cp "$RUNNER_TEMP/pob-src"/{manifest.xml,changelog.txt,help.txt,LICENSE.md} "$RUNNER_TEMP/pob/"
 
+      # The same for Path of Building Community (PoE2): POB2_SOURCE_PATH is the
+      # clone, POB2_PATH the copy flattened into the installed layout.
+      - name: Clone Path of Building (PoE2) ${{ env.POB2_TAG }}
+        shell: bash
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 --branch "$POB2_TAG" \
+            https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2 "$RUNNER_TEMP/pob2-src"
+          git -C "$RUNNER_TEMP/pob2-src" log -1 --format='PoB-PoE2 %H %cs'
+          mkdir "$RUNNER_TEMP/pob2"
+          cp -R "$RUNNER_TEMP/pob2-src/src/." "$RUNNER_TEMP/pob2-src/runtime/." "$RUNNER_TEMP/pob2/"
+          cp "$RUNNER_TEMP/pob2-src"/{manifest.xml,changelog.txt,help.txt,LICENSE.md} "$RUNNER_TEMP/pob2/"
+
       - name: Test (npm run test:all)
         shell: bash
         env:
           REQUIRE_POB: '1'
           POB_PATH: ${{ runner.temp }}/pob
           POB_SOURCE_PATH: ${{ runner.temp }}/pob-src
+          POB2_PATH: ${{ runner.temp }}/pob2
+          POB2_SOURCE_PATH: ${{ runner.temp }}/pob2-src
           POB_MCP_CONFIG_DIR: ${{ runner.temp }}/pob-mcp-config
         run: npm run test:all
 

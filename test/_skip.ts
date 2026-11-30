@@ -15,6 +15,8 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 export interface TestEnv {
   paths: ResolvedPaths;
   fixturePath: string;
+  /** The game these paths and the fixture are for: `new LuaBridge(env.paths, t, { game: env.game })`. */
+  game: 'poe1' | 'poe2';
 }
 
 /** True when REQUIRE_POB=1: missing PoB / LuaJIT / POB_SOURCE_PATH must fail, not skip. */
@@ -60,6 +62,7 @@ export function setupTestEnv(game: 'poe1' | 'poe2' = 'poe1'): TestEnv {
   return {
     paths,
     fixturePath: path.join(testDir, 'fixtures', 'OccVortex.xml'),
+    game: 'poe1',
   };
 }
 
@@ -87,5 +90,6 @@ function setupPoE2TestEnv(): TestEnv {
   return {
     paths: { pobPath, luajitPath, bridgeLua: bridgeLuaPath() },
     fixturePath: path.join(testDir, 'fixtures', 'poe2', 'Core.xml'),
+    game: 'poe2',
   };
 }
