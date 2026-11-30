@@ -1,0 +1,346 @@
+// Scenario presets, buff aliases, diagnose_build and get_stats categories on
+// Path of Building Community (PoE2) (POB2_PATH; skipped without it, failed
+// with REQUIRE_POB=1) and the fixture test/fixtures/poe2/Core.xml (Fire and
+// Cold resistance -50%, Lightning -20%, 100 Spirit with 30 reserved, no
+// evasion investment).
+//
+//   1. Every preset key and alias target of each game exists in that game's
+//      engine metadata, with a valid value (PoE1 too when POB_PATH resolves;
+//      config-keys-test covers PoE1 on its own as well). The PoE1 presets and
+//      aliases are unchanged; PoE2 has no delirium and adds boss_debuffed.
+//   2. simulate_scenario / compare_scenarios / toggle_buffs on PoE2: parity
+//      with set_config + recalc (then undone), the other game's preset and
+//      PoE1's fortify refused, the build unchanged.
+//   3. diagnose_build on PoE2: resistances against PoB's maximum, no
+//      suppression, the avoidance and stun threshold checks, Spirit
+//      over-reservation critical, unreserved Spirit as qol, no movement /
+//      guard skill checks.
+//   4. get_stats categories on PoE2: every key of every category is either
+//      reported for the fixture or an output key PoB-PoE2's calculations
+//      write; PoE1-only keys are left out; `resources` on both games.
+//   5. End to end over MCP with game: 'poe2'.
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { BUFF_KEY_MAPS, BuildSession, SCENARIO_NAMES } from '../src/build-session.js';
+import type { Game } from '../src/game.js';
+import { LuaBridge } from '../src/lua-bridge.js';
+import { resolvePaths } from '../src/paths.js';
+import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS } from '../src/poe2-presets.js';
+import { POE2_STAT_CATEGORIES, RESOURCE_STATS } from '../src/poe2-stats.js';
+import { TOOL_GAMES } from '../src/tool-registry.js';
+import { UserError } from '../src/validation.js';
+import { setupTestEnv } from './_skip.js';
+
+const env = setupTestEnv('poe2');
+const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
+const STAT_KEYS = ['Life', 'CombinedDPS', 'TotalEHP', 'EnergyShield', 'FireResist', 'Spirit'];
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(msg);
+}
+
+function log(msg: string): void {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+async function expectUserError(label: string, fn: () => Promise<unknown>, pattern: RegExp): Promise<void> {
+  try {
+    await fn();
+  } catch (e) {
+    assert(e instanceof UserError, `${label}: expected a UserError, got ${String(e)}`);
+    assert(pattern.test(e.message), `${label}: ${JSON.stringify(e.message)} does not match ${pattern}`);
+    return;
+  }
+  throw new Error(`${label}: expected a UserError`);
+}
+
+function sameStats(a: Record<string, unknown>, b: Record<string, unknown>, label: string): void {
+  for (const k of STAT_KEYS) {
+    const x = Number(a[k] ?? 0);
+    const y = Number(b[k] ?? 0);
+    assert(Math.abs(x - y) <= 1e-6 * Math.max(1, Math.abs(x)), `${label}: ${k} ${x} vs ${y}`);
+  }
+}
+
+/** The export and the probe fingerprint, to check a call left the build as it was. */
+async function state(session: BuildSession, bridge: LuaBridge): Promise<string> {
+  const fp = (await bridge.send<{ fingerprint: string[] }>({ cmd: 'probe', fingerprint: true })).fingerprint;
+  return JSON.stringify([await session.exportXML(), fp.map((l) => l.replace(/table: 0x[0-9a-f]+/g, 'table'))]);
+}
+
+async function unchanged<T>(label: string, session: BuildSession, bridge: LuaBridge, fn: () => Promise<T>): Promise<T> {
+  await session.exportXML();
+  const before = await state(session, bridge);
+  const depth = session.undoStackDepth();
+  const out = await fn();
+  assert((await state(session, bridge)) === before, `${label}: the build changed`);
+  assert(session.undoStackDepth() === depth, `${label}: the undo stack changed`);
+  return out;
+}
+
+/** Every preset key and alias target of `game` exists in that engine's metadata, and the presets validate. */
+async function checkKeys(game: Game, session: BuildSession): Promise<void> {
+  const metadata = await session.getConfigMetadata();
+  const meta = new Map(metadata.map((m) => [m.var, m]));
+  assert(meta.size > 100, `${game}: config metadata (${meta.size})`);
+  const presets = BuildSession.listScenarios(game);
+  for (const p of presets) {
+    for (const [key, value] of Object.entries(p.options)) {
+      const m = meta.get(key);
+      assert(m, `${game} preset "${p.name}" uses "${key}", which the ${game} engine does not define`);
+      if (m.type === 'check') assert(typeof value === 'boolean', `${game} ${p.name}.${key}: a check takes a boolean`);
+      if (m.type === 'list') assert(m.list?.some((e) => e.val === value), `${game} ${p.name}.${key}: ${String(value)} is not in its list`);
+    }
+  }
+  for (const [alias, target] of Object.entries(BUFF_KEY_MAPS[game])) {
+    assert(meta.has(target), `${game} alias "${alias}" -> "${target}" is not a ${game} config key`);
+  }
+  log(`  ${game}: ${presets.length} presets and ${Object.keys(BUFF_KEY_MAPS[game]).length} aliases use real keys`);
+}
+
+async function test1Keys(): Promise<void> {
+  log('Test 1: preset and alias keys per game');
+  const poe1Names = BuildSession.listScenarios('poe1').map((s) => s.name);
+  const poe2Names = BuildSession.listScenarios('poe2').map((s) => s.name);
+  assert(JSON.stringify(poe1Names) === JSON.stringify(['mapping', 'map_boss', 'pinnacle_boss', 'uber_boss', 'no_buffs', 'delirium']),
+    `PoE1 presets unchanged: ${poe1Names}`);
+  assert(BuildSession.listScenarios('poe1').every((s) => s.options.buffFortification !== undefined && s.options.conditionUsingFlask === undefined),
+    'PoE1 presets keep Fortification and do not set conditionUsingFlask');
+  assert(JSON.stringify(BuildSession.listScenarios()) === JSON.stringify(BuildSession.listScenarios('poe1')), 'the default is PoE1');
+  assert(!poe2Names.includes('delirium') && poe2Names.includes('boss_debuffed'), `PoE2 presets: ${poe2Names}`);
+  assert(['mapping', 'map_boss', 'pinnacle_boss', 'uber_boss', 'no_buffs'].every((n) => poe2Names.includes(n)), 'shared names');
+  assert(Object.values(POE2_SCENARIO_PRESETS).every((p) => p.options.buffFortification === undefined), 'no Fortification on PoE2');
+  assert(JSON.stringify([...SCENARIO_NAMES].sort()) === JSON.stringify([...new Set([...poe1Names, ...poe2Names])].sort()), 'the enum is the union');
+  assert(BUFF_KEY_MAPS.poe1.shocked === 'conditionShocked' && POE2_BUFF_KEY_MAP.shocked === 'conditionShocked', 'shocked stays the player');
+  assert(POE2_BUFF_KEY_MAP.enemyShocked === 'conditionEnemyShocked' && POE2_BUFF_KEY_MAP.fortify === undefined, 'PoE2 enemy aliases, no fortify');
+  assert(BUFF_KEY_MAPS.poe1.fortify === 'buffFortification' && BUFF_KEY_MAPS.poe1.charms === undefined, 'PoE1 aliases unchanged');
+
+  const bridge = new LuaBridge(env.paths, 120_000, { game: 'poe2' });
+  await bridge.start();
+  try {
+    const session = new BuildSession(bridge);
+    await session.loadBuild(fixtureXml);
+    await checkKeys('poe2', session);
+  } finally {
+    await bridge.shutdown();
+  }
+  let poe1Paths: ReturnType<typeof resolvePaths> | null = null;
+  try {
+    poe1Paths = resolvePaths();
+  } catch {
+    log('  PoE1: no PoB install resolved (POB_PATH), PoE1 keys left to config-keys-test');
+  }
+  if (poe1Paths) {
+    const bridge1 = new LuaBridge(poe1Paths, 120_000);
+    await bridge1.start();
+    try {
+      const session = new BuildSession(bridge1);
+      await session.loadBuild(readFileSync(path.join(testDir, 'fixtures', 'OccVortex.xml'), 'utf8'));
+      await checkKeys('poe1', session);
+    } finally {
+      await bridge1.shutdown();
+    }
+  }
+  log('  ok');
+}
+
+async function test2Scenarios(bridge: LuaBridge): Promise<void> {
+  log('Test 2: scenarios and buffs on PoE2');
+  const session = new BuildSession(bridge);
+  await session.loadBuild(fixtureXml);
+  const base = await session.getStats();
+  /** The stats after the options are committed with set_config (then undone). */
+  const viaSetConfig = async (options: Record<string, unknown>) => {
+    const r = await session.setConfigWithUndo(options);
+    await session.undoLastChange();
+    return r.after;
+  };
+  for (const name of BuildSession.listScenarios('poe2').map((s) => s.name)) {
+    const sim = await unchanged(`simulate ${name}`, session, bridge, () => session.simulateScenario(name));
+    sameStats(sim.after, await viaSetConfig(POE2_SCENARIO_PRESETS[name].options), `simulate_scenario ${name}`);
+    sameStats(sim.before, base, `${name} before`);
+  }
+  const debuffed = await session.simulateScenario('boss_debuffed');
+  const pinnacle = await session.simulateScenario('pinnacle_boss');
+  assert(Number(debuffed.after.CombinedDPS) > Number(pinnacle.after.CombinedDPS), 'the debuffs raise DPS over pinnacle_boss');
+
+  const names = ['mapping', 'pinnacle_boss', 'boss_debuffed'];
+  const cmp = await unchanged('compare', session, bridge, () => session.compareScenarios(names));
+  for (const [i, name] of names.entries()) {
+    assert(cmp.scenarios[i].error === undefined, `${name}: ${cmp.scenarios[i].error}`);
+    sameStats(cmp.scenarios[i].after!, (await session.simulateScenario(name)).after, `compare ${name}`);
+  }
+  await expectUserError('delirium on PoE2', () => session.simulateScenario('delirium'),
+    /Unknown scenario: "delirium". Valid: mapping, .*boss_debuffed \("delirium" is a Path of Exile 1 preset; pass game: 'poe1'/);
+  await expectUserError('delirium in compare', () => session.compareScenarios(['mapping', 'delirium']), /Unknown scenario: "delirium"/);
+
+  // Aliases map to their PoE2 keys: the same numbers as the raw keys.
+  const aliased = await unchanged('toggle', session, bridge, () => session.toggleBuffs({
+    charms: true, enemyShocked: true, armourBreak: true, fireExposure: true, onslaught: true, rage: 10,
+  }));
+  const raw = await session.simulateConfig({
+    conditionUsingCharm: true, conditionEnemyShocked: true, conditionEnemyArmourBroken: true, conditionEnemyFireExposure: true,
+    buffOnslaught: true, multiplierRage: 10,
+  });
+  sameStats(aliased.after, raw.after, 'aliases = raw keys');
+  await expectUserError('fortify on PoE2', () => session.toggleBuffs({ fortify: true }), /Unknown config key: "fortify"/);
+  log('  ok');
+}
+
+async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
+  log('Test 3: diagnose_build on PoE2');
+  const session = new BuildSession(bridge);
+  await session.loadBuild(fixtureXml);
+  const checks = await unchanged('diagnose', session, bridge, () => session.diagnoseBuild());
+  const text = (re: RegExp) => checks.find((c) => re.test(c.message));
+  const fire = text(/^Fire resistance is -50% \(uncapped: 125% below its maximum of 75%\)$/);
+  assert(fire?.severity === 'critical' && /Cap Fire resistance at 75%/.test(fire.suggestion), `fire: ${JSON.stringify(checks)}`);
+  assert(text(/^Lightning resistance is -20% \(uncapped: 95% below/), 'lightning');
+  assert(!checks.some((c) => /suppression/i.test(c.message)), 'no suppression check on PoE2');
+  assert(!checks.some((c) => /movement skill|guard skill/i.test(c.message)), 'no PoE1 qol checks');
+  assert(text(/^No hit avoidance: 0% chance to evade, deflect or block$/)?.severity === 'warning', 'avoidance');
+  assert(text(/^Stun threshold 1008 is no higher than maximum Life \(1008\), ailment threshold 504$/)?.severity === 'info', 'stun');
+  const spirit = text(/^70 Spirit unreserved$/);
+  assert(spirit?.category === 'qol' && spirit.severity === 'info', `spirit: ${JSON.stringify(spirit)}`);
+  assert(checks[0].severity === 'critical', 'most severe first');
+  const qol = await session.diagnoseBuild('qol');
+  assert(qol.length === 1 && qol[0].message === '70 Spirit unreserved', `qol focus: ${JSON.stringify(qol)}`);
+
+  // Spirit reserved past the pool: critical, category resources, under every focus.
+  await session.setConfigWithUndo({ customMods: '-80 to Spirit' });
+  for (const focus of [undefined, 'defense', 'offense', 'qol', 'balance']) {
+    const over = await session.diagnoseBuild(focus);
+    const crit = over.find((c) => /^Spirit is over-reserved by 10$/.test(c.message));
+    assert(crit?.severity === 'critical' && crit.category === 'resources' && over[0] === crit, `over-reserved (${focus}): ${JSON.stringify(over)}`);
+  }
+  assert(!(await session.diagnoseBuild('qol')).some((c) => /Spirit unreserved/.test(c.message)), 'no unreserved note then');
+  await session.undoLastChange();
+  log('  ok');
+}
+
+/** Output keys PoB-PoE2's calculations write (output.X / output["X"] in its Modules), for build-dependent keys. */
+function sourceOutputKeys(): Set<string> | null {
+  const roots = [process.env.POB2_SOURCE_PATH, env.paths.pobPath].filter((r): r is string => !!r);
+  for (const root of roots) {
+    for (const dir of [path.join(root, 'src', 'Modules'), path.join(root, 'Modules')]) {
+      if (!existsSync(dir)) continue;
+      const keys = new Set<string>();
+      for (const f of readdirSync(dir).filter((n) => /^Calc.*\.lua$/.test(n))) {
+        const src = readFileSync(path.join(dir, f), 'utf8');
+        for (const m of src.matchAll(/output(?:\.([A-Za-z]+)|\["([A-Za-z]+)"\])\s*=/g)) keys.add(m[1] ?? m[2]);
+        // Keys written per element / resource / ailment: output[elem.."Resist"], output["Missing"..elem.."Resist"], output[ailment.."DPS"], ...
+        for (const m of src.matchAll(/output\[(?:"([A-Za-z]*)"\s*\.\.\s*)?(\w+)\s*\.\.\s*"([A-Za-z]+)"\]\s*=/g)) {
+          for (const part of ['Physical', 'Fire', 'Cold', 'Lightning', 'Chaos', 'Life', 'Mana', 'EnergyShield', 'Spirit', 'Bleed', 'Poison', 'Ignite']) {
+            keys.add(`${m[1] ?? ''}${part}${m[3]}`);
+          }
+        }
+      }
+      return keys;
+    }
+  }
+  return null;
+}
+
+async function test4Categories(bridge: LuaBridge): Promise<void> {
+  log('Test 4: get_stats categories on PoE2');
+  const session = new BuildSession(bridge);
+  await session.loadBuild(fixtureXml);
+  const all = [...new Set(Object.values(POE2_STAT_CATEGORIES).flat())];
+  const { base } = await session.probe({ stats: all, variants: [] });
+  const source = sourceOutputKeys();
+  assert(source, 'PoB-PoE2 Modules found (POB2_SOURCE_PATH or POB2_PATH)');
+  const missing = all.filter((k) => (base[k] === null || base[k] === undefined) && !source.has(k));
+  assert(missing.length === 0, `keys neither reported nor written by PoB-PoE2: ${missing.join(', ')}`);
+  for (const k of ['SpellSuppressionChance', 'AttackDodgeChance', 'SpellDodgeChance', 'Ward', 'ElementalMaximumHitTaken', 'PhysicalDPS']) {
+    assert(!all.includes(k), `PoE1-only key ${k} is not a PoE2 category key`);
+  }
+  for (const k of ['Spirit', 'SpiritUnreserved', 'DeflectChance', 'StunThreshold', 'MissingFireResist', 'EvadeChance']) {
+    assert(typeof base[k] === 'number', `${k} reported: ${base[k]}`);
+  }
+  assert(POE2_STAT_CATEGORIES.resources === RESOURCE_STATS && RESOURCE_STATS.includes('Spirit'), 'resources');
+  log(`  ok (${all.length} keys, ${all.filter((k) => typeof base[k] === 'number').length} reported for the fixture)`);
+}
+
+interface ToolResult { content?: { type: string; text: string }[]; isError?: boolean }
+
+async function test5Mcp(): Promise<void> {
+  log('Test 5: end to end over MCP (game: poe2)');
+  for (const t of ['toggle_buffs', 'simulate_scenario', 'compare_scenarios', 'list_scenarios', 'diagnose_build', 'get_stats']) {
+    assert(TOOL_GAMES[t] === 'both', `${t} is tagged both`);
+  }
+  const configDir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-poe2-presets-'));
+  const transport = new StdioClientTransport({
+    command: 'npx',
+    args: ['tsx', serverPath],
+    env: { ...process.env, POB2_PATH: env.paths.pobPath, LUAJIT_PATH: env.paths.luajitPath, POB_MCP_CONFIG_DIR: configDir } as Record<string, string>,
+    stderr: 'ignore',
+  });
+  const client = new Client({ name: 'pob-mcp-poe2-presets-test', version: '0.0.0' });
+  await client.connect(transport);
+  const raw = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
+    (await client.callTool({ name, arguments: args })) as ToolResult;
+  const call = async (name: string, args: Record<string, unknown> = {}): Promise<Record<string, any>> => {
+    const r = await raw(name, { game: 'poe2', ...args });
+    const text = r.content?.[0]?.text ?? '';
+    if (r.isError) throw new Error(`${name}: ${text}`);
+    return JSON.parse(text) as Record<string, any>;
+  };
+  try {
+    const tools = (await client.listTools()).tools;
+    const tagOf = (name: string) => tools.find((t) => t.name === name)?.description?.match(/^\[[^\]]+\]/)?.[0];
+    for (const t of ['simulate_scenario', 'diagnose_build', 'toggle_buffs']) assert(tagOf(t) === '[PoE1+PoE2]', `${t} tag`);
+    // list_scenarios needs no engine: one game, or both games' presets, each with its game.
+    const one = JSON.parse((await raw('list_scenarios', { game: 'poe2' })).content![0].text);
+    assert(one.game === 'poe2' && one.count === 6 && one.scenarios.some((s: any) => s.name === 'boss_debuffed'), `list poe2: ${JSON.stringify(one).slice(0, 200)}`);
+    const both = JSON.parse((await raw('list_scenarios', {})).content![0].text);
+    assert(both.count === 12 && both.scenarios.filter((s: any) => s.name === 'mapping').map((s: any) => s.game).join() === 'poe1,poe2',
+      `list both: ${both.count}`);
+
+    await call('load_build', { source: fixtureXml });
+    const sim = await call('simulate_scenario', { scenario: 'boss_debuffed' });
+    assert(sim.scenario === 'boss_debuffed' && sim.appliedOptions.conditionEnemyShocked === true && sim.keyDeltas.CombinedDPS > 0,
+      `simulate_scenario: ${JSON.stringify(sim).slice(0, 300)}`);
+    const cmp = await call('compare_scenarios', { scenarios: ['mapping', 'uber_boss'] });
+    assert(cmp.scenarios.length === 2 && cmp.scenarios.every((s: any) => s.keyStats), 'compare_scenarios');
+    const refused = await raw('simulate_scenario', { game: 'poe2', scenario: 'delirium' });
+    assert(refused.isError && /Path of Exile 1 preset/.test(refused.content![0].text), 'delirium refused over MCP');
+    const buffs = await call('toggle_buffs', { buffs: { charms: true, enemyShocked: true } });
+    assert(buffs.keyDeltas && typeof buffs.keyDeltas.CombinedDPS === 'number', 'toggle_buffs');
+    const diag = await call('diagnose_build', {});
+    assert(diag.checks.some((c: any) => /below its maximum of 75%/.test(c.message)) && !diag.checks.some((c: any) => /suppression/i.test(c.message)),
+      'diagnose_build');
+    const stats = await call('get_stats', { categories: ['defense', 'resources'] });
+    assert(stats.resources.Spirit === 100 && stats.resources.SpiritUnreserved === 70 && stats.defense.StunThreshold > 0, `get_stats: ${JSON.stringify(stats)}`);
+    assert(stats.defense.SpellSuppressionChance === undefined && stats.defense.MissingFireResist === 125, 'PoE2 defense keys');
+  } finally {
+    await client.close();
+    rmSync(configDir, { recursive: true, force: true });
+  }
+  log('  ok');
+}
+
+async function main(): Promise<void> {
+  await test1Keys();
+  for (const test of [test2Scenarios, test3Diagnostics, test4Categories]) {
+    const bridge = new LuaBridge(env.paths, 120_000, { game: 'poe2' });
+    await bridge.start();
+    try {
+      await test(bridge);
+    } finally {
+      await bridge.shutdown();
+    }
+  }
+  await test5Mcp();
+  log('All PoE2 preset / diagnostics / get_stats tests passed');
+}
+
+main().catch((e) => {
+  console.error('FAILED:', e instanceof Error ? (e.stack ?? e.message) : e);
+  process.exit(1);
+});

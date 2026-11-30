@@ -5554,6 +5554,8 @@ tradeCompat.KIND_LABELS = { WatchersEye = "Explicit", PassiveNode = "Explicit" }
 tradeCompat.NO_CATEGORY_KINDS = { PassiveNode = true }
 function tradeCompat.modKinds(_slotName) return { "Explicit", "Implicit", "Corrupted" } end
 function tradeCompat.afterStart(_gen, _info) end
+-- Runs once the weights are computed, right before FinishQuery (PoE2: lua/poe2/trade.lua).
+function tradeCompat.beforeFinish(_gen) end
 function tradeCompat.maxFilters(_gen) return nil end
 
 -- The generator's options for a search (`o`: the command's options; `c`:
@@ -5747,6 +5749,7 @@ local function runTradeQuery(cmd)
 		gen.calcContext.co = nil
 		-- Lift PoB's filter cap so every weight comes back; the caller applies
 		-- the cap after its own adjustments.
+		tradeCompat.beforeFinish(gen)
 		local unlift = tradeCompat.liftFilterCap(gen.FinishQuery)
 		local finished, finishErr = pcall(gen.FinishQuery, gen)
 		capLifted = unlift()
@@ -6217,10 +6220,20 @@ local DISPATCH = {
 	-- passive-tree jewel sockets, abyssal sockets the parent's item has (of
 	-- the weapon set in use), tree-gated slots while PoB shows them. Each row:
 	-- slot, kind (gear / flask / treeJewel / abyssal / treeGated), occupied.
+	-- PoB-PoE2 (feature-detected: slotChecks.isCharmSlot, gear jewel socket
+	-- lists, its Arm / Leg slots): charm slots are kind "charm" (`active`),
+	-- gear jewel sockets "jewel", Transcendent Limb slots "limb", a row whose
+	-- item gives charm slots carries `charmSlots`, and the reply carries the
+	-- committed build's `charms` { active, limit } (slotChecks.committedCharms).
 	upgradeSlots = {
 		handler = function(_cmd)
 			local tab = build.itemsTab
 			local out = { }
+			local charms = nil
+			if slotChecks.committedCharms then
+				local active, limit = slotChecks.committedCharms()
+				if active then charms = { active = active, limit = limit } end
+			end
 			for _, slot in ipairs(tab and tab.orderedSlots or { }) do
 				local name = slot.slotName
 				if name and not slotChecks.inactiveWeaponSet(slot) and not slotChecks.hiddenReason(slot) then
@@ -6230,10 +6243,16 @@ local DISPATCH = {
 					if slot.nodeId then
 						if not slotChecks.unallocatedSocket(slot) then row = { kind = "treeJewel" } end
 					elseif parent then
-						if index <= count then row = { kind = "abyssal", parentSlot = parent.slotName } end
+						if index <= count then
+							row = { kind = slotChecks.socketWord(parent) == "jewel" and "jewel" or "abyssal", parentSlot = parent.slotName }
+						end
+					elseif slotChecks.isCharmSlot and slotChecks.isCharmSlot(slot) then
+						row = { kind = "charm", active = slot.active == true }
 					elseif slotChecks.isFlaskSlot(slot) then
 						row = { kind = "flask", active = slot.active == true,
 							tincture = slotChecks.flaskKind(item) == "tincture" or nil }
+					elseif slotChecks.isCharmSlot and (name:match("^Arm %d+$") or name:match("^Leg %d+$")) then
+						row = { kind = "limb" }
 					elseif slotChecks.treeGated[name] then
 						row = { kind = "treeGated" }
 					elseif name == "Ring 3" then
@@ -6244,11 +6263,13 @@ local DISPATCH = {
 					end
 					if row then
 						row.slot, row.occupied = name, item ~= nil
+						local charmSlots = slotChecks.itemCharmSlots and slotChecks.itemCharmSlots(item) or 0
+						if charmSlots > 0 then row.charmSlots = charmSlots end
 						out[#out + 1] = row
 					end
 				end
 			end
-			return { slots = out }
+			return { slots = out, charms = charms }
 		end,
 	},
 	equipItem = {

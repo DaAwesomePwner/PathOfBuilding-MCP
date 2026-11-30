@@ -178,6 +178,11 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
   await expectUserError('Flask 1 search', () => search({ slot: 'Flask 1', league: 'Standard' }),
     /flask mods .* move none of the stats Path of Building weighs.*weightAdjustments.*search_trade_mods \(slot "Flask 1"\)/);
   await expectUserError('Charm 1 search', () => search({ slot: 'Charm 1', league: 'Standard' }), /charm mods .* move none of the stats/);
+  // Callers who already weigh mods (weight 0 removes a filter) or chose statWeights are not told to do what they did.
+  await expectUserError('Flask 1 search, weightAdjustments all 0', () => search({ slot: 'Flask 1', league: 'Standard',
+    weightAdjustments: [{ tradeId: FIRE_RES, weight: 0 }] }), /the weightAdjustments given leave no filter with a non-zero weight for Flask 1/);
+  await expectUserError('Flask 1 search, statWeights', () => search({ slot: 'Flask 1', league: 'Standard',
+    statWeights: [{ stat: 'TotalEHP', weight: 1 }] }), /move none of the statWeights given \(TotalEHP\), so no weighted search/);
   const mana = await unchanged('Flask 2', () => raw({ slot: 'Flask 2', league: 'Standard' }));
   assert(mana.itemCategory === 'ManaFlask' && mana.testBase === 'Ultimate Mana Flask' && mana.evaluatedActive === true && mana.currentItem === null,
     `Flask 2: ${JSON.stringify(mana).slice(0, 300)}`);
@@ -216,6 +221,10 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
   log('  ok');
 }
 
+/** A unique charm whose effect moves EHP on a build with armour. */
+const FOR_UTOPIA = ['Rarity: UNIQUE', 'For Utopia', 'Stone Charm', 'Implicits: 1', 'Used when you become Stunned',
+  'Defend with 200% of Armour during effect'].join('\n');
+
 /** A belt with three charm slots, as PoB writes one. */
 const THREE_SLOT_BELT = ['Rarity: RARE', 'Triple Cord', 'Rawhide Belt', 'Charm Slots: 3', 'Implicits: 2', '25% increased Life Recovery from Flasks',
   'Has 3 Charm Slots', '+40 to maximum Life', '+20% to Fire Resistance'].join('\n');
@@ -247,6 +256,23 @@ async function test2bBelt(bridge: LuaBridge): Promise<void> {
   assert(!shown.filters.some((f: any) => /charm slot/i.test(f.text)), 'no charm slot filter');
   // Other gear slots carry no note.
   assert((await raw({ slot: 'Ring 1', league: 'Standard' })).notes === undefined, 'no note on a ring search');
+
+  // The base value is retaken with the tester's charm slots: a charm whose effect moves EHP (For Utopia defends
+  // with 200% of armour) counts in it, so PoB's default minimum (half the current belt's weighted value over that
+  // base) measures the belt's own mods whether the charm is active or not. Without the retake the tester has no
+  // charm slots, so the base lacks the charm and the minimum rises with it (about 26% here).
+  await session.setConfigWithUndo({ customMods: '+2000 to Armour' });
+  await session.swapItemWithDiff('Charm 3', FOR_UTOPIA);
+  await session.setFlaskActive('Charm 3', false);
+  const ehpWeights = [{ stat: 'CombinedDPS', weight: 1 }, { stat: 'TotalEHP', weight: 0.5 }];
+  const offEhp = Number((await session.getStats()).TotalEHP);
+  const off = weights(await unchanged('belt, charm off', () => raw({ slot: 'Belt', league: 'Standard', statWeights: ehpWeights }))).min;
+  await session.setFlaskActive('Charm 3', true);
+  const onEhp = Number((await session.getStats()).TotalEHP);
+  const on = weights(await unchanged('belt, charm on', () => raw({ slot: 'Belt', league: 'Standard', statWeights: ehpWeights }))).min;
+  assert(onEhp > offEhp * 1.01, `the charm moves EHP: ${offEhp} -> ${onEhp}`);
+  assert(typeof off === 'number' && typeof on === 'number' && off > 0 && Math.abs(on / off - 1) < 0.05,
+    `the default minimum is measured over a base with the charm slots: ${off} (charm off) vs ${on} (charm on)`);
   log('  ok');
 }
 

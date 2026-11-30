@@ -5,6 +5,10 @@ import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
+  POE2_DIAGNOSTIC_EXTRA_STATS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
+} from './poe2-diagnostics.js';
+import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
+import {
   checkVariant,
   committedFingerprint,
   fingerprintDiff,
@@ -2961,13 +2965,20 @@ export class BuildSession {
     });
   }
 
+  /** This engine's preset, or a UserError listing this game's presets (and naming the other game's). */
+  private scenarioPreset(scenario: string): ScenarioPreset {
+    const game = this.bridge.getGame();
+    const presets = SCENARIO_PRESETS[game];
+    if (Object.hasOwn(presets, scenario)) return presets[scenario];
+    const other: Game = game === 'poe1' ? 'poe2' : 'poe1';
+    const elsewhere = Object.hasOwn(SCENARIO_PRESETS[other], scenario)
+      ? ` ("${scenario}" is a ${other === 'poe2' ? 'Path of Exile 2' : 'Path of Exile 1'} preset; pass game: '${other}' to run it there)`
+      : '';
+    throw new UserError(`Unknown scenario: "${scenario}". Valid: ${Object.keys(presets).join(', ')}${elsewhere}`);
+  }
+
   async simulateScenario(scenario: string): Promise<ScenarioResult> {
-    const preset = Object.hasOwn(SCENARIO_PRESETS, scenario) ? SCENARIO_PRESETS[scenario] : undefined;
-    if (!preset) {
-      throw new UserError(
-        `Unknown scenario: "${scenario}". Valid: ${Object.keys(SCENARIO_PRESETS).join(', ')}`,
-      );
-    }
+    const preset = this.scenarioPreset(scenario);
     const result = await this.simulateConfig(preset.options);
     return {
       scenario,
@@ -2984,23 +2995,19 @@ export class BuildSession {
    */
   async compareScenarios(scenarios: string[]): Promise<ScenarioComparison> {
     if (scenarios.length === 0) throw new UserError('compareScenarios requires at least one scenario');
-    for (const s of scenarios) {
-      if (!Object.hasOwn(SCENARIO_PRESETS, s)) {
-        throw new UserError(`Unknown scenario: "${s}". Valid: ${Object.keys(SCENARIO_PRESETS).join(', ')}`);
-      }
-    }
+    const presets = scenarios.map((s) => this.scenarioPreset(s));
     return this.withLock(async () => {
       // Fail loudly (before any probe) if a preset uses a key PoB doesn't have.
-      for (const scenario of scenarios) {
-        await this.validateConfigOptionsUnlocked(SCENARIO_PRESETS[scenario].options, `scenario "${scenario}"`);
+      for (const [i, scenario] of scenarios.entries()) {
+        await this.validateConfigOptionsUnlocked(presets[i].options, `scenario "${scenario}"`);
       }
       const baseline = await this.bridge.getStats();
       const probed = await this.configVariantsUnlocked(
         'compare_scenarios',
-        scenarios.map((s) => SCENARIO_PRESETS[s].options),
+        presets.map((p) => p.options),
       );
       const results: ScenarioComparisonEntry[] = scenarios.map((scenario, i) => {
-        const preset = SCENARIO_PRESETS[scenario];
+        const preset = presets[i];
         const after = probed[i].stats;
         return {
           scenario,
@@ -3016,19 +3023,21 @@ export class BuildSession {
     });
   }
 
-  /** Buffs / charges toggled as config options (BUFF_KEY_MAP aliases), through simulateConfig. */
+  /** Buffs / charges toggled as config options (this game's BUFF_KEY_MAPS aliases), through simulateConfig. */
   async toggleBuffs(buffs: Record<string, boolean | number | string>): Promise<StatDiffResult> {
+    const aliases = BUFF_KEY_MAPS[this.bridge.getGame()];
     // Null-prototype so a "__proto__" key stays an own property (and gets rejected by validation).
     const options: Record<string, unknown> = Object.create(null);
     for (const [key, value] of Object.entries(buffs)) {
-      const mapped = Object.hasOwn(BUFF_KEY_MAP, key) ? BUFF_KEY_MAP[key] : key;
+      const mapped = Object.hasOwn(aliases, key) ? aliases[key] : key;
       options[mapped] = value;
     }
     return this.simulateConfig(options);
   }
 
-  static listScenarios(): Array<{ name: string; description: string; options: Record<string, unknown> }> {
-    return Object.entries(SCENARIO_PRESETS).map(([name, preset]) => ({
+  /** One game's presets (default PoE1). */
+  static listScenarios(game: Game = 'poe1'): Array<{ name: string; description: string; options: Record<string, unknown> }> {
+    return Object.entries(SCENARIO_PRESETS[game]).map(([name, preset]) => ({
       name,
       description: preset.description,
       options: preset.options,
@@ -3056,9 +3065,11 @@ export class BuildSession {
 
       // The snapshot's stats cover only the bridge's default key list; the crit, hit and
       // suppression checks need keys outside it, read as the probe's base (no recalc).
-      const extra = (await this.probeUnlocked({ stats: [...DIAGNOSTIC_EXTRA_STATS], variants: [] })).base;
+      const poe2 = this.bridge.getGame() === 'poe2';
+      const extraKeys: readonly string[] = poe2 ? POE2_DIAGNOSTIC_EXTRA_STATS : DIAGNOSTIC_EXTRA_STATS;
+      const extra = (await this.probeUnlocked({ stats: [...extraKeys], variants: [] })).base;
       const diagStats: Stats = { ...snap.stats };
-      for (const key of DIAGNOSTIC_EXTRA_STATS) {
+      for (const key of extraKeys) {
         const value = extra[key];
         if (value !== undefined && value !== null) diagStats[key] = value;
       }
@@ -3076,9 +3087,17 @@ export class BuildSession {
         return focus === cat;
       };
 
-      if (want('defense')) checks.push(...runDefenseDiagnostics(diagStats));
-      if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree));
-      if (want('qol')) checks.push(...runQoLDiagnostics(snap.groups, snap.items));
+      if (poe2) {
+        // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
+        checks.push(...runPoE2ResourceDiagnostics(diagStats));
+        if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
+        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree));
+        if (want('qol')) checks.push(...runPoE2QoLDiagnostics(diagStats));
+      } else {
+        if (want('defense')) checks.push(...runDefenseDiagnostics(diagStats));
+        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree));
+        if (want('qol')) checks.push(...runQoLDiagnostics(snap.groups, snap.items));
+      }
 
       const order: Record<DiagnosticCheck['severity'], number> = { critical: 0, warning: 1, info: 2 };
       checks.sort((a, b) => order[a.severity] - order[b.severity]);
@@ -3117,8 +3136,11 @@ export class BuildSession {
     options: { modSlots?: number; modsPerSlot?: number } = {},
   ): Promise<UpgradeSuggestion[]> {
     return this.withLock(async () => {
+      // PoE2: every measurement is a what-if, none reproducible while more charms are active than the build counts.
+      await this.refuseUnreproducibleWhatIfsUnlocked('suggest_upgrades');
+      const poe2 = this.game === 'poe2';
       const baseline = await this.bridge.getStats();
-      const slotsRes = await this.bridge.send<{ ok: true; slots: UpgradeSlot[] }>({ cmd: 'upgradeSlots' });
+      const slotsRes = await this.bridge.send<{ ok: true; slots: UpgradeSlot[]; charms?: { active: number; limit: number } }>({ cmd: 'upgradeSlots' });
       const itemsRes = await this.bridge.send<{ ok: true; items: EquippedItem[] }>({
         cmd: 'listEquippedItems',
       });
@@ -3137,8 +3159,8 @@ export class BuildSession {
       const skipped = new Map<string, string>();
       for (const r of rows) {
         if (!itemsBySlot.has(r.slot)) continue;
-        if (r.kind === 'flask' && r.active === false) {
-          skipped.set(r.slot, `${r.slot} is not active, so Path of Building does not apply the ${r.tincture ? 'tincture' : 'flask'} ` +
+        if ((r.kind === 'flask' || r.kind === 'charm') && r.active === false) {
+          skipped.set(r.slot, `${r.slot} is not active, so Path of Building does not apply the ${activeSlotWord(r)} ` +
             'there (it contributes nothing and is not ranked); set_flask_active turns it on');
         } else if (r.kind === 'treeJewel' && !targetSlot && ++treeJewels > MAX_SUGGEST_TREE_JEWELS) {
           skipped.set(r.slot, `not measured: only the first ${MAX_SUGGEST_TREE_JEWELS} passive-tree jewel sockets are measured ` +
@@ -3151,9 +3173,23 @@ export class BuildSession {
       // probe's full-recalculation fallback). A slot refused as input gets its
       // error in the result; any other failure fails the call.
       const equipped = rows.filter((r) => itemsBySlot.has(r.slot) && !skipped.has(r.slot)).map((r) => r.slot);
+      // PoE2: emptying an item that gives charm slots (the belt) leaves fewer slots than active charms, a what-if
+      // the probe refuses (PoB would count the charms in no defined order): the charms past the slots left are
+      // turned off in the same variant (the last active charm slots first), and the row says so.
+      const charmsOff = poe2 ? charmsTurnedOff(rows, slotsRes.slots, slotsRes.charms) : new Map<string, string[]>();
       const probed = equipped.length > 0
-        ? await this.probeUnlocked({ variants: equipped.map((slot) => ({ items: [{ slot, unequip: true as const }] })) })
+        ? await this.probeUnlocked({
+          variants: equipped.map((slot) => {
+            const off = charmsOff.get(slot) ?? [];
+            return {
+              items: [{ slot, unequip: true as const }],
+              ...(off.length > 0 ? { flasks: off.map((charm) => ({ slot: charm, active: false })) } : {}),
+            };
+          }),
+        })
         : { base: {}, results: [] };
+      // PoE2: empty charm slots past the free charm slots (limit - active) cannot hold a charm that counts.
+      let freeCharmSlots = slotsRes.charms ? Math.max(0, slotsRes.charms.limit - slotsRes.charms.active) : 0;
       const out: UpgradeSuggestion[] = [];
       for (const row of rows) {
         const { slot } = row;
@@ -3169,7 +3205,19 @@ export class BuildSession {
           // measured slots, and gets suggestedMods / suggestedViscera only
           // when asked for with `slot` (none spends the default budget).
           const wickerman = WICKERMAN_SLOTS.has(slot) && row.kind === 'treeGated';
-          const socket = row.kind === 'treeJewel' || row.kind === 'abyssal' || wickerman;
+          const socket = row.kind === 'treeJewel' || row.kind === 'abyssal' || row.kind === 'jewel' || wickerman;
+          const noFreeCharm = row.kind === 'charm' && freeCharmSlots-- <= 0;
+          const unranked = socket || row.kind === 'limb' || noFreeCharm;
+          let note: string | undefined;
+          if (wickerman) note = 'empty Wickerman slot: listed after the measured slots, not ranked; pass slot for its suggestedViscera';
+          else if (socket) note = 'empty socket: listed after the measured slots, not ranked; pass slot for its suggestedMods';
+          else if (row.kind === 'limb') {
+            note = 'empty Transcendent Limb slot: listed after the measured slots, not ranked (most builds use none)';
+          } else if (noFreeCharm) {
+            const limit = slotsRes.charms?.limit ?? 0;
+            note = `no free charm slot: the build has ${limit} charm slot${limit === 1 ? '' : 's'} (the belt's Charm Slots and other ` +
+              'charm slot modifiers), all used by active charms, so a charm here would count only with more charm slots; not ranked';
+          }
           out.push({
             slot,
             ...extra,
@@ -3178,19 +3226,15 @@ export class BuildSession {
             empty: true,
             dpsContribution: 0,
             ehpContribution: 0,
-            priority: socket ? null : 100,
-            ...(socket ? {
-              note: wickerman
-                ? 'empty Wickerman slot: listed after the measured slots, not ranked; pass slot for its suggestedViscera'
-                : 'empty socket: listed after the measured slots, not ranked; pass slot for its suggestedMods',
-            } : {}),
+            priority: unranked ? null : 100,
+            ...(note !== undefined ? { note } : {}),
           });
           continue;
         }
         const skip = skipped.get(slot);
         if (skip !== undefined) {
           // An inactive flask truly contributes nothing; an unmeasured jewel is unknown.
-          const inactive = row.kind === 'flask';
+          const inactive = row.kind === 'flask' || row.kind === 'charm';
           out.push({
             slot,
             ...extra,
@@ -3211,7 +3255,13 @@ export class BuildSession {
         const ehpLoss = without ? toNumber(baseline.TotalEHP) - toNumber(without.TotalEHP) : 0;
         // A flask adding nothing to DPS or EHP (recovery, movement speed, ...
         // are part of neither) is listed but not ranked as a top upgrade.
-        const flaskWithoutEffect = without !== null && row.kind === 'flask' && Math.abs(dpsLoss) < 1e-6 && Math.abs(ehpLoss) < 1e-6;
+        const flaskWithoutEffect = without !== null && (row.kind === 'flask' || row.kind === 'charm') &&
+          Math.abs(dpsLoss) < 1e-6 && Math.abs(ehpLoss) < 1e-6;
+        const off = charmsOff.get(slot) ?? [];
+        const charmNote = off.length > 0 && r.error === undefined
+          ? `measured with ${off.join(', ')} turned off: without this item the build has fewer charm slots than active charms ` +
+            `(Path of Building would count them in no defined order), so the contribution includes ${off.length === 1 ? 'that charm' : 'those charms'}`
+          : undefined;
         out.push({
           slot,
           ...extra,
@@ -3222,9 +3272,9 @@ export class BuildSession {
           ehpContribution: ehpLoss,
           priority: flaskWithoutEffect ? null : without ? computeUpgradePriority(dpsLoss, ehpLoss, baseline) : 0,
           ...(flaskWithoutEffect ? {
-            note: `the ${row.tincture ? 'tincture' : 'flask'} adds nothing to DPS or EHP in Path of Building's calculations ` +
+            note: `the ${activeSlotWord(row)} adds nothing to DPS or EHP in Path of Building's calculations ` +
               '(recovery and movement speed are part of neither), so it is not ranked',
-          } : {}),
+          } : charmNote !== undefined ? { note: charmNote } : {}),
           ...(r.error !== undefined ? { error: r.error } : {}),
         });
       }
@@ -3249,7 +3299,7 @@ export class BuildSession {
       const eligible: UpgradeSuggestion[] = [];
       for (const s of out) {
         if (s.error !== undefined) continue;
-        const why = modsUnsupported(byRow.get(s.slot)!, s.empty);
+        const why = modsUnsupported(byRow.get(s.slot)!, s.empty, poe2, s.slot === targetSlot);
         if (why !== undefined) s.modsError = why;
         else if (targetSlot || !unrankedSlotOnly(s)) eligible.push(s);
       }
@@ -3274,9 +3324,16 @@ export class BuildSession {
             s.suggestedViscera = ranking.candidates.map((c) => ({ name: c.name, score: c.score }));
             continue;
           }
-          const command = tradeQueryCommand({ slot: s.slot, league: 'Standard', includeScourge: false, includeCorrupted: false });
+          const command = poe2
+            ? tradeQueryCommand({ slot: s.slot, league: 'Standard', includeCorrupted: false }, 'poe2')
+            : tradeQueryCommand({ slot: s.slot, league: 'Standard', includeScourge: false, includeCorrupted: false });
           const raw = await this.bridge.send<{ ok: true } & TradeQueryRaw>(command, TRADE_QUERY_TIMEOUT_MS);
           s.suggestedMods = topTradeMods(raw, modsPerSlot);
+          const kind = byRow.get(s.slot)?.kind;
+          if (poe2 && s.suggestedMods.length === 0 && (kind === 'flask' || kind === 'charm')) {
+            delete s.suggestedMods;
+            s.modsError = poe2FlaskModsText(kind);
+          }
         } catch (e) {
           // The same rule for a Viscera ranking: a failure the engine reported (one part's probe, its
           // candidate list, its scores) becomes the slot's modsError; one saying the build may differ
@@ -3321,12 +3378,7 @@ export class BuildSession {
 // Phase 6: Scenario presets and buff-name aliases
 // ---------------------------------------------------------------------------
 
-interface ScenarioPreset {
-  description: string;
-  options: Record<string, unknown>;
-}
-
-const SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
+const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
   mapping: {
     description: 'Standard map-clear: full buffs, all charges, onslaught, flasks active.',
     options: {
@@ -3395,7 +3447,13 @@ const SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
   },
 };
 
-export const SCENARIO_NAMES = Object.keys(SCENARIO_PRESETS) as unknown as readonly [string, ...string[]];
+/** Each game's presets (PoE2's in poe2-presets.ts). */
+const SCENARIO_PRESETS: Record<Game, Record<string, ScenarioPreset>> = { poe1: POE1_SCENARIO_PRESETS, poe2: POE2_SCENARIO_PRESETS };
+
+/** Every preset name of either game (the tools' enum; each call checks the name against its game's presets). */
+export const SCENARIO_NAMES = [
+  ...new Set([...Object.keys(POE1_SCENARIO_PRESETS), ...Object.keys(POE2_SCENARIO_PRESETS)]),
+] as unknown as readonly [string, ...string[]];
 export type ScenarioName = (typeof SCENARIO_NAMES)[number];
 
 /**
@@ -3417,6 +3475,9 @@ export const BUFF_KEY_MAP: Record<string, string> = {
   chilled: 'conditionChilled',
   bossEnemy: 'enemyIsBoss',
 };
+
+/** Each game's buff aliases (BUFF_KEY_MAP is PoE1's; PoE2's in poe2-presets.ts). */
+export const BUFF_KEY_MAPS: Record<Game, Record<string, string>> = { poe1: BUFF_KEY_MAP, poe2: POE2_BUFF_KEY_MAP };
 
 /**
  * Keys PoB's config tab honours that are absent from ConfigOptions.lua.
@@ -4286,7 +4347,10 @@ export interface DiagnosticCheck {
 /** One row of the bridge's `upgradeSlots`: an item slot PoB's calculations use. */
 export interface UpgradeSlot {
   slot: string;
-  kind: 'gear' | 'flask' | 'treeJewel' | 'abyssal' | 'treeGated';
+  /** PoE2 also: charm (charm slots), jewel (gear jewel sockets), limb (Transcendent Limb slots). */
+  kind: 'gear' | 'flask' | 'treeJewel' | 'abyssal' | 'treeGated' | 'charm' | 'jewel' | 'limb';
+  /** PoE2: the charm slots the item in the slot gives. */
+  charmSlots?: number;
   occupied: boolean;
   /** Abyssal sockets: the slot of the item that has the socket. */
   parentSlot?: string;
@@ -4335,11 +4399,55 @@ export const MAX_SUGGEST_TREE_JEWELS = 16;
  * an empty or unmeasured jewel / abyssal socket, or an empty Wickerman slot.
  */
 export function unrankedSlotOnly(s: Pick<UpgradeSuggestion, 'priority' | 'kind' | 'empty'>): boolean {
-  return s.priority === null && (s.kind === 'treeJewel' || s.kind === 'abyssal' || (s.kind === 'treeGated' && s.empty));
+  return s.priority === null && (s.kind === 'treeJewel' || s.kind === 'abyssal' || s.kind === 'jewel' || (s.kind === 'treeGated' && s.empty));
+}
+
+/** PoE2: why a flask or charm slot gets no suggested mods (its mods move none of the stats PoB weighs). */
+function poe2FlaskModsText(kind: 'flask' | 'charm'): string {
+  return `Path of Exile 2 ${kind} mods (recovery, charges, duration, guard, ...) move none of the stats Path of Building weighs ` +
+    '(DPS, EHP) on most builds, so no weighted search ranks them; search_trade_mods lists them and generate_trade_search ' +
+    'weightAdjustments weighs the ones you want';
+}
+
+/** "flask", "tincture" or "charm": what the slot holds, for notes. */
+function activeSlotWord(row: UpgradeSlot): string {
+  return row.kind === 'charm' ? 'charm' : row.tincture ? 'tincture' : 'flask';
+}
+
+/**
+ * PoE2: for each measured row whose item gives charm slots, the active charm slots its unequip variant turns off so
+ * no more charms are active than the slots left (the last active charm slots first); none when none need to be.
+ * The active charms come from every slot (`allSlots`), not only the measured rows (a `slot` call measures one).
+ */
+function charmsTurnedOff(
+  rows: UpgradeSlot[],
+  allSlots: UpgradeSlot[],
+  charms: { active: number; limit: number } | undefined,
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (!charms) return out;
+  const activeCharms = allSlots.filter((r) => r.kind === 'charm' && r.active === true && r.occupied).map((r) => r.slot);
+  for (const r of rows) {
+    if (!r.occupied || !r.charmSlots) continue;
+    const excess = charms.active - Math.max(0, charms.limit - r.charmSlots);
+    if (excess > 0) out.set(r.slot, activeCharms.slice(-excess));
+  }
+  return out;
 }
 
 /** Why PoB's trade query generator gives a suggest_upgrades slot no suggested mods, or undefined when it can. */
-function modsUnsupported(row: UpgradeSlot, empty: boolean): string | undefined {
+function modsUnsupported(row: UpgradeSlot, empty: boolean, poe2 = false, targeted = false): string | undefined {
+  if (poe2) {
+    if (row.kind === 'limb') {
+      return "Transcendent Limbs are always normal items with fixed implicits, and Path of Building's trade data has no category for them: there are no mods to weigh";
+    }
+    if (row.kind === 'charm' && empty) {
+      return 'Empty charm slot: a charm search weighs the mods of the charm in the slot (its base decides them, and the search is filtered by its base type), so equip a charm first';
+    }
+    // Flask and charm mods (recovery, charges, duration, guard, ...) seldom move DPS or EHP: searched only when asked for.
+    if ((row.kind === 'flask' || row.kind === 'charm') && !targeted) return `${poe2FlaskModsText(row.kind)}; pass slot to run the search anyway`;
+    return undefined;
+  }
   if (row.kind === 'treeGated' && empty && !WICKERMAN_SLOTS.has(row.slot)) {
     return 'Empty graft slot: a graft search weighs the mods the graft in the slot can roll (its base decides them), so equip a graft first';
   }
