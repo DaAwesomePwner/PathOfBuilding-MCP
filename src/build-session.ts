@@ -2590,9 +2590,10 @@ export class BuildSession {
    * The weakest enabled support of a group (the smallest CombinedDPS loss when
    * removed), then each candidate in its place, at level 20 / quality 20 on
    * PoE1. PoE2: at the gem's natural maximum level and quality 0, and a
-   * candidate of the same support family as a support in the group is tested
-   * in that support's place (`replaces`), since Path of Building applies only
-   * one of a family. A candidate the engine refuses (unknown gem, ...)
+   * candidate of the same support family as supports in the group is tested
+   * in the place of the last of them (`replaces`; earlier ones it supersedes
+   * are listed in `supersedes`), since Path of Building applies only the last
+   * of a family. A candidate the engine refuses (unknown gem, ...)
    * carries its error and null numbers; any other failure fails the call.
    */
   async compareSupports(
@@ -2629,8 +2630,11 @@ export class BuildSession {
       }
       const w = weakest;
 
-      // PoE2: a candidate of a family the group already has goes in that support's place.
+      // PoE2: a candidate of a family the group already has goes in the place of the last support of that
+      // family (the one Path of Building applies: a later one supersedes the earlier), so it supersedes
+      // the earlier ones as that support did.
       const places = new Map<string, { name: string; gemIndex: number }>();
+      const supersededBy = new Map<string, Array<{ name: string; gemIndex: number }>>();
       if (poe2) {
         for (const name of candidates) {
           const gem = await this.bridge
@@ -2640,8 +2644,10 @@ export class BuildSession {
               if (e instanceof UserError) return undefined; // refused below, with the engine's error
               throw e;
             });
-          const mate = gem ? familyMates(group, gem)[0] : undefined;
-          if (mate) places.set(name, { name: mate.name, gemIndex: mate.index });
+          const mates = gem ? familyMates(group, gem).sort((a, b) => a.index - b.index) : [];
+          const last = mates[mates.length - 1];
+          if (last) places.set(name, { name: last.name, gemIndex: last.index });
+          if (mates.length > 1) supersededBy.set(name, mates.slice(0, -1).map((m) => ({ name: m.name, gemIndex: m.index })));
         }
       }
 
@@ -2658,7 +2664,15 @@ export class BuildSession {
         const r = swaps[i];
         const dps = r.stats ? toNumber(r.stats.CombinedDPS) : null;
         const replaces = places.get(name);
-        return { name, dps, dpsDelta: dps === null ? null : dps - baselineDPS, error: r.error, ...(replaces ? { replaces } : {}) };
+        const supersedes = supersededBy.get(name);
+        return {
+          name,
+          dps,
+          dpsDelta: dps === null ? null : dps - baselineDPS,
+          error: r.error,
+          ...(replaces ? { replaces } : {}),
+          ...(supersedes ? { supersedes } : {}),
+        };
       });
       results.sort((a, b) => (b.dps ?? -Infinity) - (a.dps ?? -Infinity));
 
@@ -4122,8 +4136,10 @@ export interface SupportCandidate {
   dps: number | null;
   dpsDelta: number | null;
   error: string | null;
-  /** PoE2: the support of the same family the candidate was tested in place of (not the weakest support). */
+  /** PoE2: the support of the same family the candidate was tested in place of (not the weakest support): the last one of that family in the group, the one Path of Building applies. */
   replaces?: { name: string; gemIndex: number };
+  /** PoE2: earlier supports of that family in the group, which the candidate supersedes (they stay, doing nothing). */
+  supersedes?: Array<{ name: string; gemIndex: number }>;
 }
 
 export interface SupportComparison {

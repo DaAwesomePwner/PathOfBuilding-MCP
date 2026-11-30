@@ -13,7 +13,8 @@
 //      unequip_item undo exactly; game-copied item text (`Item Class:`).
 //   2. Charms: set_flask_active on charm slots (refusals, unchanged, undo,
 //      crash replay); compare_items `activate` and the inactive-slot refusal;
-//      the charm limit (what-ifs refused, commits noted, listings noted).
+//      the charm limit (every what-if over it refused, also in a multi-variant
+//      call while the build is over it; commits noted, listings noted).
 //   3. Parity, bit exact: evaluate_changes (probe) vs apply_changes vs
 //      swap_item (+ set_flask_active / allocate_nodes) for gear, a charm, a
 //      Mana flask, a jewel in a gear jewel socket and in a passive-tree
@@ -309,14 +310,22 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(listed.length === 3 && listed.every((i) => cap.test(i.note ?? '')), `listing notes: ${JSON.stringify(listed.map((i) => i.note))}`);
   const slotNotes = (await session.getValidSlots()).filter((s) => s.kind === 'charm');
   assert(slotNotes.every((s) => cap.test(s.note ?? '')), 'list_valid_slots notes too');
-  // A what-if that changes no charm slot and leaves the committed overflow as it is (same count and limit) is
-  // evaluated, and gives the numbers the commit gives (the same charm objects in the same slots).
-  const ring = await session.probe({ stats: STATS, variants: [{ items: [{ slot: 'Ring 1', itemText: RING }] }] });
-  assert(ring.results[0].error === undefined, `a ring what-if over the cap: ${ring.results[0].error}`);
-  const ringSwap = await session.swapItemWithDiff('Ring 1', RING);
-  assert(cap.test(ringSwap.note ?? ''), `ring swap over the cap is noted: ${ringSwap.note}`);
-  assertSameStats('ring what-if over the cap vs swap_item', ring.results[0].stats as Stats, await committedStats(session), STATS);
+  // While the build is over the cap, every what-if that stays over it is refused, whatever it changes: one call
+  // reuses a calculator env, and an earlier charm variant changes the charm table a later variant fills. One
+  // that turns a charm off runs, with the commit's numbers.
+  const mixed = await session.probe({ stats: STATS, variants: [
+    { items: [{ slot: 'Charm 3', itemText: RUBY_CHARM }] },
+    { items: [{ slot: 'Ring 1', itemText: RING }] },
+    { items: [{ slot: 'Ring 1', itemText: RING }], flasks: [{ slot: 'Charm 3', active: false }] },
+  ] });
+  assert(mixed.results[0].userError === true && cap.test(mixed.results[0].error ?? ''), `charm variant over the cap: ${mixed.results[0].error}`);
+  assert(mixed.results[1].userError === true && cap.test(mixed.results[1].error ?? '') && /not be reproducible/.test(mixed.results[1].error ?? ''), `ring variant over the cap: ${mixed.results[1].error}`);
+  assert(mixed.results[2].error === undefined, `ring variant with a charm turned off: ${mixed.results[2].error}`);
+  await session.applyChanges({ items: [{ slot: 'Ring 1', itemText: RING }], flasks: [{ slot: 'Charm 3', active: false }] });
+  assertSameStats('ring + charm off: probe vs apply_changes', mixed.results[2].stats as Stats, await committedStats(session), STATS);
   await session.undoLastChange();
+  const cmpRing = await session.compareItems('Ring 1', [RING, RING]);
+  assert(cmpRing.candidates.every((c) => c.error !== null && cap.test(c.error)), `compare_items with a ring over the cap: ${JSON.stringify(cmpRing.candidates.map((c) => c.error))}`);
   // apply_changes notes it too.
   await session.undoLastChange();
   const applied = await session.applyChanges({ flasks: [{ slot: 'Charm 3', active: true }] });

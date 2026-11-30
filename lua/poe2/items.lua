@@ -27,14 +27,15 @@
 --     and refills for every pass, so which charms count when more are active
 --     is not defined: it changes with the item objects (a what-if parses its
 --     own) and with the table's history, even for the same charms (turning an
---     equipped charm on or off adds no object but refills the table). So a
---     what-if that ends with more active charms than the limit is a user error
---     (its numbers could not be reproduced by the commit) when it changes a
---     charm slot (an item or its active flag) or the overflow itself (the
---     count of active charms or the limit, e.g. a belt with fewer charm
---     slots); one that leaves an overflow the committed build already has as
---     it is (same count and limit, no charm slot changed) is evaluated. A
---     committed change that leaves too many active gets a note (swap_item,
+--     equipped charm on or off adds no object but refills the table, and a
+--     probe call reuses one calculator env across its variants, so an
+--     earlier charm variant changes the table a later variant fills). So
+--     every what-if (calculator or full recalculation) that ends with more
+--     active charms than the limit is a user error, whatever it changes (its
+--     numbers could not be reproduced by the commit), also while the
+--     committed build is over the limit: turning a charm off in the same
+--     variant lets it run. A committed change that leaves too many active
+--     gets a note (swap_item,
 --     unequip_item, set_flask_active, apply_changes, set_config,
 --     allocate_nodes / deallocate_nodes).
 return function(ctx)
@@ -144,21 +145,9 @@ return function(ctx)
 		return extra
 	end
 
-	function gameCompat.whatIfRefusal(env, checked)
+	function gameCompat.whatIfRefusal(env, _checked)
 		local o = charmOverflow(env)
 		if not o then return nil end
-		local touches = false
-		for _, p in ipairs(checked.items or { }) do
-			if isCharmSlot(p.slot) then touches = true end
-		end
-		for _, f in ipairs(checked.flasks or { }) do
-			if isCharmSlot(f.slot) then touches = true end
-		end
-		if not touches then
-			-- The committed build's own overflow, left as it is.
-			local c = committedOverflow()
-			if c and c.active == o.active and c.limit == o.limit then return nil end
-		end
 		return overflowText(o, "After this change ") .. ", so the result would not be reproducible. Turn a charm off in the "
 			.. "same variant (flasks: [{ slot, active: false }]) or first with set_flask_active, or equip a belt with more charm slots"
 	end

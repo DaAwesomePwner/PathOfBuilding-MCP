@@ -162,7 +162,7 @@ function gameCompat.slotRow(_slot, _row, _item) end
 function gameCompat.commitNote(note) return note end
 -- Probe: a user error message when a what-if's result (its calculator or
 -- full-recalc env) is not reproducible (PoE2: more active charms than the
--- charm limit, with a charm slot changed), else nil.
+-- charm limit), else nil.
 function gameCompat.whatIfRefusal(_env, _checked) return nil end
 -- The mod config Calcs.lua sums a "Spec:<X>Inc" output with (PoB: the tree's
 -- mods; PoB-PoE2 sums Spec:LifeInc over every source).
@@ -4419,29 +4419,48 @@ end
 -- unchanged (a fresh table with the same keys can iterate in another order,
 -- which PoB-PoE2's save follows).
 -- Stat set tables buildEdit.writeStatSet took off a gem (newest last, at
--- most 64), offered to a restore before the live ones, so an undo of a stat
--- set change gives the gem its very table back.
+-- most 64). A restore offers them before the live tables of the same
+-- content, so an undo of a stat set change gives the gem its very table
+-- back; a retired table a gem holds again (a what-if put it back) is offered
+-- once, as that gem's. No table is ever given to two gems.
 gameCompat.retiredStatSets = { }
 
 function gameCompat.gemTablePool(tab)
-	local pool = { }
-	for _, t in ipairs(gameCompat.retiredStatSets) do
-		local key = "statSet\0" .. dkjson.encode(gameCompat.tablePairs(t, 1))
+	local pool, seen = { }, { }
+	local function offer(field, t)
+		if seen[t] then return end
+		seen[t] = true
+		local key = field .. "\0" .. dkjson.encode(gameCompat.tablePairs(t, 1))
 		pool[key] = pool[key] or { }
-		table.insert(pool[key], 1, t)
+		table.insert(pool[key], t)
 	end
+	-- restoreGemTables takes from the end of each list: live tables go in
+	-- first, retired ones (oldest first) after, so the newest retired table
+	-- of a content is taken first.
 	for _, set in pairs(tab.skillSets) do
 		for _, group in ipairs(set.socketGroupList) do
 			for _, gem in ipairs(group.gemList or { }) do
 				for _, field in ipairs(gameCompat.GEM_TABLE_FIELDS) do
-					local t = gem[field]
-					if type(t) == "table" then
-						local key = field .. "\0" .. dkjson.encode(gameCompat.tablePairs(t, 1))
-						pool[key] = pool[key] or { }
-						table.insert(pool[key], t)
-					end
+					if type(gem[field]) == "table" then offer(field, gem[field]) end
 				end
 			end
+		end
+	end
+	local live = { }
+	for t in pairs(seen) do live[t] = true end
+	for _, t in ipairs(gameCompat.retiredStatSets) do
+		if not live[t] then
+			-- Not offered yet: put it after the live ones of its content.
+			offer("statSet", t)
+		else
+			-- Live again: move it to the end of its list, offered before the
+			-- other live tables of its content (it is still offered once).
+			local key = "statSet\0" .. dkjson.encode(gameCompat.tablePairs(t, 1))
+			local list = pool[key]
+			for i = #(list or { }), 1, -1 do
+				if list[i] == t then table.remove(list, i) break end
+			end
+			if list then table.insert(list, t) end
 		end
 	end
 	return pool
