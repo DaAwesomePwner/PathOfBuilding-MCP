@@ -139,6 +139,21 @@ return function(ctx)
 		return env and charmOverflow(env)
 	end
 
+	-- The committed build's active charm count and the limit CalcPerform
+	-- compares it with (as charmOverflow reads them), or nil without charm
+	-- support (lua/poe2/trade.lua: a search that evaluates an inactive charm
+	-- slot active).
+	function slotChecks.committedCharms()
+		local env = build.calcsTab and build.calcsTab.mainEnv
+		local modDB = env and env.modDB
+		if not (env and type(env.charms) == "table" and type(modDB) == "table" and type(modDB.Sum) == "function") then return nil end
+		local active = 0
+		for _ in pairs(env.charms) do active = active + 1 end
+		local limit = modDB:Override(nil, "CharmLimit") or modDB:Sum("BASE", nil, "CharmLimit")
+		if type(limit) ~= "number" then return nil end
+		return active, limit
+	end
+
 	function gameCompat.whatIfBlock()
 		local o = committedOverflow()
 		if not o then return nil end

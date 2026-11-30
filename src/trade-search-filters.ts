@@ -40,15 +40,18 @@ export const influenceTradeId = (influence: string) => `pseudo.pseudo_has_${infl
 
 /**
  * How many weight filters fit next to the other filters: 36 filters in all (2 base filters, each option filter,
- * each distinct influence / required mod id).
+ * each distinct influence / required mod id). PoE2 (raw.maxFilters: the generator's own limit, 35): its unique
+ * searches exclude mirrored items only when asked to, as PoB-PoE2's FinishQuery counts them.
  */
-function weightFilterBudget(args: TradeSearchArgs): number {
-  // Unique searches always carry PoB's "not mirrored" filter.
-  const optionFilters = (args.includeMirrored === false || args.unique !== undefined ? 1 : 0) + (args.maxPrice ? 1 : 0) + (args.maxLevel ? 1 : 0)
+function weightFilterBudget(args: TradeSearchArgs, raw: TradeQueryRaw): number {
+  const max = raw.maxFilters ?? MAX_FILTERS;
+  // PoE1 unique searches always carry PoB's "not mirrored" filter.
+  const notMirrored = args.includeMirrored === false || (raw.maxFilters === undefined && args.unique !== undefined);
+  const optionFilters = (notMirrored ? 1 : 0) + (args.maxPrice ? 1 : 0) + (args.maxLevel ? 1 : 0)
     + (args.sockets ? 1 : 0) + (args.links ? 1 : 0);
   // Distinct "and" ids: a required pseudo_has_<influence>_influence also named in influences is emitted once.
   const andFilters = new Set([...(args.influences ?? []).map(influenceTradeId), ...(args.requiredMods ?? []).map((m) => m.tradeId)]).size;
-  return MAX_FILTERS - 2 - optionFilters - andFilters;
+  return max - 2 - optionFilters - andFilters;
 }
 
 /** Applies weight adjustments, the filter cap (pinning adjusted filters), the min override and required mods. */
@@ -74,13 +77,19 @@ export function applyWeightFilters(args: TradeSearchArgs, raw: TradeQueryRaw): W
   }
 
   const requiredMods = args.requiredMods ?? [];
-  const budget = weightFilterBudget(args);
+  const budget = weightFilterBudget(args, raw);
   if (pinned.length > budget) {
-    throw new UserError(`Too many weightAdjustments: ${pinned.length} filters are pinned but only ${budget} fit with the other filters (limit ${MAX_FILTERS}).`);
+    throw new UserError(`Too many weightAdjustments: ${pinned.length} filters are pinned but only ${budget} fit with the other filters (limit ${raw.maxFilters ?? MAX_FILTERS}).`);
   }
   const kept = [...pinned, ...unpinned.slice(0, budget - pinned.length)].sort((a, b) => b.weight - a.weight);
   const dropped = unpinned.slice(budget - pinned.length);
   if (kept.length === 0) {
+    // PoE2 (raw.maxFilters): flask and charm mods change none of the stats PoB weighs (recovery, charges, guard, ...).
+    if (raw.maxFilters !== undefined && (raw.flaskType === 'life' || raw.flaskType === 'mana' || raw.flaskType === 'charm')) {
+      throw new UserError(`Path of Exile 2 ${raw.flaskType === 'charm' ? 'charm' : 'flask'} mods (recovery, charges, duration, guard, ...) ` +
+        `move none of the stats Path of Building weighs, so no weighted search can rank them for ${args.slot}. Weigh the mods you want ` +
+        `yourself: weightAdjustments with their ids from search_trade_mods (slot "${args.slot}"), or requiredMods.`);
+    }
     const what = args.unique === 'Megalomaniac' ? 'no cluster notables' : 'no mods';
     throw new UserError(`Path of Building found ${what} that raise the chosen stat weights for ${args.unique ?? args.slot}; ` +
       `change statWeights or add weightAdjustments.${args.unique === "Watcher's Eye" ? ' Watcher\'s Eye mods count only while the build uses the aura they name.' : ''}`);

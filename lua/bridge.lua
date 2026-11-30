@@ -4992,6 +4992,9 @@ local TRADE_PSEUDO_MAP = {
 	["3261801346"] = "pseudo.pseudo_total_dexterity",
 	["328541901"] = "pseudo.pseudo_total_intelligence",
 }
+-- What differs per game in trade searches (lua/poe2/trade.lua replaces
+-- fields on PoE2); filled in below.
+local tradeCompat = { }
 -- The stat hash PoB's FinishQuery keys pseudoMap / ignoredStats by.
 local function tradeStatHash(id)
 	return type(id) == "string" and not id:find("^pseudo%.") and id:match("^[a-z]+%.stat_(%d+)$") or nil
@@ -5209,7 +5212,7 @@ local function tradeIdTexts(st, ids)
 			userError("Unknown trade stat id '" .. tostring(id) .. "'; use search_trade_mods to find valid ids")
 		end
 		out[#out + 1] = { id = id, text = text }
-		local pseudo = tradePseudoFor(id)
+		local pseudo = tradeCompat.pseudoFor(id)
 		if pseudo and st.texts[pseudo] then out[#out + 1] = { id = pseudo, text = st.texts[pseudo] } end
 	end
 	return out
@@ -5231,7 +5234,6 @@ end
 -- set) is installed only once FinishQuery has run its item calculation (at
 -- its WeightedRatioOutputs call; from the start when that is missing) and
 -- removed as soon as the local is set.
-local tradeCompat = { }
 function tradeCompat.fingerprintDiff(a, b)
 	for i = 1, math.max(#a, #b) do
 		if a[i] ~= b[i] then return tostring(a[i]) .. " -> " .. tostring(b[i]) end
@@ -5312,10 +5314,14 @@ end
 -- mod list the search weighs (Pearl of Tsoatha's list is built per search
 -- from Data/PearlSupports.lua). PoB's popup offers neither a jewel type nor
 -- a mirrored option for them (FinishQuery then always excludes mirrored items).
+-- search_trade_mods lists the pool from `kinds` (the mod lists) in `category`
+-- (none: every entry), with PoB's pseudo stats when `pseudo` is set;
+-- `defaultSlot`: a search without a slot uses PoB's own pick.
 tradeCompat.UNIQUES = {
-	["Megalomaniac"] = { flag = "calcNodesInsteadOfMods", modData = "PassiveNode" },
-	["Watcher's Eye"] = { flag = "watchersEye", modData = "WatchersEye" },
-	["Pearl of Tsoatha"] = { flag = "pearl" },
+	["Megalomaniac"] = { flag = "calcNodesInsteadOfMods", modData = "PassiveNode", kinds = { "PassiveNode" }, defaultSlot = true },
+	["Watcher's Eye"] = { flag = "watchersEye", modData = "WatchersEye", category = "AnyJewel", kinds = { "WatchersEye", "Corrupted" },
+		pseudo = true },
+	["Pearl of Tsoatha"] = { flag = "pearl", category = "Ring", kinds = { } },
 }
 
 -- Refused unless this PoB's generator has the search (feature detection).
@@ -5529,13 +5535,89 @@ function tradeCompat.customModData(gen, category, item)
 	return md, unmatched
 end
 
+-- The hooks lua/poe2/trade.lua replaces on PoE2 (its slots, options, pseudo
+-- stats, mod kinds and query shape differ). `slot` resolves the slot of a
+-- search (tradeSlotOrError); `pseudoFor` / `ignoredFor` / PSEUDO_MAP are
+-- PoB's pseudo total merging; `modKinds` the mod lists search_trade_mods
+-- reads for a slot; KIND_LABELS the type it gives a unique's mod list
+-- (else the list's name) and NO_CATEGORY_KINDS those it lists without an
+-- item category;
+-- `afterStart` runs once StartQuery has built the search's context;
+-- `maxFilters` is the generator's own filter limit (nil: the server's 36);
+-- `state` the generator, its TradeHelpers and the trade stat texts.
+tradeCompat.state = tradeStateOrError
+tradeCompat.slot = tradeSlotOrError
+tradeCompat.pseudoFor = tradePseudoFor
+tradeCompat.ignoredFor = tradeIgnoredFor
+tradeCompat.PSEUDO_MAP = TRADE_PSEUDO_MAP
+tradeCompat.KIND_LABELS = { WatchersEye = "Explicit", PassiveNode = "Explicit" }
+tradeCompat.NO_CATEGORY_KINDS = { PassiveNode = true }
+function tradeCompat.modKinds(_slotName) return { "Explicit", "Implicit", "Corrupted" } end
+function tradeCompat.afterStart(_gen, _info) end
+function tradeCompat.maxFilters(_gen) return nil end
+
+-- The generator's options for a search (`o`: the command's options; `c`:
+-- the resolved search) and the influence filters to require; PoB's popup
+-- defaults: corrupted mods unless the current item is already corrupted;
+-- eldritch choice and talisman toggle only on their slots.
+function tradeCompat.options(o, c)
+	local item, unique, slot = c.item, c.unique, c.slot
+	local influences = o.influences or { }
+	local options = {
+		statWeights = c.statWeights,
+		includeCorrupted = o.includeCorrupted,
+		includeMirrored = o.includeMirrored ~= false,
+		-- PoB's popup has no scourge option for jewel slots.
+		includeScourge = o.includeScourge == true and c.jewelType == nil and not c.custom,
+		jewelType = c.jewelType,
+		influence1 = influenceIndex(influences[1]),
+		influence2 = influenceIndex(influences[2]),
+		maxPrice = tonumber(o.maxPrice),
+		maxPriceType = o.maxPriceType,
+		maxLevel = tonumber(o.maxLevel),
+		sockets = tonumber(o.sockets),
+		links = tonumber(o.links),
+	}
+	if options.includeCorrupted == nil then options.includeCorrupted = not (item and item.corrupted) end
+	if unique ~= nil then
+		-- As PoB's popup for the unique rows: no mirrored option (FinishQuery
+		-- then excludes mirrored items), corrupted mods on by default (the
+		-- Megalomaniac row's box is off: its notables are weighed, not mods).
+		-- The caller refuses the options these searches do not take.
+		options.special = { itemName = unique }
+		options.includeMirrored = nil
+		options.includeScourge = false
+		if unique == "Megalomaniac" then options.includeCorrupted = false
+		elseif o.includeCorrupted == nil then options.includeCorrupted = true end
+	elseif c.custom then
+		-- StartQuery's special branch builds the test item from the slot's item without a trade category
+		-- (an unknown name sets no flag); the category and filters are set on its context below.
+		options.special = { itemName = c.category }
+	elseif ELDRITCH_SLOTS[slot.slotName] then
+		options.includeEldritch = ELDRITCH_OPTIONS[tonumber(o.eldritchIndex) or 1] or ELDRITCH_OPTIONS[1]
+	end
+	if unique == nil and slot.slotName == "Amulet" then options.includeTalisman = o.includeTalisman == true end
+	-- PoB without influence support (2.68+): require the influences with the
+	-- same trade filters 2.67 added (the weights cannot use them there).
+	local influenceIds = { }
+	if not findUpvalue(c.gen.FinishQuery, "hasInfluenceModIds") then
+		for _, idx in ipairs({ options.influence1, options.influence2 }) do
+			if idx > 1 then
+				influenceIds[#influenceIds + 1] = "pseudo.pseudo_has_"
+					.. string.lower(itemLib.influenceInfo.default[idx - 1].display) .. "_influence"
+			end
+		end
+	end
+	return options, influenceIds
+end
+
 local function runTradeQuery(cmd)
 	local st = tradeStateOrError()
 	local unique = cmd.unique
 	local slot, queryStr, category, jewelType, flask
 	if unique ~= nil then
-		-- slot is nil only for a Megalomaniac search on a build without a usable socket.
-		if cmd.slot == nil and unique ~= "Megalomaniac" then userError(tostring(unique) .. " searches need a slot") end
+		-- slot is nil only for a Megalomaniac search on a build without a usable socket (`defaultSlot`: PoB picks one).
+		if cmd.slot == nil and not (tradeCompat.UNIQUES[unique] or { }).defaultSlot then userError(tostring(unique) .. " searches need a slot") end
 		slot, category, queryStr = tradeCompat.uniqueSlot(st.gen, unique, cmd.slot, cmd.jewelType, cmd.flaskType)
 		local missing = unique == "Megalomaniac" and tradeCompat.megalomaniacMissing(st.gen) or { }
 		if #missing > 0 then
@@ -5547,14 +5629,14 @@ local function runTradeQuery(cmd)
 				.. "convert_tree_to_latest moves the build to the latest tree, which has them")
 		end
 	else
-		slot, queryStr, category, jewelType, flask = tradeSlotOrError(cmd.slot, st.helpers, cmd.jewelType, cmd.flaskType)
+		slot, queryStr, category, jewelType, flask = tradeCompat.slot(cmd.slot, st.helpers, cmd.jewelType, cmd.flaskType)
 	end
 	local statWeights = tradeStatWeights(cmd.statWeights)
 	local idTexts = tradeIdTexts(st, cmd.tradeIds)
 	-- A weight on a stat PoB leaves out of the weights would count it twice
 	-- (the pseudo totals already include it): name the totals to adjust.
 	for _, id in ipairs(cmd.adjustmentIds or { }) do
-		local totals = tradeIgnoredFor(id)
+		local totals = tradeCompat.ignoredFor(id)
 		if totals then
 			userError("weightAdjustments cannot weigh " .. id .. " (" .. tostring(st.texts[id])
 				.. "): Path of Building leaves it out of weighted searches because "
@@ -5589,43 +5671,10 @@ local function runTradeQuery(cmd)
 		queryItemsTab = setmetatable({ items = setmetatable({ [standInId] = item }, { __index = build.itemsTab.items }) },
 			{ __index = build.itemsTab })
 	end
-	local influences = o.influences or { }
-	local options = {
-		statWeights = statWeights,
-		includeCorrupted = o.includeCorrupted,
-		includeMirrored = o.includeMirrored ~= false,
-		-- PoB's popup has no scourge option for jewel slots.
-		includeScourge = o.includeScourge == true and jewelType == nil and not customMd,
-		jewelType = jewelType,
-		influence1 = influenceIndex(influences[1]),
-		influence2 = influenceIndex(influences[2]),
-		maxPrice = tonumber(o.maxPrice),
-		maxPriceType = o.maxPriceType,
-		maxLevel = tonumber(o.maxLevel),
-		sockets = tonumber(o.sockets),
-		links = tonumber(o.links),
-	}
-	-- PoB's popup defaults: corrupted mods unless the current item is already
-	-- corrupted; eldritch choice and talisman toggle only on their slots.
-	if options.includeCorrupted == nil then options.includeCorrupted = not (item and item.corrupted) end
-	if unique ~= nil then
-		-- As PoB's popup for the unique rows: no mirrored option (FinishQuery
-		-- then excludes mirrored items), corrupted mods on by default (the
-		-- Megalomaniac row's box is off: its notables are weighed, not mods).
-		-- The caller refuses the options these searches do not take.
-		options.special = { itemName = unique }
-		options.includeMirrored = nil
-		options.includeScourge = false
-		if unique == "Megalomaniac" then options.includeCorrupted = false
-		elseif o.includeCorrupted == nil then options.includeCorrupted = true end
-	elseif customMd then
-		-- StartQuery's special branch builds the test item from the slot's item without a trade category
-		-- (an unknown name sets no flag); the category and filters are set on its context below.
-		options.special = { itemName = category }
-	elseif ELDRITCH_SLOTS[slot.slotName] then
-		options.includeEldritch = ELDRITCH_OPTIONS[tonumber(o.eldritchIndex) or 1] or ELDRITCH_OPTIONS[1]
-	end
-	if unique == nil and slot.slotName == "Amulet" then options.includeTalisman = o.includeTalisman == true end
+	local options, influenceIds = tradeCompat.options(o, {
+		statWeights = statWeights, jewelType = jewelType, custom = customMd ~= nil, category = category,
+		item = item, unique = unique, slot = slot, gen = st.gen,
+	})
 
 	-- An inactive flask slot counts for nothing in PoB's calculations (every
 	-- weight would be 0): it is evaluated active for the call (with a
@@ -5643,17 +5692,6 @@ local function runTradeQuery(cmd)
 	gen.lastMaxPrice, gen.lastMaxPriceTypeIndex, gen.lastMaxLevel = nil, nil, nil
 	gen.tradeTypeIndex = tradeTypeIndex
 	gen.calcContext = { }
-	-- PoB without influence support (2.68+): require the influences with the
-	-- same trade filters 2.67 added (the weights cannot use them there).
-	local influenceIds = { }
-	if not findUpvalue(gen.FinishQuery, "hasInfluenceModIds") then
-		for _, idx in ipairs({ options.influence1, options.influence2 }) do
-			if idx > 1 then
-				influenceIds[#influenceIds + 1] = "pseudo.pseudo_has_"
-					.. string.lower(itemLib.influenceInfo.default[idx - 1].display) .. "_influence"
-			end
-		end
-	end
 	local captured = nil
 	gen.requesterContext = nil
 	gen.requesterCallback = function(_ctx, json, errMsg) captured = { json = json, err = errMsg } end
@@ -5684,6 +5722,7 @@ local function runTradeQuery(cmd)
 		end
 		gen:StartQuery(querySlot, options)
 		local co = gen.calcContext.co
+		if co then tradeCompat.afterStart(gen, { slot = slot, category = category, flask = flask }) end
 		if customMd and co then
 			gen.calcContext.itemCategory, gen.calcContext.itemCategoryQueryStr = category, nil
 			gen.calcContext.special = {
@@ -5759,7 +5798,7 @@ local function runTradeQuery(cmd)
 		unique = unique,
 		slot = slot and slot.slotName or dkjson.null,
 		flaskType = flask and flask.kind or nil,
-		baseType = customMd and custom.baseName or nil,
+		baseType = (customMd and custom.baseName) or (flask and flask.baseType) or nil,
 		unmatchedMods = customMd and unmatched or nil,
 		testBase = flask and flask.standIn or nil,
 		evaluatedActive = activated or nil,
@@ -5768,12 +5807,13 @@ local function runTradeQuery(cmd)
 		pseudoMap = (function()
 			local list = { }
 			for _, id in ipairs(cmd.tradeIds or { }) do
-				local pseudo = tradePseudoFor(id)
+				local pseudo = tradeCompat.pseudoFor(id)
 				if pseudo then list[#list + 1] = { from = id, to = pseudo } end
 			end
 			return list
 		end)(),
 		calcSeconds = elapsed,
+		maxFilters = tradeCompat.maxFilters(gen),
 	}
 end
 
@@ -5789,11 +5829,12 @@ local function searchTradeMods(cmd)
 		-- The pool does not depend on the slot: one given is checked as for generate_trade_search.
 		tradeCompat.uniqueOptions(st.gen, unique, cmd.jewelType, cmd.flaskType)
 		if cmd.slot ~= nil then tradeCompat.uniqueSlot(st.gen, unique, cmd.slot, cmd.jewelType, cmd.flaskType) end
-		category = ({ ["Watcher's Eye"] = "AnyJewel", ["Pearl of Tsoatha"] = "Ring" })[unique]
-		kinds = ({ ["Watcher's Eye"] = { "WatchersEye", "Corrupted" }, Megalomaniac = { "PassiveNode" } })[unique] or { }
+		local info = tradeCompat.UNIQUES[unique]
+		category, kinds = info.category, info.kinds or { }
 	else
 		local _
-		_, _, category = tradeSlotOrError(cmd.slot, st.helpers, cmd.jewelType, cmd.flaskType, true)
+		_, _, category = tradeCompat.slot(cmd.slot, st.helpers, cmd.jewelType, cmd.flaskType, true)
+		kinds = tradeCompat.modKinds(cmd.slot)
 	end
 	-- Grafts and tinctures: the bridge's own mod lists (every graft / tincture mod for an empty slot).
 	local modData = st.gen.modData
@@ -5805,7 +5846,7 @@ local function searchTradeMods(cmd)
 	local needle = tostring(cmd.query or ""):lower()
 	local found, seen = { }, { }
 	local preferredPseudo = { }
-	for _, pseudo in pairs(TRADE_PSEUDO_MAP) do preferredPseudo[pseudo] = true end
+	for _, pseudo in pairs(tradeCompat.PSEUDO_MAP) do preferredPseudo[pseudo] = true end
 	-- Only ids generate_trade_search accepts (present in TradeSiteStats.lua).
 	-- Single resistances/attributes point at their pseudo total, which is
 	-- listed first: PoB weighs those stats through the pseudo filter. Stats
@@ -5818,9 +5859,9 @@ local function searchTradeMods(cmd)
 			local entry = {
 				tradeId = id, text = text, type = kind,
 				preferred = preferredPseudo[id] or nil,
-				preferredTradeId = tradePseudoFor(id),
+				preferredTradeId = tradeCompat.pseudoFor(id),
 			}
-			local totals = tradeIgnoredFor(id)
+			local totals = tradeCompat.ignoredFor(id)
 			if totals then entry.weightable, entry.preferredTradeIds = false, totals end
 			found[#found + 1] = entry
 		end
@@ -5828,22 +5869,22 @@ local function searchTradeMods(cmd)
 	for _, kind in ipairs(kinds) do
 		for _, md in pairs(modData[kind] or { }) do
 			-- Megalomaniac's notables have no item category (its search weighs every one).
-			if (kind == "PassiveNode" or (category and md[category] ~= nil)) and md.tradeMod and type(md.tradeMod.id) == "string" then
-				add(md.tradeMod.id, tostring(md.tradeMod.text), (kind == "WatchersEye" or kind == "PassiveNode") and "Explicit" or kind)
+			if (tradeCompat.NO_CATEGORY_KINDS[kind] or (category and md[category] ~= nil)) and md.tradeMod and type(md.tradeMod.id) == "string" then
+				add(md.tradeMod.id, tostring(md.tradeMod.text), tradeCompat.KIND_LABELS[kind] or kind)
 			end
 		end
 	end
 	if unique == "Pearl of Tsoatha" then
 		for _, entry in ipairs(tradeCompat.pearlPool(st.texts)) do add(entry.id, entry.text, "Explicit") end
 	end
-	for _, entry in ipairs(unique ~= nil and unique ~= "Watcher's Eye" and { } or st.pseudo) do
+	for _, entry in ipairs(unique ~= nil and not tradeCompat.UNIQUES[unique].pseudo and { } or st.pseudo) do
 		local ignored = false
 		for _, pattern in ipairs(PSEUDO_IGNORED) do
 			if entry.id:find(pattern) then ignored = true break end
 		end
 		if not ignored then add(entry.id, entry.text, "Pseudo") end
 	end
-	local order = { Explicit = 1, Implicit = 2, Corrupted = 3, Pseudo = 4 }
+	local order = { Explicit = 1, Implicit = 2, Corrupted = 3, Enchant = 4, Rune = 5, Pseudo = 6 }
 	table.sort(found, function(a, b)
 		if (a.preferred or false) ~= (b.preferred or false) then return a.preferred == true end
 		if a.type ~= b.type then return order[a.type] < order[b.type] end
@@ -6951,6 +6992,19 @@ do
 		return text
 	end
 
+	-- PoB's influences (PoE2 has none: lua/poe2/itemdata.lua).
+	function itemData.influenceInfo() return itemLib.influenceInfo.all end
+
+	-- "MAGIC" when PoB crafts `base` at most magic (flasks, tinctures,
+	-- charms), "NORMAL" when only normal, else nil.
+	function itemData.maxRarity(base)
+		if base.flask or base.type == "Tincture" or (base.type == "Jewel" and base.subType == "Charm") then return "MAGIC" end
+		return nil
+	end
+
+	-- Runs right before build_item's Craft (lua/poe2/itemdata.lua: runes).
+	function itemData.beforeCraft(_item, _cmd, _expect) end
+
 	function itemData.roll(name)
 		if name == nil or name == dkjson.null then return itemData.ROLLS.max end
 		local roll = itemData.ROLLS[name]
@@ -7239,7 +7293,7 @@ do
 	-- behind build_item's checks.
 	function itemData.headerReason(line)
 		if itemData.FLAG_LINES[line] or line:find("Foil Unique", 1, true) then return "is an item flag line" end
-		for _, info in ipairs(itemLib.influenceInfo.all) do
+		for _, info in ipairs(itemData.influenceInfo()) do
 			if line == info.display .. " Item" then return "is an influence line (use influences)" end
 		end
 		if line:match("^{") then return "starts with a { } tag" end
@@ -7297,7 +7351,7 @@ do
 		if item.rarity ~= expect.rarity then refuse("rarity " .. tostring(item.rarity)) end
 		if expect.title and item.title ~= expect.title then refuse("name " .. tostring(item.title)) end
 		if (item.corrupted == true) ~= expect.corrupted then refuse(item.corrupted and "corrupted" or "not corrupted") end
-		for _, info in ipairs(itemLib.influenceInfo.all) do
+		for _, info in ipairs(itemData.influenceInfo()) do
 			if (item[info.key] == true) ~= (expect.influences[info.key] == true) then
 				refuse(info.display .. " influence " .. (item[info.key] and "added" or "lost"))
 			end
@@ -7403,7 +7457,7 @@ do
 		for _, name in ipairs(list or { }) do
 			local low = itemData.lower(name)
 			local key = nil
-			for _, info in ipairs(itemLib.influenceInfo.all) do
+			for _, info in ipairs(itemData.influenceInfo()) do
 				if info.display:lower() == low or info.key == low then key = info.key end
 			end
 			if not key then userError("Unknown influence \"" .. itemData.trim(name) .. "\"") end
@@ -7418,10 +7472,13 @@ do
 	-- item and what it must stay (for build_item's final check).
 	function itemData.craftItem(cmd)
 		local baseName, base = itemData.findBase(cmd.base)
-		local onlyMagic = base.flask or base.type == "Tincture" or (base.type == "Jewel" and base.subType == "Charm")
-		local rarity = (cmd.rarity or (onlyMagic and "magic" or "rare")):upper()
-		if rarity == "RARE" and onlyMagic then
+		local maxRarity = itemData.maxRarity(base)
+		local rarity = (cmd.rarity or (maxRarity and maxRarity:lower() or "rare")):upper()
+		if rarity == "RARE" and maxRarity == "MAGIC" then
 			userError(baseName .. " cannot be rare in Path of Building (flasks, tinctures and charms are at most magic): use rarity \"magic\"")
+		end
+		if rarity ~= "NORMAL" and maxRarity == "NORMAL" then
+			userError(baseName .. " is always normal in Path of Building (" .. tostring(base.type) .. "): use rarity \"normal\"")
 		end
 		local title = nil
 		if cmd.name ~= nil and cmd.name ~= dkjson.null then
@@ -7923,6 +7980,7 @@ do
 				item.explicitModLines[#item.explicitModLines + 1] = { line = line, modTags = r.mod.modTags or { }, crafted = true, range = r.range }
 			end
 		end
+		itemData.beforeCraft(item, cmd, expect)
 		if item.crafted then
 			item:Craft()
 		else
@@ -7952,15 +8010,17 @@ do
 		return result
 	end
 
-	for name, handler in pairs({
-		itemSearch = itemData.searchCommand,
-		itemText = itemData.textCommand,
-		itemMods = itemData.modsCommand,
-		itemBuild = itemData.buildCommand,
+	-- Looked up per call, so lua/poe2/itemdata.lua's replacements apply.
+	for name, field in pairs({
+		itemSearch = "searchCommand",
+		itemText = "textCommand",
+		itemMods = "modsCommand",
+		itemBuild = "buildCommand",
 	}) do
-		DISPATCH[name] = { handler = handler }
+		DISPATCH[name] = { handler = function(cmd) return itemData[field](cmd) end }
 		NO_BUILD_REQUIRED[name] = true
 	end
+	gameCompat.itemData = itemData
 end
 
 -- The build's fundamentals: a blank build to start from (new_build), the
@@ -8310,6 +8370,9 @@ if GAME == "poe2" then
 		DISPATCH = DISPATCH,
 		statKeys = statKeys,
 		slotChecks = slotChecks,
+		tradeCompat = tradeCompat,
+		itemData = gameCompat.itemData,
+		construct = construct,
 		nodeBatch = nodeBatch,
 		buildEdit = buildEdit,
 		userError = userError,

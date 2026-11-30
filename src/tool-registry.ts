@@ -182,12 +182,12 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   list_samples: 'both',
   remove_sample_builds: 'both',
   community_gap_report: 'poe1',
-  search_items: 'poe1',
-  get_item_text: 'poe1',
-  list_item_mods: 'poe1',
-  build_item: 'poe1',
-  generate_trade_search: 'poe1',
-  search_trade_mods: 'poe1',
+  search_items: 'both',
+  get_item_text: 'both',
+  list_item_mods: 'both',
+  build_item: 'both',
+  generate_trade_search: 'both',
+  search_trade_mods: 'both',
 };
 
 /**

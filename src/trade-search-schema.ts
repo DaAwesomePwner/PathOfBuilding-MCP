@@ -28,6 +28,10 @@ export interface TradeQueryRaw {
   unique?: (typeof UNIQUES)[number];
   /** The slot the search ran against (null: a Megalomaniac search on a build without a usable socket). */
   slot?: string | null;
+  /** PoE2: the generator's own filter limit (its MAX_FILTERS, 35); absent on PoE1 (the server's 36). */
+  maxFilters?: number;
+  /** PoE2: notes on how the search was built (e.g. charm slot mods left out). */
+  notes?: string[] | Record<string, never>;
 }
 
 /** One Viscera part ranked for a Wickerman slot (BuildSession.rankViscera). */
@@ -70,7 +74,7 @@ export interface TradeModsResult {
    * by the pseudo totals in `preferredTradeIds`), so weightAdjustments refuse it; it still works in requiredMods.
    */
   mods: {
-    tradeId: string; text: string; type: 'Explicit' | 'Implicit' | 'Corrupted' | 'Pseudo';
+    tradeId: string; text: string; type: 'Explicit' | 'Implicit' | 'Corrupted' | 'Enchant' | 'Rune' | 'Pseudo';
     preferred?: true; preferredTradeId?: string; weightable?: false; preferredTradeIds?: string[];
   }[];
 }
@@ -80,13 +84,28 @@ export const DEFAULT_STAT_WEIGHTS = [{ stat: 'FullDPS', weight: 1 }, { stat: 'To
 export const TRADE_TYPES = ['securable', 'available', 'onlineleague', 'online', 'any'] as const;
 export const ELDRITCH = ['copyCurrent', 'keepRegular', 'keepRegularPresence', 'remove'] as const;
 const INFLUENCES = ['shaper', 'elder', 'warlord', 'hunter', 'crusader', 'redeemer'] as const;
+/** PoE1 currencies (PoB's trade popup) and PoE2's (PoB-PoE2's currencyTable); the schema takes either, checked per game. */
+export const POE1_CURRENCIES: readonly string[] = ['chaos-equivalent', 'chaos', 'divine', 'alch', 'alt', 'chrome', 'exalted', 'blessed', 'chisel',
+  'gcp', 'jewellers', 'scour', 'regret', 'fusing', 'chance', 'regal', 'vaal'];
+export const POE2_CURRENCIES: readonly string[] = ['exalted-equivalent', 'exalted', 'chaos', 'divine', 'aug', 'transmute', 'regal', 'vaal', 'annul',
+  'alch', 'mirror'];
 const CURRENCIES = ['chaos-equivalent', 'chaos', 'divine', 'alch', 'alt', 'chrome', 'exalted', 'blessed', 'chisel',
-  'gcp', 'jewellers', 'scour', 'regret', 'fusing', 'chance', 'regal', 'vaal'] as const;
+  'gcp', 'jewellers', 'scour', 'regret', 'fusing', 'chance', 'regal', 'vaal', 'exalted-equivalent', 'aug', 'transmute', 'annul',
+  'mirror'] as const;
 export const ELDRITCH_SLOTS = new Set(['Body Armour', 'Helmet', 'Gloves', 'Boots']);
-export const JEWEL_TYPES = ['base', 'abyss', 'any'] as const;
-/** The special uniques of PoB's trade tab ("Other trades"), searched with the generator's options.special. */
-export const UNIQUES = ["Watcher's Eye", 'Megalomaniac', 'Pearl of Tsoatha'] as const;
-export const UNIQUE_TEXT = 'Search for one of the uniques Path of Building\'s trade tab searches by weight ("Other trades"), as it does: ' +
+export const JEWEL_TYPES = ['base', 'abyss', 'radius', 'any'] as const;
+export const POE1_JEWEL_TYPES: readonly string[] = ['base', 'abyss', 'any'];
+export const POE2_JEWEL_TYPES: readonly string[] = ['base', 'radius', 'any'];
+/** The special uniques of PoB's trade tab ("Other trades"), searched with the generator's options.special: PoE1's, then PoE2's. */
+export const UNIQUES = ["Watcher's Eye", 'Megalomaniac', 'Pearl of Tsoatha', 'Heart of the Well', 'Against the Darkness'] as const;
+export const POE1_UNIQUES: readonly string[] = ["Watcher's Eye", 'Megalomaniac', 'Pearl of Tsoatha'];
+export const POE2_UNIQUES: readonly string[] = ['Megalomaniac', 'Heart of the Well', 'Against the Darkness'];
+/** PoE2: the slots PoB-PoE2's trade popup offers rune weights on (includeRunes) and the slots it offers no socket filter on. */
+export const RUNE_SLOT_RE = /^(Weapon [12]( Swap)?|Helmet|Body Armour|Gloves|Boots)$/;
+export const POE2_NO_SOCKETS_RE = /Flask|Belt|Ring|Amulet|Charm/;
+/** PoE2 gear jewel sockets ("Body Armour Jewel Socket 1") and passive-tree sockets. */
+export const POE2_JEWEL_SLOT_RE = /^Jewel \d+$|Jewel Socket \d+$/;
+export const UNIQUE_TEXT = 'Search for one of the uniques Path of Building\'s trade tab searches by weight ("Other trades"), as it does. PoE1: ' +
   '"Watcher\'s Eye" weighs its aura mods (and corrupted jewel implicits unless includeCorrupted is false) with `slot` = an allocated ' +
   'passive-tree jewel socket not holding a cluster jewel; "Pearl of Tsoatha" weighs each support gem it can grant per skill-group ' +
   'slot, tried on a Prismatic Ring in `slot` = a ring slot Path of Building shows; "Megalomaniac" weighs each cluster notable it can add ' +
@@ -94,10 +113,14 @@ export const UNIQUE_TEXT = 'Search for one of the uniques Path of Building\'s tr
   'default Path of Building\'s own pick, the lowest allocated socket node id, skipping sockets that hold a cluster jewel; none when no ' +
   'socket is allocated). The search requires ' +
   'the unique by name and always excludes mirrored items (as PoB). Not with influences, sockets, links, jewelType (Watcher\'s Eye: ' +
-  'only "any"), flaskType, includeMirrored true, includeTalisman true or includeEldritch "keep...".';
+  'only "any"), flaskType, includeMirrored true, includeTalisman true or includeEldritch "keep...". PoE2 (PoB-PoE2\'s rows): "Megalomaniac" ' +
+  'weighs each notable it can allocate ("Allocates <notable>") as a passive node, "Heart of the Well" and "Against the Darkness" their ' +
+  'mods (plus corrupted jewel implicits unless includeCorrupted is false); `slot` = an allocated passive-tree jewel socket, by default ' +
+  'Path of Building\'s own pick (the first socket of its list); not with sockets, includeRunes, flaskType or jewelType (Heart of the ' +
+  'Well / Against the Darkness: only "any").';
 /** "tincture" searches the tincture in the slot (the bridge refuses it when there is none: slotChecks.tinctureTradeRefusal). */
 export const FLASK_TYPES = ['life', 'mana', 'hybrid', 'utility', 'tincture'] as const;
-export const FLASK_TYPE_TEXT = 'Flask slots only: which flask to search for, "life", "mana", "hybrid", "utility" or "tincture" (default: the kind of the ' +
+export const FLASK_TYPE_TEXT = '(PoE1 only) Flask slots only: which flask to search for, "life", "mana", "hybrid", "utility" or "tincture" (default: the kind of the ' +
   'flask equipped there; needed for an empty slot). Every kind is weighed from Path of Building\'s flask mod list and searched in the ' +
   'trade site\'s "flask" category (PoB has no life/mana sub-category), so results may include other kinds of flask; the kind decides ' +
   'the flask the mods are tried on (the equipped one, else a blank base of that kind, reported as testBase, with a default minimum ' +
@@ -108,9 +131,11 @@ export const JEWEL_SLOT_RE = /^Jewel \d+$|Abyssal Socket \d+$/;
 /** Up to two `|` suffixes: option stats (one) and Pearl of Tsoatha's support filters (`explicit.stat_4089743927|<slot>|<support>`). */
 export const TRADE_ID_RE = /^[a-z]+\.[a-z0-9_]+(?:\|[a-z0-9_]+){0,2}$/;
 
-export const JEWEL_TYPE_TEXT = 'Passive-tree jewel sockets: which jewels to search and weigh, "base" (regular jewels), "abyss" (abyss jewels) or "any" (both; ' +
+export const JEWEL_TYPE_TEXT = 'Passive-tree jewel sockets: which jewels to search and weigh. PoE1: "base" (regular jewels), "abyss" (abyss jewels) or "any" (both; ' +
   'PoB\'s trade popup offers only Base / Abyss, its query generator also takes Any). Default "abyss" when an abyss jewel is socketed there, ' +
-  'else "base". Abyssal sockets accept only "abyss"; other slots take none.';
+  'else "base". Abyssal sockets accept only "abyss"; other slots take none. PoE2: "base", "radius" (radius jewels: only their radius mods ' +
+  'are weighed, as PoB-PoE2 does) or "any"; default "radius" when a radius jewel is socketed there, else "base"; gear jewel sockets ' +
+  'accept only "base".';
 
 const tradeId = z.string().max(80).describe('Trade stat id, e.g. "explicit.stat_3299347043" or "pseudo.pseudo_total_life" (find ids with search_trade_mods).');
 
@@ -119,6 +144,7 @@ export interface TradeSearchArgs {
   slot?: string;
   league: string;
   realm?: 'pc' | 'xbox' | 'sony';
+  includeRunes?: boolean;
   statWeights?: { stat: string; weight: number }[];
   tradeType?: (typeof TRADE_TYPES)[number];
   includeCorrupted?: boolean;
@@ -140,23 +166,24 @@ export interface TradeSearchArgs {
 }
 
 export const tradeSearchSchema = {
-  slot: z.string().min(1).optional().describe('Gear or flask slot ("Helmet", "Ring 1", "Weapon 1", "Flask 1"), an abyssal socket the item in its slot has ("Belt Abyssal Socket 1"), an allocated passive-tree jewel socket ("Jewel 26725"), a graft slot holding a graft ("Graft 1", 3.27 trees) or a Wickerman slot ("Head", 3.30 trees: ranks Viscera parts instead); see list_valid_slots. Required, except for unique "Megalomaniac".'),
+  slot: z.string().min(1).optional().describe('Gear or flask slot ("Helmet", "Ring 1", "Weapon 1", "Flask 1"), an abyssal socket the item in its slot has ("Belt Abyssal Socket 1"), an allocated passive-tree jewel socket ("Jewel 26725"), a graft slot holding a graft ("Graft 1", 3.27 trees) or a Wickerman slot ("Head", 3.30 trees: ranks Viscera parts instead); PoE2: also charm slots holding a charm ("Charm 1") and gear jewel sockets ("Body Armour Jewel Socket 1"); see list_valid_slots. Required, except for unique "Megalomaniac" (PoE2: every unique).'),
   league: z.string().describe('Trade league name exactly as on the trade site, e.g. "Standard" or the current challenge league.'),
-  realm: z.enum(['pc', 'xbox', 'sony']).optional().describe('Platform (default "pc").'),
+  realm: z.enum(['pc', 'xbox', 'sony']).optional().describe('Platform (default "pc"; PoE2: only "pc", the poe2 realm of the trade2 site).'),
   statWeights: z.array(z.object({ stat: z.string().min(1).max(64), weight: z.number().gt(0).lte(10) })).min(1).max(20).optional()
     .describe('What to optimise, as PoB stat names with multipliers (default FullDPS 1.0 + TotalEHP 0.5, like PoB). Unknown names list the valid ones.'),
   tradeType: z.enum(TRADE_TYPES).optional().describe('Listing status filter (default "available" = instant buyout and in-person).'),
   includeCorrupted: z.boolean().optional().describe('Weigh corrupted implicits (default: true unless the current item is corrupted).'),
-  includeEldritch: z.enum(ELDRITCH).optional().describe('Body/helmet/gloves/boots: eldritch implicit handling (default "copyCurrent" = no eldritch weights; "keep..." weighs them). Other slots accept only "copyCurrent" / "remove", which change nothing there.'),
-  includeScourge: z.boolean().optional().describe('Weigh scourge mods (default: true only in Standard/Hardcore; never for jewel sockets, which accept only false).'),
-  includeTalisman: z.boolean().optional().describe('Amulet: weigh talisman implicits (default false). Other slots accept only false.'),
-  includeMirrored: z.boolean().optional().describe('Allow mirrored items (default true; unique searches always exclude them and accept only false).'),
-  influences: z.array(z.enum(INFLUENCES)).max(2).optional().describe('Up to two required influences (PoB 2.68+ no longer weighs mods on an influenced copy of the item; the influence is still required).'),
+  includeEldritch: z.enum(ELDRITCH).optional().describe('(PoE1 only) Body/helmet/gloves/boots: eldritch implicit handling (default "copyCurrent" = no eldritch weights; "keep..." weighs them). Other slots accept only "copyCurrent" / "remove", which change nothing there.'),
+  includeScourge: z.boolean().optional().describe('(PoE1 only) Weigh scourge mods (default: true only in Standard/Hardcore; never for jewel sockets, which accept only false).'),
+  includeTalisman: z.boolean().optional().describe('(PoE1 only) Amulet: weigh talisman implicits (default false). Other slots accept only false.'),
+  includeMirrored: z.boolean().optional().describe('Allow mirrored items (default true; PoE1 unique searches always exclude them and accept only false).'),
+  includeRunes: z.boolean().optional().describe('(PoE2 only) Also weigh rune and soul core mods (PoB-PoE2\'s "Rune Behaviour: Keep"; default false). Only Weapon 1/2, Helmet, Body Armour, Gloves and Boots.'),
+  influences: z.array(z.enum(INFLUENCES)).max(2).optional().describe('(PoE1 only) Up to two required influences (PoB 2.68+ no longer weighs mods on an influenced copy of the item; the influence is still required).'),
   maxPrice: z.object({ amount: z.number().int().positive().max(1_000_000), currency: z.enum(CURRENCIES).optional() }).optional()
-    .describe('Maximum price (currency default "chaos-equivalent").'),
+    .describe('Maximum price (currency default "chaos-equivalent"; PoE2: "exalted-equivalent", and its currencies: exalted, chaos, divine, aug, transmute, regal, vaal, annul, alch, mirror).'),
   maxLevel: z.number().int().min(1).max(100).optional().describe('Maximum required level.'),
-  sockets: z.number().int().min(1).max(6).optional().describe('Exact number of empty sockets (not for flasks or jewel sockets).'),
-  links: z.number().int().min(1).max(6).optional().describe('Exact number of links (armour and weapons only).'),
+  sockets: z.number().int().min(1).max(6).optional().describe('Exact number of empty sockets (not for flasks or jewel sockets). PoE2: the minimum number of rune sockets (not for flasks, charms, belts, rings, amulets or jewel sockets).'),
+  links: z.number().int().min(1).max(6).optional().describe('(PoE1 only) Exact number of links (armour and weapons only).'),
   jewelType: z.enum(JEWEL_TYPES).optional().describe(JEWEL_TYPE_TEXT),
   flaskType: z.enum(FLASK_TYPES).optional().describe(FLASK_TYPE_TEXT),
   unique: z.enum(UNIQUES).optional().describe(UNIQUE_TEXT),

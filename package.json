@@ -52,6 +52,8 @@
     "test:poe2-tree": "tsx test/poe2-tree-test.ts",
     "test:poe2-items": "tsx test/poe2-items-test.ts",
     "test:poe2-skills": "tsx test/poe2-skills-test.ts",
+    "test:poe2-trade": "tsx test/poe2-trade-test.ts",
+    "test:poe2-item-data": "tsx test/poe2-item-data-test.ts",
     "test:item-restore": "tsx test/item-restore-test.ts",
     "test:wickerman": "tsx test/wickerman-test.ts",
     "test:skills-restore": "tsx test/skills-restore-test.ts",
