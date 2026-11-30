@@ -149,7 +149,7 @@ registerEvaluateChanges(tools);
 registerItemDataTools(tools);
 registerTreePlanTools(tools);
 registerCompareBuilds(tools);
-// list_samples (a plain tool) reads PoE1's engine version: samples are PoE1 only for now.
+// list_samples (a plain tool) reads each game's engine version from its own engine.
 registerCommunitySamples(tools, (g) => engines.get(g));
 registerCommunityGaps(tools);
 
@@ -310,6 +310,7 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
   {
     description:
       'List all currently equipped items by slot, including rarity, base type, mods (implicit/explicit/crafted/fractured/enchant), quality, item level, and sockets. Flask slots carry `active` (an inactive one also a note: PoB does not apply that flask or tincture; set_flask_active turns it on). ' +
+      'Path of Exile 2: charm slots (Charm 1-3) carry `active` too, and a note when more charms are active than the build has charm slots (PoB then counts only some of them, in no defined order); each row has a `kind` (gear, flask, charm, gearJewelSocket, treeJewel, treeCharmSocket), and items list their `runeSockets` / `runes` (rune or soul core per socket, "None" when empty), `jewelSockets`, `charmSlots`, `spirit` and sanctified / twiceCorrupted / desecrated when set; jewels in gear jewel sockets ("<slot> Jewel Socket N") carry `parentSlot`. ' +
       'An item in a slot Path of Building hides on this passive tree (Wickerman Head/Body/Arm/Leg off 3.30, Graft 1/2 off 3.27) is listed with hidden: true and a note: PoB still counts a hidden Wickerman item in its calculations but ignores a hidden graft; unequip_item removes either. ' +
       'Abyss jewels in abyssal sockets carry the `parentSlot` of the item that has the socket; a jewel in an unallocated passive-tree socket is listed with `allocated: false` and a note (PoB ignores it). ' +
       'By default each mod is `{ line }` plus only its true flags (e.g. `crafted: true`), false item flags are left out and the item text is not included; ' +
@@ -376,7 +377,9 @@ tools.engine<Record<string, never>>(
   {
     description:
       'List all currently valid equipment slot names along with whether each slot is occupied. Slots Path of Building hides on this passive tree are left out: the Wickerman slots (Head, Body, Arm, Leg) appear only on 3.30 trees, Graft 1/2 only on 3.27 trees. ' +
-      'Flask slots carry `active` (Path of Building applies a flask or tincture only while its slot is active; set_flask_active changes it). Abyssal sockets ("<slot> Abyssal Socket N") are listed only where the item in their `parentSlot` has them. Every passive-tree jewel socket ("Jewel <nodeId>") is listed with `allocated`: a jewel in an unallocated socket counts for nothing (allocate it with allocate_nodes). A socket a cluster jewel adds that is not on the tree yet also has `requiresClusterIn` (the socket where a cluster jewel with jewel sockets must go first).',
+      'Flask slots carry `active` (Path of Building applies a flask or tincture only while its slot is active; set_flask_active changes it). Abyssal sockets ("<slot> Abyssal Socket N") are listed only where the item in their `parentSlot` has them. ' +
+      'Path of Exile 2: Flask 1 takes Life flasks and Flask 2 Mana flasks; charm slots (Charm 1-3) carry `active` like flask slots; Arm / Leg slots take Transcendent limbs; gear jewel sockets ("<slot> Jewel Socket N", with `parentSlot`) are listed only where the item in that slot has N jewel sockets; every row has a `kind`, and Ring 3 (and its sockets) a note while Path of Building hides it. ' +
+      'Every passive-tree jewel socket ("Jewel <nodeId>") is listed with `allocated`: a jewel in an unallocated socket counts for nothing (allocate it with allocate_nodes). A socket a cluster jewel adds that is not on the tree yet also has `requiresClusterIn` (the socket where a cluster jewel with jewel sockets must go first).',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -405,7 +408,7 @@ tools.engine<{ slot: string; itemText: string }>(
   'swap_item',
   {
     description:
-      'Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so.',
+      'Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so. Path of Exile 2: the same holds for a charm in an inactive charm slot, and the `note` also says when more charms are active than the build has charm slots; item text may start with an `Item Class:` line and carry PoE2 lines (`Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:`, `Spirit:`).',
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot name.'),
       itemText: z
@@ -442,7 +445,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`.",
+      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots gets an `error` (PoB would count only some of them, in no defined order).",
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z
@@ -453,7 +456,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
       activate: z
         .boolean()
         .optional()
-        .describe('Flask slots only: evaluate the candidates with the slot active (needed when it is inactive; set_flask_active commits it).'),
+        .describe('Flask slots (and charm slots on Path of Exile 2) only: evaluate the candidates with the slot active (needed when it is inactive; set_flask_active commits it).'),
     },
   },
   async ({ slot, items, activate }, session) => {

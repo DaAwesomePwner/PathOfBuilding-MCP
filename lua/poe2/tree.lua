@@ -170,18 +170,6 @@ return function(ctx)
 
 	gameCompat.isAttributeNode = isAttributeNode
 
-	-- Equipping item text in probe / apply_changes variants is not supported on
-	-- PoE2 yet (charm slots, rune sockets and PoE2's slot rules are not
-	-- modelled); unequip entries are.
-	function gameCompat.checkVariantItems(variant)
-		for _, entry in ipairs(type(variant.items) == "table" and variant.items or { }) do
-			if type(entry) == "table" and entry.itemText ~= nil then
-				userError("Equipping items in evaluate_changes / apply_changes is not supported on Path of Exile 2 yet; "
-					.. "unequip ({ slot, unequip: true }), passive tree, gem, config, flask and mainSkill variants are")
-			end
-		end
-	end
-
 	-- Why unallocated `node` cannot be allocated under `opts`, or nil (see the header).
 	function gameCompat.allocRefusal(spec, node, opts)
 		local mode = opts and opts.weaponSet or 0
@@ -205,14 +193,18 @@ return function(ctx)
 	-- (`exact`) was checked when it was committed.
 	function gameCompat.checkAllocations(spec, nodes, opts, allowSwitch)
 		if opts and opts.exact then return end
-		-- The nodes the batch's paths hold on the tree as it is now (each
-		-- allocation's path can only get shorter as earlier ones join the tree;
-		-- finishAllocations checks the result again).
-		local onPaths = { }
+		-- The nodes the batch's path holds on the tree as it is now. That is
+		-- certain only for a batch of one new node: with more, allocNodesBatch
+		-- recomputes each path as earlier nodes join the tree (a later path can
+		-- run through other nodes), so whether a listed attribute node ends up
+		-- allocated is left to finishAllocations, whose refusal rolls the batch
+		-- back exactly.
+		local onPaths, newNodes = { }, 0
 		for _, node in ipairs(nodes) do
 			if not node.alloc then
 				local why = gameCompat.allocRefusal(spec, node, opts)
 				if why then userError(why) end
+				newNodes = newNodes + 1
 				local path = #(node.intuitiveLeapLikesAffecting or { }) > 0 and { node } or effectivePath(spec, node, opts and opts.weaponSet or 0)
 				for _, pathNode in ipairs(path or { }) do onPaths[pathNode.id] = true end
 			end
@@ -229,7 +221,7 @@ return function(ctx)
 			if node.alloc and not allowSwitch then
 				userError("attributes: node " .. nodeLabel(node) .. " is already allocated; switch it with set_attribute_nodes")
 			end
-			if not node.alloc and not onPaths[id] then
+			if not node.alloc and newNodes <= 1 and not onPaths[id] then
 				userError("attributes: node " .. nodeLabel(node) .. " is not allocated by this change (list only attribute nodes on the allocated paths)")
 			end
 		end

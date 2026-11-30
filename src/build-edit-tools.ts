@@ -248,14 +248,15 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_flask_active',
     {
       description:
-        "Turn a flask slot (Flask 1-5) on or off, as the \"Activate this flask\" check box beside it in Path of Building's Items tab does, and return the before/after stat diff. " +
-        'Path of Building applies a flask or tincture (its effect, and modifiers that need it in use) only while its slot is active; list_equipped_items / list_valid_slots show each flask slot\'s `active` state. ' +
+        "Turn a flask slot (Flask 1-5; Path of Exile 2: Flask 1-2 or a charm slot, Charm 1-3) on or off, as the \"Activate this flask\" / \"Activate this charm\" check box beside it in Path of Building's Items tab does, and return the before/after stat diff. " +
+        'Path of Building applies a flask, tincture or charm (its effect, and modifiers that need it in use) only while its slot is active; list_equipped_items / list_valid_slots show each such slot\'s `active` state. ' +
+        'Path of Exile 2: PoB counts at most as many active charms as the build has charm slots (the belt\'s Charm Slots), taken in no defined order; a change that leaves more active is committed with a `note` saying so. ' +
         'PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes it). A slot already in that state is reported `unchanged` (nothing pushed to undo). ' +
-        'A slot that is not a flask slot, or an empty flask slot (PoB disables the box there), is refused without changing anything. ' +
+        'A slot that is not a flask or charm slot, or an empty one (PoB disables the box there), is refused without changing anything. ' +
         'This is not set_config\'s `flasks` alias (conditionUsingFlask), which only sets the "while using a flask" condition; to try it without committing, use evaluate_changes `flasks` [{slot, active}] or compare_items `activate: true`.',
       inputSchema: {
-        slot: z.string().min(1).describe('"Flask 1" to "Flask 5".'),
-        active: z.boolean().describe('true to turn the flask or tincture in the slot on, false to turn it off.'),
+        slot: z.string().min(1).describe('"Flask 1" to "Flask 5" (Path of Exile 2: "Flask 1", "Flask 2", "Charm 1" to "Charm 3").'),
+        active: z.boolean().describe('true to turn the flask, tincture or charm in the slot on, false to turn it off.'),
       },
     },
     async ({ slot, active }, session) => flaskResponse(await session.setFlaskActive(slot, active), summarize),

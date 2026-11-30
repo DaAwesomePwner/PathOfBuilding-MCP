@@ -151,22 +151,23 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   evaluate_changes: 'both',
   apply_changes: 'both',
   set_attribute_nodes: 'poe2',
+  // Items and slots (phase 2 items task; charms, gear jewel sockets, runes)
+  list_equipped_items: 'both',
+  list_valid_slots: 'both',
+  get_item_in_slot: 'both',
+  swap_item: 'both',
+  unequip_item: 'both',
+  compare_items: 'both',
+  set_flask_active: 'both',
   // Everything else: PoE1 until its PoE2 phase lands
-  swap_item: 'poe1',
-  unequip_item: 'poe1',
   create_socket_group: 'poe1',
   delete_socket_group: 'poe1',
   set_main_skill: 'poe1',
-  set_flask_active: 'poe1',
   get_skill_breakdown: 'poe1',
-  list_equipped_items: 'poe1',
-  list_valid_slots: 'poe1',
-  get_item_in_slot: 'poe1',
   list_skill_groups: 'poe1',
   lookup_gem: 'poe1',
   list_available_supports: 'poe1',
   diagnose_build: 'poe1',
-  compare_items: 'poe1',
   swap_gem: 'poe1',
   compare_supports: 'poe1',
   evaluate_gem_levels: 'poe1',
@@ -333,10 +334,14 @@ export interface ToolRegistrar {
   plain<TArgs>(name: string, schema: ToolSchema, handler: (args: TArgs) => Promise<unknown>): void;
 }
 
-/** The description with the tool's game tag in front. */
-function tagged(name: string, schema: ToolSchema): ToolSchema {
-  const games = TOOL_GAMES[name];
-  return games ? { ...schema, description: `${TOOL_GAME_TAGS[games]} ${schema.description}` } : schema;
+/**
+ * Test hook: game tags and build-changing names for tools that are not in
+ * TOOL_GAMES / BUILD_CHANGING_TOOLS (test-only fake tools), so routing tests
+ * do not depend on any real tool's tag. The server never passes it.
+ */
+export interface TestToolTags {
+  games?: Record<string, ToolGames>;
+  buildChanging?: Iterable<string>;
 }
 
 /**
@@ -344,7 +349,15 @@ function tagged(name: string, schema: ToolSchema): ToolSchema {
  * (surfaced verbatim, includes EngineNotReadyError) or any other Error
  * (wrapped as Internal error).
  */
-export function createToolRegistrar(server: McpServer, engines: EngineRegistry): ToolRegistrar {
+export function createToolRegistrar(server: McpServer, engines: EngineRegistry, testTags: TestToolTags = {}): ToolRegistrar {
+  const gamesOf = (name: string): ToolGames | undefined => TOOL_GAMES[name] ?? testTags.games?.[name];
+  const extraBuildChanging = new Set(testTags.buildChanging ?? []);
+  const changes = (name: string) => changesBuild(name) || extraBuildChanging.has(name);
+  /** The description with the tool's game tag in front. */
+  const tagged = (name: string, schema: ToolSchema): ToolSchema => {
+    const games = gamesOf(name);
+    return games ? { ...schema, description: `${TOOL_GAME_TAGS[games]} ${schema.description}` } : schema;
+  };
   const register = (name: string, schema: ToolSchema, run: (args: unknown) => Promise<unknown>) => {
     const annotations = TOOL_ANNOTATIONS[name];
     const full = tagged(name, schema);
@@ -369,14 +382,14 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry):
     if (options?.route) ({ game: routed, args } = await options.route(args, explicit));
     // Resolved once, here, before any gate or lock wait; it never changes during the call.
     const game = routed ?? engines.resolveGame(explicit);
-    const games = TOOL_GAMES[name] ?? 'poe1';
+    const games = gamesOf(name) ?? 'poe1';
     if (!toolSupports(games, game)) throw gameRefusal(name, games as Game, game, explicit !== undefined);
     // Accepted: a build-changing call given an explicit game makes it the active game, whatever the outcome.
-    if (explicit !== undefined && changesBuild(name)) engines.setActive(game);
+    if (explicit !== undefined && changes(name)) engines.setActive(game);
     const engine = engines.get(game);
     const result = await engine.run((session) => handler(args, session, { game, engine }));
     if (SETS_ACTIVE_ON_SUCCESS.has(name)) engines.setActive(game);
-    return REPLY_CARRIES_GAME.has(name) || changesBuild(name) ? withGame(result, game) : result;
+    return REPLY_CARRIES_GAME.has(name) || changes(name) ? withGame(result, game) : result;
   };
 
   return {

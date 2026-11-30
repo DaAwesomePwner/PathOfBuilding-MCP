@@ -339,14 +339,15 @@ return function(ctx)
 	end
 
 	-- The slots a change of `slot` can empty as a side effect (applyItems'
-	-- populate step, ItemsTab:PopulateSlots): its abyssal sockets, and for a
-	-- main hand the off-hand and the off-hand's abyssal sockets.
+	-- populate step, ItemsTab:PopulateSlots): its abyssal sockets (PoB-PoE2:
+	-- gear jewel sockets), and for a main hand the off-hand and the off-hand's
+	-- sockets.
 	local function dependentSlots(tab, slot)
 		local out = { }
 		local function addWithSockets(s)
 			if not s then return end
 			if s ~= slot then out[#out + 1] = s end
-			for _, socket in ipairs(s.abyssalSocketList or { }) do out[#out + 1] = socket end
+			for _, socket in ipairs(s.abyssalSocketList or s.jewelSocketList or { }) do out[#out + 1] = socket end
 		end
 		addWithSockets(slot)
 		if slot.slotName == "Weapon 1" then addWithSockets(tab.slots["Weapon 2"]) end
@@ -418,13 +419,12 @@ return function(ctx)
 				userError("flasks[" .. i .. "] must be { slot, active } with active true or false")
 			end
 			local slot = ctx.flaskSlot(entry.slot)
-			if activeAfter[slot.slotName] ~= nil then userError("Flask slot " .. entry.slot .. " is listed twice in flasks") end
+			if activeAfter[slot.slotName] ~= nil then userError(ctx.slotText.listedTwice(entry.slot)) end
 			local p = itemFor[slot.slotName]
 			local occupied
 			if p then occupied = not p.unequip else occupied = tab.items[slot.selItemId or 0] ~= nil end
 			if not occupied then
-				userError(entry.slot .. " is empty" .. (p and " after this variant's items" or "") .. ": only a flask slot holding "
-					.. "a flask or tincture can be turned on or off (equip one in the same variant's items, or with swap_item)")
+				userError(ctx.slotText.emptyInVariant(entry.slot, p ~= nil))
 			end
 			activeAfter[slot.slotName] = entry.active
 			out[#out + 1] = { slot = slot, active = entry.active }
@@ -1049,8 +1049,6 @@ return function(ctx)
 			userError("each variant must be an object")
 		end
 		local addList, removeList, masteries, treeOpts = M.checkNodes(variant)
-		-- PoE2: variants that equip item text are refused (unequips are not).
-		ctx.gameCompat.checkVariantItems(variant)
 		local parsedItems, reason = M.checkItems(variant)
 		local itemReason = reason
 		-- A jewel for a passive-tree socket that is not allocated once this
@@ -1286,6 +1284,9 @@ return function(ctx)
 			wipeCalculatorCache()
 			capturedEnv, capturedInit = nil, nil
 			local output = calcFunc(override, useFullDPS)
+			-- PoE2: a result PoB cannot reproduce (charms beyond the charm limit).
+			local refusal = ctx.gameCompat.whatIfRefusal(capturedEnv, checked)
+			if refusal then userError(refusal) end
 			if rollUpHere then addFullDPS(output, override) end
 			result.stats = readStats(output, keys, nullFullDPS)
 			addMainOnlyStats(result.stats, keys, capturedEnv)
@@ -1650,6 +1651,8 @@ return function(ctx)
 		if checked.mainSkill then commitMainSkill(checked.mainSkill) end
 		build.buildFlag = true
 		local output = ctx.pumpAndRead()
+		local refusal = ctx.gameCompat.whatIfRefusal(build.calcsTab.mainEnv, checked)
+		if refusal then userError(refusal) end
 		local added, removed = { }, { }
 		for id, node in pairs(build.spec.allocNodes) do
 			if not beforeIds[id] then added[node] = true end
@@ -1816,6 +1819,8 @@ return function(ctx)
 			attributeChanged = treeReport and treeReport.attributeChanged }
 		edit.applied(result, cmd.replay == true)
 		runCallback("OnFrame")
+		-- PoE2: active charms beyond the charm limit (a note, as swap_item gives).
+		result.note = ctx.gameCompat.commitNote(nil)
 		return result
 	end
 
