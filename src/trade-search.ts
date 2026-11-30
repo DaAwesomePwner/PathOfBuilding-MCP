@@ -32,7 +32,9 @@ export function registerTradeTools(tools: ToolRegistrar): void {
         '`unique` searches for Watcher\'s Eye (aura mods, slot = an allocated tree socket not holding a cluster jewel), Pearl of Tsoatha (support gems, slot = a ring slot) or Megalomaniac (cluster notables weighed as passive nodes, slot optional) as PoB\'s "Other trades" rows do. ' +
         'PoE2 (the generator of Path of Building Community (PoE2)): a pathofexile.com/trade2 link (realm poe2); charm slots weigh the mods of the charm there and ' +
         'filter by its base type (baseType; the slot must hold a charm), Flask 1 / Flask 2 search life / mana flasks (an empty slot tries a blank ' +
-        'flask, testBase), jewels are "base" / "radius" / "any", includeRunes weighs rune and soul core mods on weapons and armour, sockets is ' +
+        'flask, testBase); flask and charm mods move none of the stats Path of Building weighs, so those searches need weightAdjustments ' +
+        '(ids from search_trade_mods) and fail with the default weights; a belt search keeps the belt\'s charm slots on every tested item ' +
+        'and does not weigh charm slot mods (notes); jewels are "base" / "radius" / "any", includeRunes weighs rune and soul core mods on weapons and armour, sockets is ' +
         'a minimum of rune sockets, unique searches Megalomaniac, Heart of the Well or Against the Darkness on a passive-tree socket; no ' +
         'pseudo totals (single resistances are weighed on their own ids), no influences, links, scourge, eldritch or talisman options. ' +
         'A search on a build with more active charms than charm slots, or one that would evaluate an inactive charm slot active past ' +

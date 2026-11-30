@@ -30,6 +30,8 @@ export interface TradeQueryRaw {
   slot?: string | null;
   /** PoE2: the generator's own filter limit (its MAX_FILTERS, 35); absent on PoE1 (the server's 36). */
   maxFilters?: number;
+  /** PoE2: notes on how the search was built (e.g. charm slot mods left out). */
+  notes?: string[] | Record<string, never>;
 }
 
 /** One Viscera part ranked for a Wickerman slot (BuildSession.rankViscera). */

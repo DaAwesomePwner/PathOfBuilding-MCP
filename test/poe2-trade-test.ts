@@ -174,8 +174,10 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
   assert(lifeMods.mods.some((m) => /Life Recovered/.test(m.text)), 'a life flask mod');
   const manaMods = await session.searchTradeMods('Flask 2', '', 100);
   assert(manaMods.itemCategory === 'ManaFlask' && manaMods.total > 0, 'Flask 2 mods');
-  // Flask mods raise none of the weighable stats: PoB finds nothing to search for.
-  await expectUserError('Flask 1 search', () => search({ slot: 'Flask 1', league: 'Standard' }), /found no mods that raise/);
+  // Flask and charm mods raise none of the weighable stats: the refusal says so and points at weightAdjustments.
+  await expectUserError('Flask 1 search', () => search({ slot: 'Flask 1', league: 'Standard' }),
+    /flask mods .* move none of the stats Path of Building weighs.*weightAdjustments.*search_trade_mods \(slot "Flask 1"\)/);
+  await expectUserError('Charm 1 search', () => search({ slot: 'Charm 1', league: 'Standard' }), /charm mods .* move none of the stats/);
   const mana = await unchanged('Flask 2', () => raw({ slot: 'Flask 2', league: 'Standard' }));
   assert(mana.itemCategory === 'ManaFlask' && mana.testBase === 'Ultimate Mana Flask' && mana.evaluatedActive === true && mana.currentItem === null,
     `Flask 2: ${JSON.stringify(mana).slice(0, 300)}`);
@@ -211,6 +213,40 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
     /Cannot build a weighted trade search: 3 charms are active but the build has 2 charm slots/));
   // search_trade_mods runs no what-if.
   assert((await session.searchTradeMods('Ring 1', 'life', 5)).total > 0, 'search_trade_mods over the limit');
+  log('  ok');
+}
+
+/** A belt with three charm slots, as PoB writes one. */
+const THREE_SLOT_BELT = ['Rarity: RARE', 'Triple Cord', 'Rawhide Belt', 'Charm Slots: 3', 'Implicits: 2', '25% increased Life Recovery from Flasks',
+  'Has 3 Charm Slots', '+40 to maximum Life', '+20% to Fire Resistance'].join('\n');
+
+async function test2bBelt(bridge: LuaBridge): Promise<void> {
+  log('Test 2b: a belt search keeps the charm slots (three charms active on a three-slot belt)');
+  const session = await primedSession(bridge);
+  const { raw, search, unchanged } = harness(session, bridge);
+  await session.swapItemWithDiff('Belt', THREE_SLOT_BELT);
+  await session.swapItemWithDiff('Charm 2', RUBY_CHARM);
+  await session.swapItemWithDiff('Charm 3', SAPPHIRE_CHARM);
+  await session.setFlaskActive('Charm 2', true);
+  await session.setFlaskActive('Charm 3', true);
+  const charmed = (await session.getValidSlots()).filter((s) => /^Charm \d$/.test(s.slot) && s.active === true);
+  assert(charmed.length === 3, `three active charms: ${charmed.length}`);
+  const weights = (r: TradeQueryRaw) => {
+    const q = JSON.parse(r.queryJson) as { query: { stats: { filters: { id: string; value: { weight: number } }[]; value?: { min: number } }[] } };
+    const list = q.query.stats[0].filters.map((f) => `${f.id}=${f.value.weight}`).sort();
+    return { list, min: q.query.stats[0].value?.min };
+  };
+  const first = await unchanged('belt 1', () => raw({ slot: 'Belt', league: 'Standard' }));
+  const second = await unchanged('belt 2', () => raw({ slot: 'Belt', league: 'Standard' }));
+  const [a, b] = [weights(first), weights(second)];
+  assert(a.list.length > 0 && JSON.stringify(a) === JSON.stringify(b), `the same weights twice: ${a.list.length} vs ${b.list.length}`);
+  assert(!first.texts.some((t) => /charm slot/i.test(t.text) && a.list.some((w) => w.startsWith(`${t.id}=`))), 'no charm slot mod weighed');
+  assert(Array.isArray(first.notes) && first.notes.some((n) => /Charm slot mods are not weighed.*requiredMods/.test(n)), `belt note: ${JSON.stringify(first.notes)}`);
+  const shown = await unchanged('belt response', () => search({ slot: 'Belt', league: 'Standard' }));
+  assert(Array.isArray(shown.notes) && /Charm slot mods are not weighed/.test(shown.notes[0]), 'the note in the response');
+  assert(!shown.filters.some((f: any) => /charm slot/i.test(f.text)), 'no charm slot filter');
+  // Other gear slots carry no note.
+  assert((await raw({ slot: 'Ring 1', league: 'Standard' })).notes === undefined, 'no note on a ring search');
   log('  ok');
 }
 
@@ -354,7 +390,7 @@ async function test6Mcp(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  for (const test of [test1Gear, test2FlasksCharms, test3Jewels, test4Uniques, test5Refusals]) {
+  for (const test of [test1Gear, test2FlasksCharms, test2bBelt, test3Jewels, test4Uniques, test5Refusals]) {
     const bridge = new LuaBridge(env.paths, 120_000, { game: 'poe2' });
     await bridge.start();
     try {

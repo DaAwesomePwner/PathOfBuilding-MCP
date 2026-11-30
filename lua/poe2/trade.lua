@@ -272,6 +272,69 @@ return function(ctx)
 	end
 
 	-- Charms: the generator's Charm mods, filtered by the charm's base type.
+	-- Notes for the result of the search running now (set by afterStart).
+	local resultNotes = nil
+
+	local CHARM_SLOT_NOTE = "Charm slot mods are not weighed: the search keeps the charm slots of the item in this slot on every "
+		.. "tested item (so no what-if counts more active charms than the build has slots, which Path of Building would count in "
+		.. "no defined order). To require charm slots, add the \"Charm Slot\" stat to requiredMods (ids from search_trade_mods)"
+
+	local function isCharmSlotMod(entry)
+		local text = type(entry) == "table" and entry.tradeMod and entry.tradeMod.text
+		return type(text) == "string" and text:lower():find("charm slot", 1, true) ~= nil
+	end
+
+	-- The mod lines of `item` that give charm slots (a CharmLimit mod).
+	local function charmLimitLines(item)
+		local lines = { }
+		for _, key in ipairs({ "implicitModLines", "explicitModLines" }) do
+			for _, ml in ipairs(item and item[key] or { }) do
+				if item:CheckModLineVariant(ml) then
+					for _, mod in ipairs(ml.modList or { }) do
+						if mod.name == "CharmLimit" then
+							lines[#lines + 1] = { line = ml.line, range = ml.range, valueScalar = ml.valueScalar }
+							break
+						end
+					end
+				end
+			end
+		end
+		return lines
+	end
+
+	-- Charm slots come from the belt ("Has N Charm Slots", local to the item):
+	-- PoB's tester item for the slot (a blank item of the slot's base) has
+	-- none, so with charms active every weight would be measured with more
+	-- active charms than slots. The tester gets the committed item's charm
+	-- slot lines (as implicits, which the generator never replaces), the base
+	-- value the weights are measured from is taken again with it (as StartQuery
+	-- takes it), and charm slot mods are left out of the weighed mod lists
+	-- (a copy, for this call; the bridge puts the generator's lists back).
+	local function keepCharmSlots(gen, slot)
+		local context = gen.calcContext
+		local committed = build.itemsTab.items[slot.selItemId or 0]
+		local lines = committed and charmLimitLines(committed) or { }
+		if slot.slotName ~= "Belt" and #lines == 0 then return end
+		local tester = context.testItem
+		if #lines > 0 and tester then
+			tester.implicitModLines = lines
+			tester:BuildAndParseRaw()
+			local output = context.calcFunc({ repSlotName = slot.slotName, repItem = tester })
+			context.baseStatValue = gen.WeightedRatioOutputs(context.baseOutput, output, context.options.statWeights) * 1000
+		end
+		local filtered = { }
+		for kind, list in pairs(gen.modData or { }) do
+			local copy = { }
+			for id, entry in pairs(list) do
+				if not isCharmSlotMod(entry) then copy[id] = entry end
+			end
+			filtered[kind] = copy
+		end
+		gen.modData = filtered
+		resultNotes = resultNotes or { }
+		resultNotes[#resultNotes + 1] = CHARM_SLOT_NOTE
+	end
+
 	function tradeCompat.afterStart(gen, info)
 		local flask = info.flask
 		if flask and flask.kind == "charm" then
@@ -281,6 +344,7 @@ return function(ctx)
 				queryExtra = { type = flask.baseType },
 			}
 		end
+		if info.slot and not info.slot.nodeId and not info.slot.parentSlot then keepCharmSlots(gen, info.slot) end
 	end
 
 	-- The JSON string PoB hands the callback, without its empty "and" group
@@ -413,7 +477,13 @@ return function(ctx)
 		-- are active than the build counts (lua/poe2/items.lua).
 		local block = gameCompat.whatIfBlock()
 		if block then userError("Cannot build a weighted trade search: " .. block) end
-		return tradeQuery(cmd)
+		resultNotes = nil
+		local ok, result = pcall(tradeQuery, cmd)
+		local notes = resultNotes
+		resultNotes = nil
+		if not ok then error(result, 0) end
+		result.notes = notes
+		return result
 	end)
 	DISPATCH.searchTradeMods.handler = withFixedCategories(DISPATCH.searchTradeMods.handler)
 

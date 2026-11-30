@@ -97,6 +97,7 @@ export function buildTradeSearch(args: TradeSearchArgs, raw: TradeQueryRaw, game
       : 'weight ~ stat-score gain per 1 point of the mod (score = sum of statWeights x relative stat change x 1000); ' +
         'results are sorted by weighted sum, highest first, and must reach minWeightedSum. ' +
         'PoB scores stats already capped (e.g. resistances) as 0: add weightAdjustments for what the replaced item provided.',
+    ...(Array.isArray(raw.notes) && raw.notes.length > 0 ? { notes: raw.notes } : {}),
     calcSeconds: round(raw.calcSeconds, 3),
   };
 }

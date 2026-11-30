@@ -161,6 +161,12 @@ async function testItemData(bridge: LuaBridge): Promise<void> {
     ['a header implicit', { base: 'Rusted Greathelm', implicits: ['Charm Slots: 3'] }, /item header "Charm Slots"/],
     ['a flag name', { base: 'Rusted Greathelm', name: 'Sanctified' }, /flag line/],
     ['a flag implicit', { base: 'Rusted Greathelm', implicits: ['Twice Corrupted'] }, /flag line/],
+    ['an augment type override', { base: 'Rusted Greathelm', implicits: ['This item gains bonuses from Socketed Items as though it was a Body Armour'] },
+      /changes which runes and soul cores fit the item or what they do/],
+    ['a soul core type override', { base: 'Rusted Greathelm', implicits: ['This item gains bonuses from Socketed Soul Cores as though it was also a Boots'] },
+      /changes which runes and soul cores fit/],
+    ['soul cores only', { base: 'Rusted Greathelm', implicits: ['Only Soul Cores can be Socketed in this item'] }, /changes which runes and soul cores fit/],
+    ['socketed rune effect', { base: 'Rusted Greathelm', implicits: ['50% increased effect of Socketed Runes'] }, /changes which runes and soul cores fit/],
   ];
   for (const [label, args, pattern] of refusals) await expectUserError(label, () => build(args), pattern);
   // The bridge refuses them too.

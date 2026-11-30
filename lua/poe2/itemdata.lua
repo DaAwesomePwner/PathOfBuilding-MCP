@@ -206,6 +206,26 @@ return function(ctx)
 		itemData.FLAG_LINES[line] = true
 	end
 
+	-- Implicit lines that change which runes and soul cores fit the item or
+	-- what they do (Item:ParseRaw's augment type overrides, ModParser's
+	-- SocketedRunesOnly / SocketedSoulCoresOnly flags and socketed effect
+	-- modifiers): build_item checks runes against the base, not against them.
+	local RUNE_RULES = {
+		"^this item gains bonuses from socketed items as though it was",
+		"^this item gains bonuses from socketed soul cores as though it was",
+		"^only soul cores can be socketed in this item",
+		"^only runes can be socketed in this item",
+		"effect of socketed soul cores", "effect of socketed runes", "effect of socketed augment items",
+	}
+	local ruleReason = itemData.ruleReason
+	function itemData.ruleReason(line)
+		local low = line:lower()
+		for _, pattern in ipairs(RUNE_RULES) do
+			if low:find(pattern) then return "changes which runes and soul cores fit the item or what they do" end
+		end
+		return ruleReason(line)
+	end
+
 	local verifyParsed = itemData.verifyParsed
 	function itemData.verifyParsed(item, expect)
 		verifyParsed(item, expect)

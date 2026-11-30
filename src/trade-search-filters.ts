@@ -84,6 +84,12 @@ export function applyWeightFilters(args: TradeSearchArgs, raw: TradeQueryRaw): W
   const kept = [...pinned, ...unpinned.slice(0, budget - pinned.length)].sort((a, b) => b.weight - a.weight);
   const dropped = unpinned.slice(budget - pinned.length);
   if (kept.length === 0) {
+    // PoE2 (raw.maxFilters): flask and charm mods change none of the stats PoB weighs (recovery, charges, guard, ...).
+    if (raw.maxFilters !== undefined && (raw.flaskType === 'life' || raw.flaskType === 'mana' || raw.flaskType === 'charm')) {
+      throw new UserError(`Path of Exile 2 ${raw.flaskType === 'charm' ? 'charm' : 'flask'} mods (recovery, charges, duration, guard, ...) ` +
+        `move none of the stats Path of Building weighs, so no weighted search can rank them for ${args.slot}. Weigh the mods you want ` +
+        `yourself: weightAdjustments with their ids from search_trade_mods (slot "${args.slot}"), or requiredMods.`);
+    }
     const what = args.unique === 'Megalomaniac' ? 'no cluster notables' : 'no mods';
     throw new UserError(`Path of Building found ${what} that raise the chosen stat weights for ${args.unique ?? args.slot}; ` +
       `change statWeights or add weightAdjustments.${args.unique === "Watcher's Eye" ? ' Watcher\'s Eye mods count only while the build uses the aura they name.' : ''}`);
