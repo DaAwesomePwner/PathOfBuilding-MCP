@@ -13,7 +13,9 @@
 //      unequip_item undo exactly; game-copied item text (`Item Class:`).
 //   2. Charms: set_flask_active on charm slots (refusals, unchanged, undo,
 //      crash replay); compare_items `activate` and the inactive-slot refusal;
-//      the charm limit (what-ifs refused, commits noted, listings noted).
+//      the charm limit (every what-if over it refused, also in a multi-variant
+//      call while the build is over it; the what-if search tools refused up
+//      front with the remedy; commits noted, listings noted).
 //   3. Parity, bit exact: evaluate_changes (probe) vs apply_changes vs
 //      swap_item (+ set_flask_active / allocate_nodes) for gear, a charm, a
 //      Mana flask, a jewel in a gear jewel socket and in a passive-tree
@@ -307,16 +309,49 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(cap.test(capped.note ?? '') && /taken in no defined order/.test(capped.note ?? ''), `commit note: ${capped.note}`);
   const listed = (await session.listEquippedItems()).filter((i) => i.kind === 'charm');
   assert(listed.length === 3 && listed.every((i) => cap.test(i.note ?? '')), `listing notes: ${JSON.stringify(listed.map((i) => i.note))}`);
+  // Tools that search what-ifs and cannot change the charm state are refused up front, with the overflow and
+  // its remedy (every what-if they would run is refused); tools with per-row errors keep the charm text there.
+  const overCap = new RegExp(`cannot run on this build: ${cap.source}.*no what-if on this build can be reproduced. Turn a charm off with set_flask_active, or equip a belt with more charm slots`);
+  const beforeRefusals = await state(session, bridge);
+  const refused: Array<[string, () => Promise<unknown>]> = [
+    ['find_best_next_nodes', () => session.findBestNextNodes()],
+    ['find_worst_allocated_nodes', () => session.findWorstAllocatedNodes()],
+    ['plan_passive_points', () => session.planPassivePoints({ points: 2 })],
+    ['plan_respec', () => session.planRespec([TREE_SOCKET], true, ['Life'])],
+    ['find_optimal_links', () => session.findOptimalLinks('Lightning Arrow', 2)],
+    ['compare_supports', () => session.compareSupports(2, ['Pierce II'])],
+    ['simulate_passive_change', () => session.simulatePassiveChange([TREE_SOCKET])],
+    ['evaluate_keystone', () => session.evaluateKeystone('Chaos Inoculation')],
+  ];
+  for (const [tool, fn] of refused) {
+    await expectUserError(`${tool} over the cap`, fn, new RegExp(`^${tool} ${overCap.source}`));
+  }
+  await expectUserError('swap_gem over the cap', () => session.swapGemWithDiff(2, 2, 'Pierce II'), cap);
+  const levelRows = await session.evaluateGemLevelReport(2, 1, [19, 20]);
+  assert(levelRows.scaling.every((r) => r.error !== null && cap.test(r.error)), `evaluate_gem_levels rows: ${JSON.stringify(levelRows.scaling)}`);
+  // Group 1 (Mirage Deadeye, granted by the passive tree) takes the full-recalculation path: refused the same way.
+  await expectUserError('swap_gem on a granted group over the cap', () => session.swapGemWithDiff(1, 1, 'Mirage Deadeye', 1), /no what-if on this build can be reproduced/);
+  const grantedRows = await session.evaluateGemLevelReport(1, 1, [1]);
+  assert(grantedRows.scaling.length === 1 && grantedRows.scaling[0].dps === null && cap.test(grantedRows.scaling[0].error ?? ''), `evaluate_gem_levels on a granted group: ${JSON.stringify(grantedRows.scaling)}`);
+  assertSameState('after the refusals', await state(session, bridge), beforeRefusals);
   const slotNotes = (await session.getValidSlots()).filter((s) => s.kind === 'charm');
   assert(slotNotes.every((s) => cap.test(s.note ?? '')), 'list_valid_slots notes too');
-  // A what-if that changes no charm slot and leaves the committed overflow as it is (same count and limit) is
-  // evaluated, and gives the numbers the commit gives (the same charm objects in the same slots).
-  const ring = await session.probe({ stats: STATS, variants: [{ items: [{ slot: 'Ring 1', itemText: RING }] }] });
-  assert(ring.results[0].error === undefined, `a ring what-if over the cap: ${ring.results[0].error}`);
-  const ringSwap = await session.swapItemWithDiff('Ring 1', RING);
-  assert(cap.test(ringSwap.note ?? ''), `ring swap over the cap is noted: ${ringSwap.note}`);
-  assertSameStats('ring what-if over the cap vs swap_item', ring.results[0].stats as Stats, await committedStats(session), STATS);
+  // While the build is over the cap, every what-if that stays over it is refused, whatever it changes: one call
+  // reuses a calculator env, and an earlier charm variant changes the charm table a later variant fills. One
+  // that turns a charm off runs, with the commit's numbers.
+  const mixed = await session.probe({ stats: STATS, variants: [
+    { items: [{ slot: 'Charm 3', itemText: RUBY_CHARM }] },
+    { items: [{ slot: 'Ring 1', itemText: RING }] },
+    { items: [{ slot: 'Ring 1', itemText: RING }], flasks: [{ slot: 'Charm 3', active: false }] },
+  ] });
+  assert(mixed.results[0].userError === true && cap.test(mixed.results[0].error ?? ''), `charm variant over the cap: ${mixed.results[0].error}`);
+  assert(mixed.results[1].userError === true && cap.test(mixed.results[1].error ?? '') && /not be reproducible/.test(mixed.results[1].error ?? ''), `ring variant over the cap: ${mixed.results[1].error}`);
+  assert(mixed.results[2].error === undefined, `ring variant with a charm turned off: ${mixed.results[2].error}`);
+  await session.applyChanges({ items: [{ slot: 'Ring 1', itemText: RING }], flasks: [{ slot: 'Charm 3', active: false }] });
+  assertSameStats('ring + charm off: probe vs apply_changes', mixed.results[2].stats as Stats, await committedStats(session), STATS);
   await session.undoLastChange();
+  const cmpRing = await session.compareItems('Ring 1', [RING, RING]);
+  assert(cmpRing.candidates.every((c) => c.error !== null && cap.test(c.error)), `compare_items with a ring over the cap: ${JSON.stringify(cmpRing.candidates.map((c) => c.error))}`);
   // apply_changes notes it too.
   await session.undoLastChange();
   const applied = await session.applyChanges({ flasks: [{ slot: 'Charm 3', active: true }] });

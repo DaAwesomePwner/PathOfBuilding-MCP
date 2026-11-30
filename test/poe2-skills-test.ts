@@ -4,6 +4,8 @@
 // group 2 the main group, Lightning Arrow on stat set 2 "Beam" with Pierce I
 // and Lightning Penetration, group 3 Herald of Thunder (Spirit).
 //
+//   0. find_optimal_links' family pass on a mocked engine (no PoB): a lower
+//      tier that only wins in combination is found by the family swaps.
 //   1. Gem data: list_skill_groups / get_skill_breakdown fields (families,
 //      stat sets, Spirit), lookup_gem (tiers, lineage, meta, levels, stat
 //      sets, no vaal / awakened flags), list_available_supports (activeSkill
@@ -11,18 +13,23 @@
 //   2. swap_gem: levelChanged and same-family supersede reports; numbers equal
 //      setGem + a recalculation, bit exact; the build is unchanged.
 //   3. compare_supports: no level-20 refusals; a same-family candidate is
-//      tested in that support's place (`replaces`), with setGem's numbers.
+//      tested in the place of the last support of its family (`replaces`,
+//      earlier ones in `supersedes`), with setGem's numbers.
 //   4. evaluate_gem_levels: the range follows the gem's levels; a support gets
 //      [1] and a note; a level the gem lacks is an error.
 //   5. find_optimal_links: the evaluated group keeps the active skill's stat
 //      set (the group as it is evaluates to the baseline), no combination
-//      holds two of one family, locked supports of one family / a meta gem /
-//      7 slots are refused, lineageConflict.
+//      holds two of one family, family alternates are tried, the active gem
+//      is kept as it is (a corrupted gem's corruption level counts), locked
+//      supports of one family / a meta gem / 7 slots are refused,
+//      lineageConflict.
 //   6. create_socket_group / delete_socket_group: natural-maximum defaults,
 //      statSet by label, the lineage warning, undo exact, crash replay.
 //   7. set_main_skill statSet: index and label, refusals, unchanged, undo
-//      byte-identical, export round trip, crash replay; probe
-//      mainSkill.statSet and apply_changes give set_main_skill's numbers.
+//      byte-identical (also with a gem of the same stat set content in another
+//      group, after a what-if put a table back), export round trip, crash
+//      replay; probe mainSkill.statSet and apply_changes give
+//      set_main_skill's numbers.
 //   8. Gem variants: levelChanged rows (probe, apply_changes), `add` with a
 //      statSet, parity with the commit; undo exact.
 //   9. End to end over MCP with game: 'poe2' (tags, list_skill_groups,
@@ -34,6 +41,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BuildSession, EngineRestartedError, type SkillGroupInfo } from '../src/build-session.js';
+import { findOptimalLinks } from '../src/link-search.js';
+import type { ProbeRequest, ProbeResponse } from '../src/probe.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
@@ -187,6 +196,98 @@ async function setGemStats(session: BuildSession, bridge: LuaBridge, changes: Ar
 
 // ---------------------------------------------------------------------------
 
+async function test0FamilyPass(): Promise<void> {
+  log("Test 0: find_optimal_links' family pass (mocked engine)");
+  // Singles: A I +30, A II +20 (family A), B +10, C +5; A II with B gains 50 more. The pool keeps A I (the
+  // better single of family A), so only the family pass finds [A II, B].
+  const supports = [
+    { name: 'A I', familyIds: ['A'] }, { name: 'A II', familyIds: ['A'] }, { name: 'B', familyIds: ['B'] }, { name: 'C', familyIds: ['C'] },
+  ].map((x) => ({ ...x, naturalMaxLevel: 1, isAwakened: false }));
+  const bonus: Record<string, number> = { 'A I': 30, 'A II': 20, B: 10, C: 5 };
+  const seenGems: string[][] = [];
+  const deps = {
+    send: async <T>(command: object): Promise<T> => {
+      const c = command as { cmd: string; name?: string };
+      if (c.cmd === 'getGemByName') return { gem: { name: c.name, isSupport: c.name !== 'Act', tags: [] } } as T;
+      if (c.cmd === 'getSocketGroups') {
+        return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+          { index: 1, name: 'Act', isSupport: false, enabled: true, level: 20, quality: 0, statSet: 2, corruptLevel: 1 },
+          { index: 2, name: 'B', isSupport: true, enabled: true, level: 1, quality: 0 },
+        ] }] } as T;
+      }
+      if (c.cmd === 'probe') return { supports, errors: [] } as T;
+      throw new Error(`unexpected ${c.cmd}`);
+    },
+    probe: async (request: ProbeRequest): Promise<ProbeResponse> => ({
+      base: { CombinedDPS: 100 },
+      results: request.variants.map((v) => {
+        const gems = v.gems ?? [];
+        assert(gems[0]?.op === 'remove' && !gems.some((g) => g.op === 'clear'), `the active gem is kept: ${JSON.stringify(gems)}`);
+        const names = gems.flatMap((g) => (g.op === 'add' ? [g.name] : []));
+        seenGems.push(names);
+        let dps = 100 + names.reduce((sum, n) => sum + (bonus[n] ?? 0), 0);
+        if (names.includes('A II') && names.includes('B')) dps += 50;
+        return { stats: { CombinedDPS: dps } };
+      }),
+    }),
+  };
+  const res = await findOptimalLinks(deps, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  assert(JSON.stringify([...res.bestCombination].sort()) === '["A II","B"]' && res.bestDPS === 180, `family pass: ${JSON.stringify(res.bestCombination)} ${res.bestDPS}`);
+  assert((res.search.familySwapsEvaluated ?? 0) > 0 && res.search.method === 'exhaustive', `search: ${JSON.stringify(res.search)}`);
+  assert(!res.singleSupportDPS.some((x) => x.name === 'A II'), 'the pool keeps one of family A');
+  assert(!seenGems.some((names) => names.includes('A I') && names.includes('A II')), 'no combination holds two of one family');
+  assert(res.bestGroup[0].corruptLevel === 1 && res.bestGroup[0].statSet === 2, `the kept active gem: ${JSON.stringify(res.bestGroup[0])}`);
+  // PoE1 (no game): no family pass, the group is rebuilt (clear + add) as before.
+  const poe1Deps = { ...deps, probe: async (request: ProbeRequest): Promise<ProbeResponse> => {
+    assert(request.variants.every((v) => v.gems?.[0]?.op === 'clear'), 'PoE1 rebuilds the group');
+    return { base: { CombinedDPS: 100 }, results: request.variants.map(() => ({ stats: { CombinedDPS: 100 } })) };
+  } };
+  const poe1 = await findOptimalLinks(poe1Deps, { activeSkill: 'Act', supportSlots: 2, constraints: [] });
+  assert(poe1.search.familySwapsEvaluated === undefined, 'no family pass on PoE1');
+  // A main group too big to keep the active gem within one variant's gem changes (19 removals + 2 adds > 20):
+  // rebuilt with the active gem's level, quality and stat set, and a note.
+  const big = Array.from({ length: 19 }, (_, i) => ({ index: i + 2, name: `X${i}`, isSupport: true, enabled: true, level: 1, quality: 0 }));
+  const rebuiltDeps = {
+    send: async <T>(command: object): Promise<T> => {
+      if ((command as { cmd: string }).cmd !== 'getSocketGroups') return deps.send<T>(command);
+      return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+        { index: 1, name: 'Act', isSupport: false, enabled: true, level: 18, quality: 7, statSet: 2, corruptLevel: 1 }, ...big,
+      ] }] } as T;
+    },
+    probe: async (request: ProbeRequest): Promise<ProbeResponse> => {
+      for (const v of request.variants) {
+        const gems = v.gems ?? [];
+        const act = gems[1];
+        assert(gems[0]?.op === 'clear' && act?.op === 'add' && act.name === 'Act' && act.level === 18 && act.quality === 7 && act.statSet === 2, `rebuilt group: ${JSON.stringify(gems)}`);
+      }
+      return { base: { CombinedDPS: 100 }, results: request.variants.map(() => ({ stats: { CombinedDPS: 100 } })) };
+    },
+  };
+  const rebuilt = await findOptimalLinks(rebuiltDeps, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  assert(/rebuilt: Act keeps its level, quality and stat set but not its corruption level \(\+1\)/.test(rebuilt.note ?? ''), `rebuilt note: ${rebuilt.note}`);
+  assert(rebuilt.bestGroup[0].level === 18 && rebuilt.bestGroup[0].statSet === 2 && rebuilt.bestGroup[0].corruptLevel === undefined, `rebuilt bestGroup: ${JSON.stringify(rebuilt.bestGroup[0])}`);
+  // 18 other gems + 2 adds = 20 changes: still kept (the locked supports count once).
+  const fits = await findOptimalLinks({ ...rebuiltDeps, send: async <T>(command: object): Promise<T> => {
+    if ((command as { cmd: string }).cmd !== 'getSocketGroups') return deps.send<T>(command);
+    return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+      { index: 1, name: 'Act', isSupport: false, enabled: true, level: 18, quality: 7, statSet: 2 }, ...big.slice(0, 17), { index: 19, name: 'B', isSupport: true, enabled: true, level: 1, quality: 0 },
+    ] }] } as T;
+  }, probe: async (request: ProbeRequest): Promise<ProbeResponse> => {
+    assert(request.variants.every((v) => v.gems?.[0]?.op === 'remove' && v.gems.length <= 20), 'kept within 20 changes');
+    return { base: { CombinedDPS: 100 }, results: request.variants.map(() => ({ stats: { CombinedDPS: 100 } })) };
+  } }, { activeSkill: 'Act', supportSlots: 2, constraints: ['B'], game: 'poe2' });
+  assert(fits.note === undefined, `no note when kept: ${fits.note}`);
+  // A disabled active gem: added again, enabled, at its level, quality and stat set, with a note.
+  const disabled = await findOptimalLinks({ ...rebuiltDeps, send: async <T>(command: object): Promise<T> => {
+    if ((command as { cmd: string }).cmd !== 'getSocketGroups') return deps.send<T>(command);
+    return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+      { index: 1, name: 'Act', isSupport: false, enabled: false, level: 18, quality: 7, statSet: 2 },
+    ] }] } as T;
+  } }, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  assert(/Act is disabled in the main group, so it was evaluated enabled/.test(disabled.note ?? '') && disabled.bestGroup[0].level === 18 && disabled.bestGroup[0].quality === 7, `disabled active gem: ${disabled.note} ${JSON.stringify(disabled.bestGroup[0])}`);
+  log('  ok');
+}
+
 async function test1GemData(bridge: LuaBridge): Promise<void> {
   log('Test 1: gem data, listings and the support list');
   const session = await primedSession(bridge);
@@ -270,6 +371,16 @@ async function test3CompareSupports(bridge: LuaBridge): Promise<void> {
   const chain = by.get('Chain I')!;
   assertSameStats('Chain I in the weakest place vs setGem', { CombinedDPS: chain.dps }, await setGemStats(session, bridge, [{ groupIndex: MAIN, gemIndex: res.slotTested, gemName: 'Chain I', quality: 0 }]), ['CombinedDPS']);
   assertSameState('after compare_supports', await state(session, bridge), base);
+  // Two Pierce supports in one group: the candidate goes in the place of the later one (the one PoB applies)
+  // and supersedes the earlier one.
+  await session.createSocketGroup({ gems: [{ name: 'Lightning Arrow' }, { name: 'Pierce I' }, { name: 'Lightning Penetration' }, { name: 'Pierce III' }] });
+  const two = await session.compareSupports(4, ['Pierce II']);
+  const p2b = two.candidates[0];
+  assert(p2b.replaces?.name === 'Pierce III' && p2b.replaces.gemIndex === 4, `replaces the later Pierce: ${JSON.stringify(p2b)}`);
+  assert(p2b.supersedes?.length === 1 && p2b.supersedes[0].name === 'Pierce I' && p2b.supersedes[0].gemIndex === 2, `supersedes the earlier one: ${JSON.stringify(p2b.supersedes)}`);
+  assertSameStats('Pierce II in Pierce III\'s place vs setGem', { CombinedDPS: p2b.dps }, await setGemStats(session, bridge, [{ groupIndex: 4, gemIndex: 4, gemName: 'Pierce II', quality: 0 }]), ['CombinedDPS']);
+  await session.undoLastChange();
+  assertSameState('after the two-Pierce group', await state(session, bridge), base);
   log('  ok');
 }
 
@@ -306,6 +417,13 @@ async function test5OptimalLinks(bridge: LuaBridge): Promise<void> {
     return new Set(ids).size !== ids.length;
   };
   for (const alt of res.topAlternatives) assert(!clash(['Pierce I', ...alt.combo]), `two of a family: ${JSON.stringify(alt.combo)}`);
+  // Each member of the best combination is also tried as the other members of its family.
+  const eligible = new Set((await session.getAvailableSupports(undefined, false, 'Lightning Arrow')).map((s) => s.name));
+  const mates = (name: string) => [...eligible].filter((n) => n !== name && (families.get(n) ?? []).some((id) => (families.get(name) ?? []).includes(id)));
+  const withAlternates = res.bestCombination.filter((n) => mates(n).length > 0);
+  assert(withAlternates.length === 0 || (res.search.familySwapsEvaluated ?? 0) > 0, `family alternates tried: ${JSON.stringify(res.search)} for ${JSON.stringify(withAlternates)}`);
+  assert(res.search.familySwapsEvaluated !== undefined, 'PoE2 reports familySwapsEvaluated');
+  log(`  best ${JSON.stringify(res.bestCombination)}, ${res.search.combinationsEvaluated} combinations, ${res.search.familySwapsEvaluated} family swaps`);
   assert(!clash(res.singleSupportDPS.map((s) => s.name)), 'the pool keeps one of each family');
   assert(res.bestDPS >= res.singleSupportDPS[0].dps || res.bestCombination.length < 2, 'the best combination is at least the best single');
   await expectUserError('locked supports of one family', () => session.findOptimalLinks('Lightning Arrow', 3, ['Pierce I', 'Pierce II']), /same support family/);
@@ -317,6 +435,17 @@ async function test5OptimalLinks(bridge: LuaBridge): Promise<void> {
   assert(lineage.lineageConflict?.[0]?.name === "Garukhan's Resolve" && lineage.lineageConflict[0].groups[0] === 4, `lineageConflict: ${JSON.stringify(lineage.lineageConflict)}`);
   await session.undoLastChange();
   assertSameState('after find_optimal_links', await state(session, bridge), base);
+  // A corrupted main gem (+1 level): the group as it is still evaluates to the baseline.
+  const corrupted = fixtureXml.replace(
+    /(<Gem nameSpec="Lightning Arrow"[^>]*?)corruptLevel="0"([^>]*?)corrupted="false"/,
+    '$1corruptLevel="1"$2corrupted="true"',
+  );
+  assert(corrupted !== fixtureXml, 'the corrupted fixture differs');
+  await session.loadBuild(corrupted);
+  const corruptRow = (await group(session, MAIN)).gems[0];
+  assert(corruptRow.corruptLevel === 1 && corruptRow.corrupted === true, `corrupted row: ${JSON.stringify(corruptRow)}`);
+  const kept = await session.findOptimalLinks('Lightning Arrow', 2, ['Pierce I', 'Lightning Penetration']);
+  assert(kept.bestDPS === kept.baselineDPS && kept.bestGroup[0].corruptLevel === 1 && kept.bestGroup[0].statSet === 2, `corrupted gem kept: ${JSON.stringify({ best: kept.bestDPS, base: kept.baselineDPS, group: kept.bestGroup[0] })}`);
   log('  ok');
 }
 
@@ -403,6 +532,22 @@ async function test7MainSkillStatSet(bridge: LuaBridge): Promise<void> {
   // Undo gives the skills export back byte for byte.
   await session.undoLastChange();
   assertSameState('undo set_main_skill', await state(session, bridge), base);
+  // A second Lightning Arrow on stat set 2 (the same table content as group 2's), a what-if that takes group 2's
+  // table off and puts it back, then a commit and its undo: each gem gets its own table back, byte exact.
+  await session.createSocketGroup({ gems: [{ name: 'Lightning Arrow', statSet: 2 }] });
+  const twoTables = await state(session, bridge);
+  await session.probe({ stats: STATS, variants: [{ mainSkill: { group: MAIN, statSet: 1 } }, { mainSkill: { group: 4, statSet: 1 } }] });
+  assertSameState('after the what-ifs on two same-content tables', await state(session, bridge), twoTables);
+  await session.setMainSkill(MAIN, undefined, 1);
+  await session.setMainSkill(4, undefined, 1);
+  await session.undoLastChange();
+  await session.undoLastChange();
+  assertSameState('undo both stat set changes', await state(session, bridge), twoTables);
+  await session.setMainSkill(4, undefined, 1);
+  assert((await group(session, MAIN)).gems[0].statSet === 2, 'group 2 keeps its stat set when group 4 changes');
+  await session.undoLastChange();
+  await session.undoLastChange();
+  assertSameState('undo the second Lightning Arrow', await state(session, bridge), base);
   // Another group with its stat set, then a crash replay.
   const herald = await session.setMainSkill(HERALD, 1, 'bolt');
   assert((herald.details.statSet as { index: number }).index === 2 && herald.details.mainSocketGroup === HERALD, `herald: ${JSON.stringify(herald.details)}`);
@@ -507,6 +652,7 @@ async function test9Mcp(): Promise<void> {
 
 async function main(): Promise<void> {
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
+  await test0FamilyPass();
   for (const test of [test1GemData, test2SwapGem, test3CompareSupports, test4GemLevels, test5OptimalLinks, test6SocketGroups, test7MainSkillStatSet, test8GemVariants]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();

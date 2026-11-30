@@ -409,6 +409,17 @@ async function main(): Promise<void> {
     await poe2Only('create_socket_group', { gems: [{ name: 'Vortex', statSet: 1 }] }, /statSet is PoE2 only/);
     const statSetRes = JSON.parse(await text('evaluate_changes', { variants: [{ mainSkill: { group: 1, statSet: 'x' } }] })) as { results: Array<{ error?: string }> };
     assert(/statSet is PoE2 only/.test(statSetRes.results[0].error ?? ''), `evaluate_changes mainSkill.statSet on PoE1: ${JSON.stringify(statSetRes.results)}`);
+    // list_available_supports `activeSkill` on PoE1: PoB's own support check (find_optimal_links' pool).
+    type SupportList = { count: number; supports: Array<{ name: string; isSupport: boolean }> };
+    const allSupports = JSON.parse(await text('list_available_supports', {})) as SupportList;
+    const forVortex = JSON.parse(await text('list_available_supports', { activeSkill: 'Vortex' })) as SupportList;
+    const forCleave = JSON.parse(await text('list_available_supports', { activeSkill: 'Cleave' })) as SupportList;
+    const supportNames = (l: SupportList) => new Set(l.supports.map((s) => s.name));
+    assert(forVortex.count > 0 && forVortex.count < allSupports.count && forVortex.supports.every((s) => s.isSupport && supportNames(allSupports).has(s.name)), `activeSkill Vortex: ${forVortex.count} of ${allSupports.count}`);
+    assert(supportNames(forVortex).has('Controlled Destruction') && !supportNames(forVortex).has('Melee Physical Damage'), 'Vortex takes spell supports, not melee ones');
+    assert(supportNames(forCleave).has('Melee Physical Damage') && !supportNames(forCleave).has('Spell Echo'), 'Cleave takes melee supports, not Spell Echo');
+    const notActive = (await client.callTool({ name: 'list_available_supports', arguments: { activeSkill: 'Spell Echo' } })) as { isError?: boolean; content?: ToolTextContent[] };
+    assert(notActive.isError === true && /is not an active skill gem/.test(notActive.content?.[0]?.text ?? ''), `a support as activeSkill: ${notActive.content?.[0]?.text}`);
     assert((await text('export_build', { format: 'xml' })) === mBefore, 'PoE2-only refusals changed the build');
     log('PASS: PoE2-only arguments refused');
   } finally {

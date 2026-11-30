@@ -175,6 +175,13 @@ export interface ProbeResponse {
   results: ProbeVariantResult[];
 }
 
+/**
+ * The sentence the tools that search many what-ifs (and cannot change the charm state) carry in their
+ * descriptions: on PoE2 they are refused up front while the build is over the charm limit (lua/poe2/items.lua).
+ */
+export const CHARM_LIMIT_REFUSAL_NOTE =
+  'Path of Exile 2: refused up front while more charms are active than the build has charm slots (no what-if could be reproduced then); turn a charm off with set_flask_active first.';
+
 export const MAX_PROBE_VARIANTS = 500;
 /** Variants that need a full recalculation each take ~0.3-0.5 s. */
 export const MAX_FALLBACK_VARIANTS = 50;

@@ -42,6 +42,7 @@ import {
 import type { Stats } from './lua-bridge.js';
 import { attributeSchema, weaponSetSchema } from './poe2-tree.js';
 import {
+  CHARM_LIMIT_REFUSAL_NOTE,
   MAX_PROBE_VARIANTS,
   type AttributeChoice,
   type AttributeKey,
@@ -731,7 +732,8 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
         '`constraints` (as evaluate_changes) are kept by every step when possible (`violates` lists any broken); `beamWidth` 2-3 keeps several partial plans (slower, sometimes better than greedy); `includeMasteries` also considers each free effect of reachable masteries; `excludeNodes` (ids or names) are never allocated, nor paths through them. Jewel sockets, ascendancy nodes and class starts are skipped. ' +
         `Nodes needing a full recalculation are capped (\`skippedSlow\`), and the search stops after ${PLAN_TIME_BUDGET_MS / 1000} s with the steps applied by then (\`truncated\`); \`stoppedEarly\` says why fewer points were used, \`pointsRemaining\` the unspent points before and after, \`warnings\` anything doubtful (a constraint stat that is not a number, more points than the build has left). ` +
         `The call holds the engine for its whole duration (about 1 s per step greedy, up to ${PLAN_TIME_BUDGET_MS / 1000} s): other tool calls wait for it. ` +
-        'An unknown `optimizeFor`, an objective with no usable weighted stat, or an unknown `excludeNodes` entry is refused.',
+        'An unknown `optimizeFor`, an objective with no usable weighted stat, or an unknown `excludeNodes` entry is refused.' +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
       inputSchema: {
         points: z.number().int().min(1).max(MAX_PLAN_POINTS).describe('Passive points to spend.'),
         optimizeFor: z.string().min(1).optional().describe('Stat key to maximize (default "CombinedDPS"); not with `objective`.'),
@@ -766,7 +768,8 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
         "The change is applied to a temporary copy of the tree and recalculated by Path of Building, then the tree is restored exactly: NOTHING IS APPLIED and nothing is pushed to undo. " +
         'Returns `removed` / `added` (net; counts in `removedCount` / `addedCount`), `points` (before, after, net, refunded, spent, max, remaining, ascendancy), `before` / `after` / `delta` of the key stats, and ready-to-use arguments: `applyChanges` (one undoable apply_changes variant: `deallocate` then `allocate`, in order), or `deallocateNodes` then `allocateNodes`. A target equal to the current tree gives `unchanged: true`. ' +
         'Refused (nothing computed) when a target node is unknown, a name several nodes share, no path reaches it (another class\'s ascendancy), an unallocated mastery (allocate it afterwards with allocate_nodes `masteries`), or two options of one choice. ' +
-        "PoE2: nodes kept stay in their weapon set, while new nodes go on the main tree and new attribute nodes get Path of Building's default, Strength (switch them afterwards with set_attribute_nodes).",
+        "PoE2: nodes kept stay in their weapon set, while new nodes go on the main tree and new attribute nodes get Path of Building's default, Strength (switch them afterwards with set_attribute_nodes)." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
       inputSchema: {
         target: z.array(nodeRef).min(1).max(MAX_RESPEC_TARGET).describe('Node ids or unique names that should be allocated after the respec (allocated masteries keep their effect).'),
         keepAscendancy: z.boolean().optional().describe('Keep every allocated ascendancy node (default true); false removes those not in `target`.'),
