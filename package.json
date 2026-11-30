@@ -47,6 +47,7 @@
     "test:tree-edit": "tsx test/tree-edit-test.ts",
     "test:build-edit": "tsx test/build-edit-test.ts",
     "test:new-build": "tsx test/new-build-test.ts",
+    "test:poe2-core": "tsx test/poe2-core-test.ts",
     "test:item-restore": "tsx test/item-restore-test.ts",
     "test:wickerman": "tsx test/wickerman-test.ts",
     "test:skills-restore": "tsx test/skills-restore-test.ts",

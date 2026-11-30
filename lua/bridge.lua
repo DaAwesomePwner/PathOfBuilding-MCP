@@ -33,7 +33,36 @@ else
 	IS_FLAT_INSTALL = fileExists(POB_PATH .. "/Launch.lua")
 end
 local SCRIPT_PATH = IS_FLAT_INSTALL and POB_PATH or (POB_PATH .. "/src")
-local REPO_ROOT = POB_PATH  -- kept for the legacy GetWorkDir/GetUserPath/GetRuntimePath helpers below
+-- The game this PoB is for ("poe1" for Path of Building Community, "poe2"
+-- for its Path of Exile 2 fork), detected once at boot from the root element
+-- of PoB's own save of the build it has open (never the folder name or a
+-- version number). `gameCompat` holds what differs between the two games:
+-- the build XML roots and the helpers lua/poe2/ replaces on PoE2 (one table:
+-- the main chunk is at Lua's limit of 200 locals).
+local GAME = "poe1"
+local gameCompat = { ROOT = "PathOfBuilding", OTHER_ROOT = "PathOfBuilding2", bootFilter = true }
+-- What a hash override on a passive node is called in tree-state reports
+-- (PoE1: a tattoo; PoE2: an attribute choice).
+gameCompat.overrideLabel = "tattoo"
+-- The override table for node `nodeId` named `dn` on `spec`'s tree when it is
+-- no tattoo (PoE2: an attribute choice), else nil.
+function gameCompat.overrideFromName(_spec, _nodeId, _dn) return nil end
+-- Refuses a PoE1-only feature on PoE2 with `message` (a user error); a no-op
+-- on PoE1 (the overlay replaces it).
+function gameCompat.refusePoE1Only(_message) end
+-- Extra <Spec> attributes naming the class and ascendancy in a blank build
+-- (PoE2: classInternalId / ascendancyInternalId), with a leading space.
+function gameCompat.specClassAttrs(_class, _ascendancy) return "" end
+-- A gem instance the bridge creates (addGem, replaceSocketGroup,
+-- createSocketGroup, probe `add`), after its PoE1 fields are set; `level` is
+-- the level asked for (nil: none). PoE2 sets its own defaults.
+function gameCompat.finishNewGem(_gem, _gemData, _level, _label) end
+-- Refuses a requested gem level PoB would change silently (PoE2).
+function gameCompat.checkGemLevel(_gemData, _level, _label) end
+-- SkillsTab:UpdateSocketGroups where PoB has it (PoB-PoE2 does not).
+function gameCompat.updateSocketGroups(tab)
+	if type(tab.UpdateSocketGroups) == "function" then tab:UpdateSocketGroups() end
+end
 
 package.path = SCRIPT_PATH .. "/?.lua;"
 	.. SCRIPT_PATH .. "/?/init.lua;"
@@ -545,16 +574,16 @@ function GetScriptPath()
 	return SCRIPT_PATH
 end
 function GetRuntimePath()
-	return REPO_ROOT .. "/runtime"
+	return POB_PATH .. "/runtime"
 end
 function GetUserPath()
-	return REPO_ROOT
+	return POB_PATH
 end
 function MakeDir(path) end
 function RemoveDir(path) end
 function SetWorkDir(path) end
 function GetWorkDir()
-	return REPO_ROOT
+	return POB_PATH
 end
 function LaunchSubScript(scriptText, funcList, subList, ...) end
 function AbortSubScript(ssID) end
@@ -591,7 +620,11 @@ function PCall(func, ...)
 	end
 end
 function ConPrintf(fmt, ...)
-	io.stderr:write(string.format(fmt, ...) .. "\n")
+	local line = string.format(fmt, ...)
+	-- PoB-PoE2 prints one "missing node <id>" line per placeholder class start
+	-- while it loads its tree at boot: harmless noise, dropped until ready.
+	if gameCompat.bootFilter and line:match("^missing node %d+$") then return end
+	io.stderr:write(line .. "\n")
 	io.stderr:flush()
 end
 function ConPrintTable(tbl, noRecurse) end
@@ -720,6 +753,23 @@ if mainObject.promptMsg then
 end
 
 build = mainObject.main.modes["BUILD"]
+
+-- The game, from the root element of PoB's own save of the boot build
+-- (Modules/Build.lua writes <PathOfBuilding> in PoB, <PathOfBuilding2> in
+-- PoB-PoE2). Nothing is written: SaveDB only composes the XML text.
+do
+	local ok, xml = pcall(function() return build:SaveDB("mcp-detect") end)
+	local root = ok and type(xml) == "string" and xml:match("^%s*<%?xml.-%?>%s*<([%w_:%-]+)") or nil
+	if root == "PathOfBuilding2" then
+		GAME = "poe2"
+		gameCompat.ROOT, gameCompat.OTHER_ROOT = "PathOfBuilding2", "PathOfBuilding"
+	elseif root ~= "PathOfBuilding" then
+		respond({ error = "Could not tell which game this Path of Building is for: its build save "
+			.. (root and ("has the root element <" .. root .. ">") or ("failed (" .. tostring(ok and "no XML" or xml) .. ")")) })
+		os.exit(1)
+	end
+	mainObject.promptMsg = nil
+end
 
 -- A source clone runs PoB in dev mode: switching away from the BUILD mode
 -- (every load does) autosaves the open build to `~~temp~~.xml` in the clone's
@@ -984,15 +1034,26 @@ end
 -- For an abyssal socket slot: its index on the parent slot, the abyssal
 -- socket count of the parent's item (0 when empty) and the parent slot; nil
 -- for any other slot. PoB's ItemSlot:Populate empties sockets beyond the count.
+-- PoB-PoE2's gear jewel sockets ("<slot> Jewel Socket N": the parent's
+-- `jewelSocketList`, the item's `jewelSocketCount`) follow the same rules
+-- (its CalcSetup skips a socket beyond the count; its Populate keeps the
+-- item there, marked inactive).
 function slotChecks.abyssalSocket(slot)
 	local parent = slot.parentSlot
 	if not parent then return nil end
+	local list = parent.abyssalSocketList or parent.jewelSocketList
 	local index = 0
-	for i, s in ipairs(parent.abyssalSocketList or { }) do
+	for i, s in ipairs(list or { }) do
 		if s == slot then index = i end
 	end
 	local parentItem = build.itemsTab.items[parent.selItemId or 0]
-	return index, parentItem and parentItem.abyssalSocketCount or 0, parent
+	local count = parentItem and (parent.abyssalSocketList and parentItem.abyssalSocketCount or parentItem.jewelSocketCount) or 0
+	return index, count or 0, parent
+end
+
+-- "abyssal" for PoB's abyssal sockets, "jewel" for PoB-PoE2's gear jewel sockets.
+function slotChecks.socketWord(parent)
+	return parent.abyssalSocketList and "abyssal" or "jewel"
 end
 
 -- The node id of a passive-tree jewel socket that is not allocated, else nil.
@@ -1039,6 +1100,16 @@ function slotChecks.refusalReason(tab, item, slotName)
 			return "only jewels go in passive tree jewel sockets"
 		end
 		return "this jewel does not fit that socket (no such socket node, cluster jewel too large, or charm/socket mismatch)"
+	end
+	-- PoB-PoE2's gear jewel sockets: refused when the parent slot's item has
+	-- too few (or Sekhema's Resolve-style base limits refuse the jewel).
+	local slot = tab.slots[slotName]
+	if kind == "Jewel" and slot and slot.parentSlot and slot.parentSlot.jewelSocketList then
+		local index, count, parent = slotChecks.abyssalSocket(slot)
+		if index > count then
+			return "the item in " .. parent.slotName .. " has " .. count .. " jewel socket(s)"
+		end
+		return "the item in " .. parent.slotName .. " does not take this jewel"
 	end
 	if slotName == "Weapon 2" or slotName == "Weapon 2 Swap" then
 		local mainSlot = slotName == "Weapon 2" and "Weapon 1" or "Weapon 1 Swap"
@@ -1250,8 +1321,8 @@ local function assertItemFitsSlot(tab, slot, item)
 	local index, count, parent = slotChecks.abyssalSocket(slot)
 	if parent then
 		if index > count then
-			userError(string.format("%s cannot be equipped in %s: the item in %s has %d abyssal socket(s)",
-				tostring(item.name or "This item"), slotName, parent.slotName, count))
+			userError(string.format("%s cannot be equipped in %s: the item in %s has %d %s socket(s)",
+				tostring(item.name or "This item"), slotName, parent.slotName, count, slotChecks.socketWord(parent)))
 		end
 	end
 end
@@ -1641,6 +1712,48 @@ local function functionArity(fn)
 	return nil
 end
 
+-- PoB-PoE2 weapon-set passives: each spec node has an `allocMode` (0 the
+-- main tree, 1 / 2 weapon set 1 / 2); PoB has none (nil). Item-granted
+-- passives (`isGrantedPassive` + `isFreeAllocate`, PoB-PoE2) are allocated by
+-- every full recalculation from the items, and PoB-PoE2's save leaves them
+-- out, so tree states leave them out too.
+function gameCompat.allocModeOf(spec, id, node)
+	local specNode = spec.nodes and spec.nodes[id] or node
+	return specNode and specNode.allocMode or 0
+end
+
+function gameCompat.isGrantedPassive(node)
+	return node ~= nil and node.isGrantedPassive == true and node.isFreeAllocate == true
+end
+
+-- { [nodeId] = weapon set } of the listed (or else allocated) nodes in a
+-- weapon set.
+function gameCompat.weaponSetsOf(spec, ids)
+	local sets = { }
+	if ids then
+		for _, id in ipairs(ids) do
+			local mode = gameCompat.allocModeOf(spec, id)
+			if mode ~= 0 then sets[id] = mode end
+		end
+	else
+		for id, node in pairs(spec.allocNodes or { }) do
+			local mode = gameCompat.allocModeOf(spec, id, node)
+			if mode ~= 0 then sets[id] = mode end
+		end
+	end
+	return sets
+end
+
+-- PoB-PoE2's ResetNodes (every restore through ImportFromNodeList) leaves an
+-- unallocated node's allocMode as it was, and its path finding reads it:
+-- put every unallocated node back on the main tree, as DeallocSingleNode does.
+function gameCompat.clearStaleAllocModes(spec)
+	if spec.allocMode == nil then return end
+	for _, node in pairs(spec.nodes or { }) do
+		if not node.alloc and node.allocMode ~= nil and node.allocMode ~= 0 then node.allocMode = 0 end
+	end
+end
+
 -- Replace the allocated passive set with `nodeIds`, keeping class, ascendancy,
 -- bloodline, hash overrides, mastery selections and tree version. Prefers
 -- PoB's own undo-state API (keyed by field name, so robust to positional
@@ -1661,6 +1774,9 @@ local function restoreTreeFromIds(nodeIds)
 		ascendClassId = spec.curAscendClassId,
 		secondaryAscendClassId = spec.curSecondaryAscendClassId,
 		hashList = hashList,
+		-- PoB-PoE2: each listed node keeps its weapon set (its ImportFromNodeList
+		-- indexes this table for every node; PoB ignores the field).
+		weaponSets = gameCompat.weaponSetsOf(spec, hashList),
 		hashOverrides = shallowCopy(spec.hashOverrides),
 		masteryEffects = shallowCopy(spec.masterySelections),
 		treeVersion = spec.treeVersion,
@@ -1694,6 +1810,7 @@ local function restoreTreeFromIds(nodeIds)
 	if not ok then
 		error("Tree restore failed in " .. api .. " (PoB API may have changed): " .. tostring(err))
 	end
+	gameCompat.clearStaleAllocModes(spec)
 
 	build.buildFlag = true
 	runCallback("OnFrame")
@@ -1724,8 +1841,6 @@ end
 -- Tree version conversion
 -- ---------------------------------------------------------------------------
 
-local CONVERT_LIST_CAP = 50
-
 local function listContains(list, value)
 	for _, v in pairs(list or { }) do
 		if v == value then return true end
@@ -1755,7 +1870,9 @@ end
 -- (CreateUndoState reads a field that does not exist), the title and jewels.
 local function captureSpecState(spec)
 	local hashList = { }
-	for id in pairs(spec.allocNodes or { }) do hashList[#hashList + 1] = id end
+	for id, node in pairs(spec.allocNodes or { }) do
+		if not gameCompat.isGrantedPassive(node) then hashList[#hashList + 1] = id end
+	end
 	table.sort(hashList)
 	return {
 		treeVersion = spec.treeVersion,
@@ -1764,6 +1881,7 @@ local function captureSpecState(spec)
 		ascendClassId = spec.curAscendClassId,
 		secondaryAscendClassId = spec.curSecondaryAscendClassId,
 		hashList = hashList,
+		weaponSets = gameCompat.weaponSetsOf(spec, hashList),
 		masteryEffects = shallowCopy(spec.masterySelections),
 		hashOverrides = shallowCopy(spec.hashOverrides),
 		jewels = shallowCopy(spec.jewels),
@@ -1802,6 +1920,8 @@ local function encodeSpecState(state)
 		ascendClassId = state.ascendClassId,
 		secondaryAscendClassId = state.secondaryAscendClassId,
 		nodeIds = state.hashList,
+		-- Only when a node is in a weapon set (PoB-PoE2).
+		weaponSets = next(state.weaponSets or { }) ~= nil and sortedPairs(state.weaponSets) or nil,
 		masteryEffects = sortedPairs(state.masteryEffects),
 		jewels = sortedPairs(state.jewels),
 		hashOverrides = overrides,
@@ -1843,6 +1963,7 @@ local function decodeSpecState(encoded)
 		ascendClassId = tonumber(encoded.ascendClassId) or 0,
 		secondaryAscendClassId = tonumber(encoded.secondaryAscendClassId) or 0,
 		hashList = hashList,
+		weaponSets = decodeIdPairs(encoded.weaponSets, "weaponSets"),
 		masteryEffects = decodeIdPairs(encoded.masteryEffects, "masteryEffects"),
 		jewels = decodeIdPairs(encoded.jewels, "jewels"),
 		overrideNames = overrideNames,
@@ -1873,7 +1994,12 @@ local function installSpec(version, state)
 			overrides[nodeId] = copyTable(tattoo, true)
 			overrides[nodeId].id = nodeId
 		else
-			droppedOverrides[#droppedOverrides + 1] = { nodeId = nodeId, name = dn }
+			local other = gameCompat.overrideFromName(newSpec, nodeId, dn)
+			if other then
+				overrides[nodeId] = other
+			else
+				droppedOverrides[#droppedOverrides + 1] = { nodeId = nodeId, name = dn }
+			end
 		end
 	end
 	newSpec:RestoreUndoState({
@@ -1881,6 +2007,7 @@ local function installSpec(version, state)
 		ascendClassId = state.ascendClassId,
 		secondaryAscendClassId = state.secondaryAscendClassId,
 		hashList = state.hashList,
+		weaponSets = shallowCopy(state.weaponSets),
 		hashOverrides = overrides,
 		masteryEffects = shallowCopy(state.masteryEffects),
 		treeVersion = version,
@@ -1937,8 +2064,9 @@ end
 
 local function cappedList(list)
 	local shown = { }
-	for i = 1, math.min(#list, CONVERT_LIST_CAP) do shown[i] = list[i] end
-	return shown, math.max(0, #list - CONVERT_LIST_CAP)
+	-- At most 50 entries are listed.
+	for i = 1, math.min(#list, 50) do shown[i] = list[i] end
+	return shown, math.max(0, #list - 50)
 end
 
 local function countKeys(map)
@@ -2068,8 +2196,8 @@ local function treeStateDifferences(spec, state)
 			if spec.nodes[id] then missing[id] = true else pending[id] = true end
 		end
 	end
-	for id in pairs(spec.allocNodes) do
-		if not want[id] then extra[id] = true end
+	for id, node in pairs(spec.allocNodes) do
+		if not want[id] and not gameCompat.isGrantedPassive(node) then extra[id] = true end
 	end
 	local mismatches = { }
 	local function check(what, have, wanted)
@@ -2081,6 +2209,12 @@ local function treeStateDifferences(spec, state)
 	check("class", spec.curClassId, state.classId)
 	check("ascendancy", spec.curAscendClassId or 0, state.ascendClassId)
 	check("secondary ascendancy", spec.curSecondaryAscendClassId or 0, state.secondaryAscendClassId)
+	-- Weapon sets (PoB-PoE2) of the wanted nodes that are allocated.
+	local weaponSets = state.weaponSets or { }
+	for _, id in ipairs(state.hashList) do
+		local node = spec.allocNodes[id]
+		if node then check("weapon set of node " .. id, gameCompat.allocModeOf(spec, id, node), weaponSets[id] or 0) end
+	end
 	local selections = spec.masterySelections or { }
 	local ids = shallowCopy(state.masteryEffects)
 	for id in pairs(selections) do ids[id] = true end
@@ -2091,7 +2225,7 @@ local function treeStateDifferences(spec, state)
 	ids = shallowCopy(state.overrideNames)
 	for id in pairs(overrides) do ids[id] = true end
 	for _, id in ipairs(sortedKeys(ids)) do
-		check("tattoo on node " .. id, overrides[id] and overrides[id].dn, state.overrideNames[id])
+		check(gameCompat.overrideLabel .. " on node " .. id, overrides[id] and overrides[id].dn, state.overrideNames[id])
 	end
 	ids = shallowCopy(state.jewels)
 	for id in pairs(spec.jewels or { }) do ids[id] = true end
@@ -2132,8 +2266,10 @@ local function resolveOverrides(spec, overrideNames)
 			if tattoo then
 				node = copyTable(tattoo, true)
 				node.id = nodeId
-				overrideRegistry[key] = node
+			else
+				node = gameCompat.overrideFromName(spec, nodeId, dn)
 			end
+			if node then overrideRegistry[key] = node end
 		end
 		overrides[nodeId] = node
 	end
@@ -2218,6 +2354,7 @@ local function restoreTreeState(encoded)
 			ascendClassId = state.ascendClassId,
 			secondaryAscendClassId = state.secondaryAscendClassId,
 			hashList = state.hashList,
+			weaponSets = shallowCopy(state.weaponSets),
 			hashOverrides = resolveOverrides(spec, state.overrideNames),
 			masteryEffects = shallowCopy(state.masteryEffects),
 			treeVersion = state.treeVersion,
@@ -2225,6 +2362,7 @@ local function restoreTreeState(encoded)
 		if not ok then
 			error("Tree restore failed in PassiveSpec:RestoreUndoState (PoB API may have changed): " .. tostring(err))
 		end
+		gameCompat.clearStaleAllocModes(spec)
 		-- ImportFromNodeList only queues cluster subgraph nodes (allocSubgraphNodes);
 		-- a graph rebuild allocates them. Needed when the jewels changed, and when
 		-- wanted subgraph nodes are still missing: a Large socket that was
@@ -2430,8 +2568,36 @@ function ConfigTables.restoreInput(input, token)
 	runCallback("OnFrame")
 end
 
+-- PoB's save of the build (Build:SaveDB, which only composes the text). The
+-- PoE2 overlay replaces it to work around a PoB-PoE2 save bug.
+function gameCompat.saveDB(name)
+	return build:SaveDB(name)
+end
+
+-- The name of an XML document's root element (after the declaration,
+-- comments and a doctype), matched exactly; nil when there is none.
+function gameCompat.rootElement(xmlText)
+	local s = tostring(xmlText or ""):gsub("^\239\187\191", "")
+	local pos = 1
+	while true do
+		local at = s:find("<", pos, true)
+		if not at then return nil end
+		if s:sub(at, at + 3) == "<!--" then
+			local close = s:find("-->", at + 4, true)
+			if not close then return nil end
+			pos = close + 3
+		elseif s:sub(at + 1, at + 1) == "?" or s:sub(at + 1, at + 1) == "!" then
+			local close = s:find(">", at + 2, true)
+			if not close then return nil end
+			pos = close + 1
+		else
+			return s:match("^<([%w_:%.%-]+)", at)
+		end
+	end
+end
+
 local function exportBuildXML()
-	local xml = build:SaveDB("mcp-export")
+	local xml = gameCompat.saveDB("mcp-export")
 	if not xml then
 		error("SaveDB returned no XML")
 	end
@@ -2948,6 +3114,7 @@ function nodeBatch.resolveMasteries(entries, opts)
 	opts = opts or { }
 	if entries == nil then return { } end
 	if type(entries) ~= "table" then userError("masteries must be an array of { node, effect }") end
+	if #entries > 0 then gameCompat.refusePoE1Only("Masteries are PoE1 only: the Path of Exile 2 passive tree has no masteries") end
 	if #entries > nodeBatch.MAX_MASTERIES then
 		userError("masteries has " .. #entries .. " entries; at most " .. nodeBatch.MAX_MASTERIES .. " are allowed")
 	end
@@ -3027,6 +3194,7 @@ end
 -- its effects; `takenBy` names another mastery that has an effect chosen.
 function nodeBatch.masteryOptions(refs)
 	if type(refs) ~= "table" then userError("masteries must be an array of node ids or mastery names") end
+	gameCompat.refusePoE1Only("Masteries are PoE1 only: the Path of Exile 2 passive tree has no masteries")
 	if #refs > nodeBatch.MAX_MASTERIES then
 		userError("masteries has " .. #refs .. " entries; at most " .. nodeBatch.MAX_MASTERIES .. " are allowed")
 	end
@@ -3505,14 +3673,30 @@ local function isTreeConnected()
 end
 
 local function getPassiveTreeSummary()
-	local pointsUsed, ascUsed, secondaryAscUsed = 0, 0, 0
+	local pointsUsed, ascUsed, secondaryAscUsed, weaponSet1Used, weaponSet2Used = 0, 0, 0, nil, nil
 	if build and build.spec and build.spec.CountAllocNodes then
-		pointsUsed, ascUsed, secondaryAscUsed = build.spec:CountAllocNodes()
+		local _sockets
+		pointsUsed, ascUsed, secondaryAscUsed, _sockets, weaponSet1Used, weaponSet2Used = build.spec:CountAllocNodes()
 	end
 	pumpAndRead()
 	local extra = (build.calcsTab and build.calcsTab.mainOutput and build.calcsTab.mainOutput.ExtraPoints) or 0
 	local maxNormal = 99 + 23 + extra
 	local maxAscendancy = 8
+	-- PoB-PoE2 (Build:EstimatePlayerProgress): 99 points plus the quest points
+	-- (build.maxWeaponSets) plus extra ones; each weapon set has the quest
+	-- points (plus PassivePointsToWeaponSetPoints) of its own, and the points
+	-- both sets spend on the same count come from the main pool once.
+	local weaponSets = nil
+	if type(build.maxWeaponSets) == "number" and type(weaponSet1Used) == "number" and type(weaponSet2Used) == "number" then
+		maxNormal = 99 + build.maxWeaponSets + extra
+		pointsUsed = pointsUsed - math.min(weaponSet1Used, weaponSet2Used)
+		local mainOutput = build.calcsTab and build.calcsTab.mainOutput or { }
+		weaponSets = {
+			set1Points = weaponSet1Used,
+			set2Points = weaponSet2Used,
+			maxPoints = build.maxWeaponSets + (mainOutput.PassivePointsToWeaponSetPoints or 0),
+		}
+	end
 
 	local counts = { Normal = 0, Notable = 0, Keystone = 0, Socket = 0, Mastery = 0, Ascendancy = 0 }
 	local keystones = { }
@@ -3547,6 +3731,7 @@ local function getPassiveTreeSummary()
 		keystones = keystones,
 		className = build.spec and build.spec.curClassName,
 		ascendClassName = build.spec and build.spec.curAscendClassName,
+		weaponSets = weaponSets,
 	}
 end
 
@@ -3780,6 +3965,7 @@ local function setGemImpl(groupIndex, gemIndex, gemName, level, quality)
 	if not gemData then
 		userError("Gem lookup failed: " .. tostring(errMsg))
 	end
+	gameCompat.checkGemLevel(gemData, level, gemData.name)
 	gem.gemId = gemData.id
 	gem.skillId = gemData.grantedEffectId
 	gem.nameSpec = gemData.name
@@ -3796,6 +3982,7 @@ end
 
 local function setGemLevelImpl(groupIndex, gemIndex, level, quality)
 	local group, gem = getGroupAndGem(groupIndex, gemIndex)
+	if gem.gemData then gameCompat.checkGemLevel(gem.gemData, level, gem.gemData.name) end
 	if level ~= nil then gem.level = level end
 	if quality ~= nil then gem.quality = quality end
 	build.skillsTab:ProcessSocketGroup(group)
@@ -3828,6 +4015,7 @@ local function addGemImpl(groupIndex, gemName, level, quality, position)
 		enableGlobal2 = true,
 		count = 1,
 	}
+	gameCompat.finishNewGem(newGem, gemData, level, gemData.name)
 	if position and position >= 1 and position <= #group.gemList + 1 then
 		table.insert(group.gemList, position, newGem)
 	else
@@ -3878,6 +4066,7 @@ local function replaceSocketGroupImpl(groupIndex, gems)
 			enableGlobal2 = true,
 			count = 1,
 		}
+		gameCompat.finishNewGem(newGems[i], gemData, gemSpec.level, "Gem " .. i .. " (" .. gemData.name .. ")")
 	end
 	local oldGems = { }
 	for i, gem in ipairs(group.gemList) do oldGems[i] = gem end
@@ -4013,12 +4202,93 @@ local function explodeSourceKey(source)
 	return nil
 end
 
+-- Gem fields that hold plain data tables PoB's calculations read and its
+-- save writes (PoB-PoE2's stat set choices: `statSet` / `statSetCalcs` map a
+-- granted effect id to its stat set index, the minion lookups map a granted
+-- effect id to { [skill index] = stat set index }). PoB has none of them. A
+-- snapshot carries them by value under GEM_TABLES_KEY, as one JSON string of
+-- { field, pairs } entries; pairs are kept in pairs() order (the order
+-- PoB-PoE2's save writes them in), a nested table as { t = pairs }.
+gameCompat.GEM_TABLE_FIELDS = { "statSet", "statSetCalcs", "skillMinionSkillStatSetIndexLookup",
+	"skillMinionSkillStatSetIndexLookupCalcs" }
+gameCompat.GEM_TABLES_KEY = "__gemTables"
+
+function gameCompat.tablePairs(t, depth)
+	local out = { }
+	for k, v in pairs(t) do
+		if type(v) == "table" then
+			if depth >= 3 then error("Skills snapshot: gem data table nested too deep", 0) end
+			out[#out + 1] = { k, { t = gameCompat.tablePairs(v, depth + 1) } }
+		elseif isPlainValue(v) and isPlainValue(k) then
+			out[#out + 1] = { k, v }
+		end
+	end
+	return out
+end
+
+function gameCompat.tableFromPairs(list)
+	local t = { }
+	for _, pair in ipairs(list) do
+		local v = pair[2]
+		if type(v) == "table" then v = gameCompat.tableFromPairs(v.t or { }) end
+		t[pair[1]] = v
+	end
+	return t
+end
+
+-- The JSON text of a gem's data tables, or nil when it has none (always on PoE1).
+function gameCompat.gemTables(gem)
+	local entries = { }
+	for _, field in ipairs(gameCompat.GEM_TABLE_FIELDS) do
+		if type(gem[field]) == "table" then entries[#entries + 1] = { field, gameCompat.tablePairs(gem[field], 1) } end
+	end
+	if #entries == 0 then return nil end
+	return dkjson.encode(entries)
+end
+
+-- The gem data tables of every gem of every skill set, by their JSON text, so
+-- a restore can give a gem back the very table it had when its content is
+-- unchanged (a fresh table with the same keys can iterate in another order,
+-- which PoB-PoE2's save follows).
+function gameCompat.gemTablePool(tab)
+	local pool = { }
+	for _, set in pairs(tab.skillSets) do
+		for _, group in ipairs(set.socketGroupList) do
+			for _, gem in ipairs(group.gemList or { }) do
+				for _, field in ipairs(gameCompat.GEM_TABLE_FIELDS) do
+					local t = gem[field]
+					if type(t) == "table" then
+						local key = field .. "\0" .. dkjson.encode(gameCompat.tablePairs(t, 1))
+						pool[key] = pool[key] or { }
+						table.insert(pool[key], t)
+					end
+				end
+			end
+		end
+	end
+	return pool
+end
+
+function gameCompat.restoreGemTables(gem, text, pool)
+	local entries = dkjson.decode(text)
+	if type(entries) ~= "table" then error("Invalid skills snapshot: malformed gem data tables", 0) end
+	for _, entry in ipairs(entries) do
+		local field, list = entry[1], entry[2]
+		if type(field) ~= "string" or type(list) ~= "table" then error("Invalid skills snapshot: malformed gem data tables", 0) end
+		local key = field .. "\0" .. dkjson.encode(list)
+		local reuse = pool[key] and table.remove(pool[key])
+		gem[field] = reuse or gameCompat.tableFromPairs(list)
+	end
+end
+
 local function snapshotSocketGroup(group)
 	local gems = { }
 	for j, gem in ipairs(group.gemList or { }) do
 		local fields = plainFields(gem)
 		local key = explodeSourceKey(gem.explodeSource)
 		if key then fields[#fields + 1] = { EXPLODE_SOURCE_KEY, key } end
+		local tables = gameCompat.gemTables(gem)
+		if tables then fields[#fields + 1] = { gameCompat.GEM_TABLES_KEY, tables } end
 		gems[j] = fields
 	end
 	return { fields = plainFields(group), gems = gems }
@@ -4154,6 +4424,7 @@ local function restoreSkills(snap)
 	for i, group in ipairs(tab.socketGroupList) do
 		if group == tab.displayGroup then displayIndex = i end
 	end
+	local tablePool = gameCompat.gemTablePool(tab)
 
 	-- Every set is rebuilt in place (the active set's socketGroupList table is
 	-- shared with the tab and its group list control); sets the probe added
@@ -4173,6 +4444,11 @@ local function restoreSkills(snap)
 				local gem = fromFields(snapGem, { })
 				local key = gem[EXPLODE_SOURCE_KEY]
 				gem[EXPLODE_SOURCE_KEY] = nil
+				local tables = gem[gameCompat.GEM_TABLES_KEY]
+				if tables ~= nil then
+					gem[gameCompat.GEM_TABLES_KEY] = nil
+					gameCompat.restoreGemTables(gem, tables, tablePool)
+				end
 				if key ~= nil then
 					gem.explodeSource = explodeSources[key]
 					if not gem.explodeSource and snapSet.id == snap.activeSkillSetId then
@@ -4314,6 +4590,7 @@ function buildEdit.createSocketGroup(cmd)
 			level = spec.level or 20, quality = spec.quality or 0, enabled = spec.enabled ~= false,
 			enableGlobal1 = true, enableGlobal2 = true, count = 1,
 		}
+		gameCompat.finishNewGem(gems[i], gemData, spec.level, label)
 	end
 	if cmd.slot ~= nil and not buildEdit.GROUP_SLOTS[cmd.slot] then
 		userError("slot must be one of the slots a socket group can be socketed in (Weapon 1, Weapon 2, Helmet, Body Armour, Gloves, Boots, Amulet, Ring 1-3, Belt, or a weapon swap slot), got " .. tostring(cmd.slot))
@@ -4330,7 +4607,7 @@ function buildEdit.createSocketGroup(cmd)
 	tab.socketGroupList[#tab.socketGroupList + 1] = group
 	local index = #tab.socketGroupList
 	tab:ProcessSocketGroup(group)
-	tab:UpdateSocketGroups()
+	gameCompat.updateSocketGroups(tab)
 	if cmd.setAsMain then build.mainSocketGroup = index end
 	build.buildFlag = true
 	local result = { index = index, group = buildEdit.describeGroup(index, group) }
@@ -5475,7 +5752,13 @@ local DISPATCH = {
 	loadXML = {
 		handler = function(cmd)
 			local xmlText = cmd.xml or ""
-			if not xmlText:find("<PathOfBuilding", 1, true) or not xmlText:find("</PathOfBuilding>", 1, true) then
+			local root = gameCompat.rootElement(xmlText)
+			if root == gameCompat.OTHER_ROOT then
+				userError(GAME == "poe1"
+					and "This is a Path of Exile 2 build (root element <PathOfBuilding2>); load it with game: 'poe2'"
+					or "This is a Path of Exile 1 build (root element <PathOfBuilding>); load it with game: 'poe1'")
+			end
+			if root ~= gameCompat.ROOT or not xmlText:find("</" .. gameCompat.ROOT .. ">", 1, true) then
 				userError("Invalid Path of Building XML")
 			end
 			-- Remembered config tables belong to the build being replaced (a
@@ -5488,7 +5771,7 @@ local DISPATCH = {
 			local previous = nil
 			local m = mainObject.main
 			if buildLoaded and m and (m.newMode or m.mode) == "BUILD" and build then
-				local okSave, prevXml = pcall(function() return build:SaveDB("mcp-restore") end)
+				local okSave, prevXml = pcall(function() return gameCompat.saveDB("mcp-restore") end)
 				-- SaveDB reports ComposeXML failures via launch:ShowErrMsg (promptMsg)
 				-- rather than throwing; that must not be blamed on the new load.
 				local saveErr = mainObject.promptMsg
@@ -6102,6 +6385,8 @@ do
 		pumpAndRead = pumpAndRead,
 		nodeBatch = nodeBatch,
 		buildEdit = buildEdit,
+		GAME = GAME,
+		gameCompat = gameCompat,
 	})
 	DISPATCH.probe = {
 		handler = function(cmd)
@@ -6218,7 +6503,7 @@ do
 					if slot.parentSlot then
 						local parentId = slot.parentSlot.selItemId or 0
 						local parent = parentId ~= 0 and tab.items[parentId] or nil
-						if not parent or (parent.abyssalSocketCount or 0) < (slot.slotNum or 0) then inactive = true end
+						if not parent or (parent.abyssalSocketCount or parent.jewelSocketCount or 0) < (slot.slotNum or 0) then inactive = true end
 					end
 					-- Flask slots: PoB applies the flask or tincture only while
 					-- the slot is active (its "Activate this flask" box).
@@ -7493,14 +7778,14 @@ do
 		local attr = basics.xmlAttr
 		local xml = table.concat({
 			'<?xml version="1.0" encoding="UTF-8"?>',
-			"<PathOfBuilding>",
+			"<" .. gameCompat.ROOT .. ">",
 			string.format('\t<Build level="%d" targetVersion="%s" className="%s" ascendClassName="%s" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>',
 				level, attr(liveTargetVersion), attr(class.name), attr(ascendancy.name)),
 			'\t<Tree activeSpec="1">',
-			string.format('\t\t<Spec treeVersion="%s" clusterHashFormatVersion="2" classId="%d" ascendClassId="%d" secondaryAscendClassId="%d" nodes="" masteryEffects=""/>',
-				attr(version), classId, ascendClassId, secondaryId),
+			string.format('\t\t<Spec treeVersion="%s" clusterHashFormatVersion="2" classId="%d" ascendClassId="%d" secondaryAscendClassId="%d"%s nodes="" masteryEffects=""/>',
+				attr(version), classId, ascendClassId, secondaryId, gameCompat.specClassAttrs(class, ascendancy)),
 			"\t</Tree>",
-			"</PathOfBuilding>",
+			"</" .. gameCompat.ROOT .. ">",
 			"",
 		}, "\n")
 		return {
@@ -7671,10 +7956,31 @@ do
 		return body
 	end
 
+	gameCompat.basics = basics
 	buildEdit.COMMANDS.setAscendancy = true
 	DISPATCH.getCharacterLevel = { handler = function(_cmd) return basics.levelState() end }
 	DISPATCH.setCharacterLevel = { handler = basics.setLevel }
 	DISPATCH.setAscendancy = { handler = basics.setAscendancy }
+end
+
+-- PoE2: lua/poe2/overlay.lua replaces what differs (gameCompat helpers,
+-- basics, dispatch entries, stat keys). Never loaded on PoE1.
+if GAME == "poe2" then
+	local source = debug.getinfo(1, "S").source
+	local bridgeDir = (source:sub(1, 1) == "@" and source:sub(2) or (arg and arg[0] or "")):match("^(.*)[/\\][^/\\]*$") or "."
+	dofile(bridgeDir .. "/poe2/overlay.lua")({
+		GAME = GAME,
+		gameCompat = gameCompat,
+		basics = gameCompat.basics,
+		DISPATCH = DISPATCH,
+		statKeys = statKeys,
+		slotChecks = slotChecks,
+		nodeBatch = nodeBatch,
+		buildEdit = buildEdit,
+		userError = userError,
+		jsonNull = dkjson.null,
+		shallowCopy = shallowCopy,
+	})
 end
 
 local function dispatch(cmd)
@@ -7744,7 +8050,11 @@ end
 if TEST_FAULTS.hangOnStart then testFaultStall() end
 if TEST_FAULTS.failOnStart then error("test fault: startup failed", 0) end
 
-respond({ ok = true, ready = true })
+gameCompat.bootFilter = false
+-- Written out (not through the JSON encoder, which sorts keys) so the ready
+-- line is exactly {"ok":true,"ready":true,"game":"poe1"|"poe2"}.
+STDOUT:write('{"ok":true,"ready":true,"game":"' .. GAME .. '"}\n')
+STDOUT:flush()
 
 while true do
 	local line = io.stdin:read("*l")

@@ -3385,7 +3385,9 @@ function xmlAttr(value: string): string {
 /**
  * new_build's request, sent as the build XML (see BuildSession.newBuild and
  * basics.newBuildRequest in lua/bridge.lua): <PathOfBuilding> with one
- * <MCPNewBuild/> carrying the arguments given.
+ * <MCPNewBuild/> carrying the arguments given. The same on both games: the
+ * bridge recognises it before its root check and writes the blank build with
+ * the running game's root.
  */
 export function newBuildRequestXML(spec: NewBuildSpec): string {
   const attrs = (['className', 'ascendancy', 'secondaryAscendancy', 'level', 'treeVersion'] as const)
@@ -3589,6 +3591,12 @@ export interface PassiveTreeSummary {
   keystones: Array<{ id: number; name: string; ascendancy?: string | null }>;
   className?: string | null;
   ascendClassName?: string | null;
+  /**
+   * PoE2 only: points spent in each weapon set and each set's budget. On
+   * PoE2 `totalPoints` counts the points both sets share once and
+   * `maxNormalPoints` is PoB-PoE2's budget (99 + quest points + extra).
+   */
+  weaponSets?: { set1Points: number; set2Points: number; maxPoints: number };
 }
 
 export interface ConvertedNode {

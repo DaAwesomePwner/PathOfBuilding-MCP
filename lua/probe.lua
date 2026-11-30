@@ -474,7 +474,7 @@ return function(ctx)
 				if c.entry then c.entry.selItemId = c.entryId end
 			end
 			for i = #added, 1, -1 do tab.items[added[i]] = nil end
-			build.skillsTab:UpdateSocketGroups()
+			ctx.gameCompat.updateSocketGroups(build.skillsTab)
 		end
 		local function populate()
 			for _, slot in ipairs(tab.orderedSlots) do
@@ -509,7 +509,7 @@ return function(ctx)
 				end
 				populate()
 			end
-			build.skillsTab:UpdateSocketGroups()
+			ctx.gameCompat.updateSocketGroups(build.skillsTab)
 		end)
 		if not ok then
 			undo()
@@ -566,7 +566,7 @@ return function(ctx)
 				for j, gem in ipairs(original[group]) do list[j] = gem end
 				skillsTab:ProcessSocketGroup(group)
 			end
-			if #order > 0 then skillsTab:UpdateSocketGroups() end
+			if #order > 0 then ctx.gameCompat.updateSocketGroups(skillsTab) end
 		end
 		local ok, err = pcall(function()
 			for i, ch in ipairs(changes) do
@@ -593,6 +593,7 @@ return function(ctx)
 						level = ch.level or 20, quality = ch.quality or 0,
 						enabled = true, enableGlobal1 = true, enableGlobal2 = true, count = 1,
 					}
+					ctx.gameCompat.finishNewGem(newGem, gemData, ch.level, label)
 					if ch.enabled ~= nil then newGem.enabled = ch.enabled end
 					if ch.position and ch.position <= #list + 1 then
 						table.insert(list, ch.position, newGem)
@@ -618,6 +619,7 @@ return function(ctx)
 						if ch.name ~= nil then
 							-- As setGem does.
 							local gemData = lookupGem(ch.name, label)
+							ctx.gameCompat.checkGemLevel(gemData, ch.level, label)
 							gem.gemId = gemData.id
 							gem.skillId = gemData.grantedEffectId
 							gem.nameSpec = gemData.name
@@ -626,6 +628,7 @@ return function(ctx)
 							gem.enabled = true
 							gem.new = nil
 						end
+						if ch.name == nil and gem.gemData then ctx.gameCompat.checkGemLevel(gem.gemData, ch.level, label) end
 						if ch.level ~= nil then gem.level = ch.level end
 						if ch.quality ~= nil then gem.quality = ch.quality end
 						if ch.enabled ~= nil then gem.enabled = ch.enabled end
@@ -633,7 +636,7 @@ return function(ctx)
 				end
 			end
 			for _, group in ipairs(order) do skillsTab:ProcessSocketGroup(group) end
-			if #order > 0 then skillsTab:UpdateSocketGroups() end
+			if #order > 0 then ctx.gameCompat.updateSocketGroups(skillsTab) end
 		end)
 		if not ok then
 			undo()
@@ -888,6 +891,23 @@ return function(ctx)
 		for nodeId, effectId in pairs(build.spec.masterySelections or { }) do masteries[#masteries + 1] = nodeId .. "=" .. tostring(effectId) end
 		table.sort(masteries)
 		add("masteries", table.concat(masteries, ","))
+		-- PoB-PoE2 only (PoB has no node allocMode): every node's weapon set
+		-- (allocated or not: path finding reads both) and the attribute
+		-- choices (hash overrides) by name.
+		if build.spec.allocMode ~= nil then
+			local modes = { }
+			for nodeId, node in pairs(build.spec.nodes) do
+				if node.allocMode ~= nil and node.allocMode ~= 0 then modes[#modes + 1] = nodeId .. "=" .. tostring(node.allocMode) end
+			end
+			table.sort(modes)
+			add("weaponSets", table.concat(modes, ","))
+			local overrides = { }
+			for nodeId, node in pairs(build.spec.hashOverrides or { }) do
+				overrides[#overrides + 1] = nodeId .. "=" .. tostring(node.dn) .. (byValue and "" or ("@" .. tostring(node)))
+			end
+			table.sort(overrides)
+			add("overrides", table.concat(overrides, ","))
+		end
 		if byValue then
 			local jewels = { }
 			for nodeId, itemId in pairs(build.spec.jewels) do jewels[#jewels + 1] = nodeId .. "=" .. tostring(itemId) end
@@ -917,6 +937,9 @@ return function(ctx)
 			for gj, gem in ipairs(group.gemList) do
 				local vals = { }
 				for k, f in ipairs(GEM_FIELDS) do vals[k] = tostring(gem[f]) end
+				-- PoB-PoE2's stat set tables, by value (none on PoB).
+				local tables = ctx.gameCompat.gemTables(gem)
+				if tables then vals[#vals + 1] = tables end
 				add("gem", gi, gj, id(gem), table.concat(vals, ","))
 			end
 		end
@@ -933,6 +956,8 @@ return function(ctx)
 					for gj, gem in ipairs(group.gemList) do
 						local gvals = { }
 						for k, f in ipairs(GEM_FIELDS) do gvals[k] = tostring(gem[f]) end
+						local tables = ctx.gameCompat.gemTables(gem)
+						if tables then gvals[#gvals + 1] = tables end
 						add("setGem", setId, gi, gj, table.concat(gvals, ","))
 					end
 				end
@@ -1384,6 +1409,7 @@ return function(ctx)
 		end
 		table.sort(out, function(a, b) return a.id < b.id end)
 		if adding and cmd.includeMasteries then
+			ctx.gameCompat.refusePoE1Only("includeMasteries is PoE1 only: the Path of Exile 2 passive tree has no masteries")
 			return { nodes = out, names = names, masteries = M.masteryCandidates(spec, maxPoints, name) }
 		end
 		return { nodes = out, names = names }
