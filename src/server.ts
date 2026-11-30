@@ -150,7 +150,7 @@ registerItemDataTools(tools);
 registerTreePlanTools(tools);
 registerCompareBuilds(tools);
 // list_samples (a plain tool) reads PoE1's engine version: samples are PoE1 only for now.
-registerCommunitySamples(tools, engines.get('poe1'));
+registerCommunitySamples(tools, (g) => engines.get(g));
 registerCommunityGaps(tools);
 
 tools.engine<{ source: string }>(
