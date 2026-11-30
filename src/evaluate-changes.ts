@@ -72,6 +72,8 @@ export interface EvaluateChangesRow {
   delta?: Record<string, number | null>;
   pointsAdded?: number;
   pointsRemoved?: number;
+  /** PoE2: gem `set` changes whose kept level the new gem lacks (evaluated at its natural maximum). */
+  levelChanged?: Array<{ change: number; from: number; to: number }>;
   fallback?: true;
   error?: string;
   userError?: boolean;
@@ -245,6 +247,7 @@ function toRow(
     delta,
     ...(r.pointsAdded ? { pointsAdded: r.pointsAdded } : {}),
     ...(r.pointsRemoved ? { pointsRemoved: r.pointsRemoved } : {}),
+    ...(r.levelChanged && r.levelChanged.length > 0 ? { levelChanged: r.levelChanged } : {}),
     ...(r.fallback ? { fallback: true as const } : {}),
   };
 }
@@ -315,6 +318,8 @@ const nodeRef = z.union([z.number().int(), z.string().min(1)]);
 const groupIndex = z.number().int().min(1);
 export const gemLevel = z.number().int().min(1).max(40);
 export const gemQuality = z.number().int().min(0).max(40);
+/** A PoE2 stat set: a 1-based index or its label (lookup_gem / list_skill_groups `statSets`). */
+export const statSetArg = z.union([z.number().int().min(1).max(20), z.string().min(1).max(60)]);
 
 const gemChange = z.discriminatedUnion('op', [
   z.object({
@@ -335,6 +340,7 @@ const gemChange = z.discriminatedUnion('op', [
     quality: gemQuality.optional(),
     enabled: z.boolean().optional(),
     position: groupIndex.optional(),
+    statSet: statSetArg.optional().describe("[PoE2 only] The added active gem's stat set (index or label)."),
   }),
   z.object({ op: z.literal('clear'), group: groupIndex }),
 ]);
@@ -361,6 +367,7 @@ export const mainSkillSchema = z
   .object({
     group: groupIndex.describe('1-based socket group index from list_skill_groups.'),
     activeSkill: groupIndex.optional().describe("1-based active skill within the group (default: the group's current choice)."),
+    statSet: statSetArg.optional().describe('[PoE2 only] The stat set that skill uses, as set_main_skill `statSet` (a 1-based index or a label; checked after the variant\'s gem changes).'),
   })
   .describe(
     'The main skill to use, as set_main_skill sets it (applied after every other change of the variant; group indices as list_skill_groups shows them now). Refused with an item or node change that may add or remove item- or passive-granted skill groups: make that change first.',
@@ -426,13 +433,14 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     {
       description:
         `Try up to ${MAX_PROBE_VARIANTS} what-if variants of the build in one call and get a compact table ranked by one stat. ` +
-        'Each variant may combine passive nodes to allocate/deallocate (names or ids), mastery effects (PoE1: `masteries` [{node, effect}]: allocate a mastery with that effect, or switch an allocated mastery to it), PoE2 weapon-set passives (`weaponSet`) and attribute node choices (`attribute` / `attributes`: for the attribute nodes the variant allocates, or allocated ones to switch), items to equip or unequip, flask slots to turn on or off (`flasks` [{slot, active}]), gem changes, config options, and `mainSkill` {group, activeSkill?} (the stats are computed with that socket group as the main skill, e.g. "what does this tree do for my other skill?"); ' +
+        'Each variant may combine passive nodes to allocate/deallocate (names or ids), mastery effects (PoE1: `masteries` [{node, effect}]: allocate a mastery with that effect, or switch an allocated mastery to it), PoE2 weapon-set passives (`weaponSet`) and attribute node choices (`attribute` / `attributes`: for the attribute nodes the variant allocates, or allocated ones to switch), items to equip or unequip, flask slots to turn on or off (`flasks` [{slot, active}]), gem changes, config options, and `mainSkill` {group, activeSkill?, statSet? (PoE2)} (the stats are computed with that socket group as the main skill, e.g. "what does this tree do for my other skill?"); ' +
         "they apply in the order config, gems, items, flasks, nodes and masteries, main skill. Every variant is evaluated through Path of Building's own calculator (a few ms each); " +
         `variants it cannot reproduce exactly (several node or mastery changes in one variant, jewel sockets, skill-granting nodes or items) are applied, recalculated and restored instead (~0.3-0.5 s each, at most ${MAX_FALLBACK_VARIANTS} per call) and marked \`fallback\`. ` +
         'NOTHING IS APPLIED TO THE BUILD and nothing is pushed to undo. To keep a winner, pass the same variant to apply_changes (one undoable step). ' +
         'Returns `base` (the requested stats now), then `results` sorted by the change of `rankBy` (default CombinedDPS, `order` desc): ' +
         'each row has `index` (position in `variants`), `label`, `value` (the variant\'s rankBy stat), `delta` (change of every requested stat, null when not a number), ' +
         '`pointsAdded` / `pointsRemoved` for node changes, and `fallback`. A refused variant (unknown node or gem, item that does not fit, bad config) is listed after the others with its `error`; the call still succeeds. ' +
+        "Path of Exile 2: rows list `levelChanged` [{change, from, to}] for gem `set` changes whose kept level the new gem lacks (evaluated at its natural maximum; support gems have one level), and a variant that ends with more charms active than the build has charm slots (the belt's Charm Slots) while it changes a charm slot or that count is refused: Path of Building counts only that many, in no defined order, so its numbers could not be reproduced (turn a charm off in the same variant, `flasks`). " +
         'Numbers are rounded to 2 decimals (4 significant digits below 1). A node name resolves among the nodes the change can apply to (unallocated ones for allocate, allocated ones for deallocate); a name several of them share (e.g. "Strength") refuses that variant with the candidate ids, so pass ids for those. ' +
         `Per variant: at most ${MAX_VARIANT_NODES} nodes in each of allocate / deallocate, ${MAX_VARIANT_MASTERIES} masteries, ${MAX_VARIANT_ITEMS} items, ${MAX_VARIANT_GEMS} gem changes, ${MAX_VARIANT_CONFIG_KEYS} config keys; at most ${MAX_NODE_NAMES} different node names per call. ` +
         'Optional `objective` {weights:{stat:weight}, mode:"relative"|"absolute"} ranks by `score` = sum of weight x change instead of `rankBy` (give one, not both; rows then have `score` and no `value`). ' +

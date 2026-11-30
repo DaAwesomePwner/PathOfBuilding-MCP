@@ -309,9 +309,18 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(listed.length === 3 && listed.every((i) => cap.test(i.note ?? '')), `listing notes: ${JSON.stringify(listed.map((i) => i.note))}`);
   const slotNotes = (await session.getValidSlots()).filter((s) => s.kind === 'charm');
   assert(slotNotes.every((s) => cap.test(s.note ?? '')), 'list_valid_slots notes too');
-  // A what-if that changes no charm slot is not refused (the same charms count, in the same order).
+  // A what-if that changes no charm slot and leaves the committed overflow as it is (same count and limit) is
+  // evaluated, and gives the numbers the commit gives (the same charm objects in the same slots).
   const ring = await session.probe({ stats: STATS, variants: [{ items: [{ slot: 'Ring 1', itemText: RING }] }] });
   assert(ring.results[0].error === undefined, `a ring what-if over the cap: ${ring.results[0].error}`);
+  const ringSwap = await session.swapItemWithDiff('Ring 1', RING);
+  assert(cap.test(ringSwap.note ?? ''), `ring swap over the cap is noted: ${ringSwap.note}`);
+  assertSameStats('ring what-if over the cap vs swap_item', ring.results[0].stats as Stats, await committedStats(session), STATS);
+  await session.undoLastChange();
+  // Commits whose command carries no note of its own (set_config, the tree edits) get it too.
+  const configured = await session.setConfigWithUndo({ usePowerCharges: true });
+  assert(cap.test(configured.note ?? ''), `set_config over the cap is noted: ${configured.note}`);
+  await session.undoLastChange();
   // apply_changes notes it too.
   await session.undoLastChange();
   const applied = await session.applyChanges({ flasks: [{ slot: 'Charm 3', active: true }] });
@@ -319,9 +328,16 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   await session.undoLastChange();
   await session.undoLastChange();
   assertSameState('undo to two active charms', await state(session, bridge), twoActive);
-  // A belt with one charm slot: two active charms are over its limit (noted), and the belt itself is no charm change.
-  const belt = await session.probe({ stats: STATS, variants: [{ items: [{ slot: 'Belt', itemText: ONE_CHARM_BELT }] }] });
-  assert(belt.results[0].error === undefined, `belt what-if: ${belt.results[0].error}`);
+  // A belt with one charm slot: two active charms are over its limit. The what-if is refused (it changes the
+  // overflow: which charm counts is not defined), unless it turns a charm off too; the commit is noted.
+  const belt = await session.probe({ stats: STATS, variants: [
+    { items: [{ slot: 'Belt', itemText: ONE_CHARM_BELT }] },
+    { items: [{ slot: 'Belt', itemText: ONE_CHARM_BELT }], flasks: [{ slot: 'Charm 2', active: false }] },
+  ] });
+  assert(belt.results[0].userError === true && /2 charms are active but the build has 1 charm slot \(/.test(belt.results[0].error ?? ''), `belt what-if: ${belt.results[0].error}`);
+  assert(belt.results[1].error === undefined, `belt what-if with a charm turned off: ${belt.results[1].error}`);
+  const evaluated = await session.compareItems('Belt', [ONE_CHARM_BELT, ONE_CHARM_BELT]);
+  assert(evaluated.candidates.every((c) => c.error !== null && /not be reproducible/.test(c.error)), `compare_items with the belt: ${JSON.stringify(evaluated.candidates.map((c) => c.error))}`);
   const beltSwap = await session.swapItemWithDiff('Belt', ONE_CHARM_BELT);
   assert(/2 charms are active but the build has 1 charm slot \(/.test(beltSwap.note ?? ''), `belt swap note: ${beltSwap.note}`);
   await session.undoLastChange();

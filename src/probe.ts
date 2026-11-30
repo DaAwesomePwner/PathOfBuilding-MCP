@@ -34,8 +34,12 @@ export type ProbeGemChange =
   | { op: 'set'; group: number; index: number; name?: string; level?: number; quality?: number; enabled?: boolean }
   /** Remove gem `index` from group `group`. */
   | { op: 'remove'; group: number; index: number }
-  /** Add a gem to group `group` (at `position`, default the end; level defaults to 20, quality to 0). */
-  | { op: 'add'; group: number; name: string; level?: number; quality?: number; enabled?: boolean; position?: number }
+  /**
+   * Add a gem to group `group` (at `position`, default the end; level defaults to 20 on PoE1 and the
+   * gem's natural maximum on PoE2, quality to 0). `statSet` (PoE2): an active gem's stat set, a 1-based
+   * index or a label.
+   */
+  | { op: 'add'; group: number; name: string; level?: number; quality?: number; enabled?: boolean; position?: number; statSet?: number | string }
   /** Remove every gem from group `group` (adds after it build a new gem list, as replaceSocketGroup does). */
   | { op: 'clear'; group: number };
 
@@ -99,6 +103,8 @@ export function treeOptionsOf(args: TreeAllocOptions): TreeAllocOptions {
 export interface ProbeMainSkill {
   group: number;
   activeSkill?: number;
+  /** PoE2: the stat set that active skill uses, a 1-based index or a label (as set_main_skill's statSet). */
+  statSet?: number | string;
 }
 
 /**
@@ -153,6 +159,8 @@ export interface ProbeVariantResult {
   /** Passive points the added / removed nodes use (ascendancy and class-start nodes are not counted). */
   pointsAdded?: number;
   pointsRemoved?: number;
+  /** PoE2: `set` changes (by 1-based position in `gems`) whose kept level the new gem lacks, evaluated at its natural maximum. */
+  levelChanged?: Array<{ change: number; from: number; to: number }>;
   /** The variant needed a full recalculation (applied, recalculated and restored); why. */
   fallback?: boolean;
   fallbackReason?: string;

@@ -560,6 +560,11 @@ return function(ctx)
 		end
 		if ch.enabled ~= nil and type(ch.enabled) ~= "boolean" then userError(label .. ": enabled must be a boolean") end
 		if ch.position ~= nil and not isInt(ch.position, 1) then userError(label .. ": position must be a 1-based integer") end
+		if ch.statSet ~= nil then
+			if ch.op ~= "add" then userError(label .. ": statSet is only taken by add (mainSkill.statSet chooses the main skill's stat set)") end
+			if not ctx.gameCompat.hasStatSets then userError(label .. ": statSet is PoE2 only: Path of Exile 1 skills have no stat sets; leave it out") end
+			if not (isInt(ch.statSet, 1) or type(ch.statSet) == "string") then userError(label .. ": statSet must be a 1-based integer or a stat set label") end
+		end
 		if ch.op == "set" and ch.name == nil and ch.level == nil and ch.quality == nil and ch.enabled == nil then
 			userError(label .. ": set needs at least one of name, level, quality, enabled")
 		end
@@ -574,12 +579,16 @@ return function(ctx)
 
 	-- Apply gem changes in order (indices refer to the group as it is when
 	-- that change applies, like calling the gem commands one after another).
-	-- Changed gems are copies; returns the undo function, which puts the
-	-- original gem objects back.
+	-- Changed gems are copies (shallow: a stat set table a copy shares with
+	-- the committed gem is never written, stat sets are set on a new table,
+	-- see buildEdit.writeStatSet); returns the undo function, which puts the
+	-- original gem objects back, and the `set` changes whose kept level the
+	-- new gem lacks (PoE2) as { change, from, to } (nil when none).
 	local function applyGems(changes)
 		local skillsTab = build.skillsTab
 		local groups = skillsTab.socketGroupList
 		local order, original, copies = { }, { }, { }
+		local levelChanged = nil
 		local function undo()
 			for i = #order, 1, -1 do
 				local group = order[i]
@@ -617,6 +626,11 @@ return function(ctx)
 					}
 					ctx.gameCompat.finishNewGem(newGem, gemData, ch.level, label)
 					if ch.enabled ~= nil then newGem.enabled = ch.enabled end
+					if ch.statSet ~= nil then
+						local effect = gemData.grantedEffect
+						if not effect or effect.support then userError(label .. ": statSet applies to active skill gems only; " .. gemData.name .. " is a support") end
+						newGem.statSet = { [effect.id] = ctx.buildEdit.statSetIndex({ gem = newGem, effect = effect }, ch.statSet, label .. ".statSet") }
+					end
 					if ch.position and ch.position <= #list + 1 then
 						table.insert(list, ch.position, newGem)
 					else
@@ -650,7 +664,13 @@ return function(ctx)
 							gem.enabled = true
 							gem.new = nil
 							-- PoE2: a kept level the new gem lacks becomes its natural maximum.
-							if ch.level == nil then ctx.gameCompat.keptGemLevel(gem, gemData) end
+							if ch.level == nil then
+								local lc = ctx.gameCompat.keptGemLevel(gem, gemData)
+								if lc then
+									levelChanged = levelChanged or { }
+									levelChanged[#levelChanged + 1] = { change = i, from = lc.from, to = lc.to }
+								end
+							end
 						end
 						if ch.name == nil and gem.gemData then ctx.gameCompat.checkGemLevel(gem.gemData, ch.level, label) end
 						if ch.level ~= nil then gem.level = ch.level end
@@ -666,7 +686,7 @@ return function(ctx)
 			undo()
 			error(err, 0)
 		end
-		return undo
+		return undo, levelChanged
 	end
 
 	-- ------------------------------------------------------------------
@@ -679,14 +699,33 @@ return function(ctx)
 	-- makes it. The group is checked against the groups as they are now
 	-- (gem changes never add or remove groups); its active skill count when
 	-- it applies, after the variant's gem changes.
+	--
+	-- `statSet` (PoE2): the stat set that active skill uses, a 1-based index
+	-- or a label, checked once the variant's gem changes apply and set as
+	-- set_main_skill sets it (on a new table, put back after a what-if).
 	function M.checkMainSkill(variant)
 		local ms = variant.mainSkill
 		if ms == nil then return nil end
-		if type(ms) ~= "table" or (next(ms) ~= nil and isArray(ms)) then userError("mainSkill must be { group, activeSkill? }") end
+		if type(ms) ~= "table" or (next(ms) ~= nil and isArray(ms)) then
+			userError("mainSkill must be { group, activeSkill?" .. (ctx.gameCompat.hasStatSets and ", statSet?" or "") .. " }")
+		end
 		if not isInt(ms.group, 1) then userError("mainSkill.group must be a 1-based integer") end
 		if ms.activeSkill ~= nil and not isInt(ms.activeSkill, 1) then userError("mainSkill.activeSkill must be a 1-based integer") end
+		if ms.statSet ~= nil then
+			if not ctx.gameCompat.hasStatSets then userError("mainSkill.statSet is PoE2 only: Path of Exile 1 skills have no stat sets; leave it out") end
+			if not (isInt(ms.statSet, 1) or type(ms.statSet) == "string") then userError("mainSkill.statSet must be a 1-based integer or a stat set label") end
+		end
 		ctx.buildEdit.groupAt(ms.group)
-		return { group = ms.group, activeSkill = ms.activeSkill }
+		return { group = ms.group, activeSkill = ms.activeSkill, statSet = ms.statSet }
+	end
+
+	-- The active skill ({ gem, effect }) and the stat set index `ms.statSet`
+	-- names, with the group as it is now; nil without statSet.
+	local function mainSkillStatSet(ms, group)
+		if ms.statSet == nil then return nil end
+		local effects = ctx.buildEdit.activeEffects(group)
+		local entry = effects[ms.activeSkill or group.mainActiveSkill or 1] or effects[1]
+		return entry, ctx.buildEdit.statSetIndex(entry, ms.statSet, "mainSkill.statSet")
 	end
 
 	-- The group, once its active skills are checked as set_main_skill checks them.
@@ -699,28 +738,38 @@ return function(ctx)
 		if ms.activeSkill ~= nil and ms.activeSkill > count then
 			userError("mainSkill: activeSkill " .. ms.activeSkill .. " is out of range: skill group " .. ms.group .. " has " .. count .. " active skill(s)")
 		end
+		mainSkillStatSet(ms, group)
 		return group
 	end
 
-	-- Set the main skill (build.mainSocketGroup, the group's mainActiveSkill)
-	-- for the calculator, which reads both; returns the undo.
+	-- Set the main skill (build.mainSocketGroup, the group's mainActiveSkill,
+	-- PoE2: its stat set) for the calculator, which reads them; returns the undo.
 	local function applyMainSkill(ms)
 		local group = M.mainSkillGroup(ms)
+		local entry, statSet = mainSkillStatSet(ms, group)
 		local main, active = build.mainSocketGroup, group.mainActiveSkill
 		build.mainSocketGroup = ms.group
 		if ms.activeSkill ~= nil then group.mainActiveSkill = ms.activeSkill end
+		local undoStatSet = nil
+		if entry and ctx.buildEdit.currentStatSet(entry) ~= statSet then undoStatSet = ctx.buildEdit.writeStatSet(entry, statSet) end
 		return function()
+			if undoStatSet then undoStatSet() end
 			build.mainSocketGroup = main
 			group.mainActiveSkill = active
 		end
 	end
 
-	-- Set it for real, as the bridge's setMainSkill does (a full recalc follows).
+	-- Set it for real, as the bridge's setMainSkill does (a full recalc
+	-- follows); returns the stat set index chosen (nil without statSet) and
+	-- the granted effect it was chosen for.
 	local function commitMainSkill(ms)
 		local group = M.mainSkillGroup(ms)
+		local entry, statSet = mainSkillStatSet(ms, group)
 		build.mainSocketGroup = ms.group
 		if ms.activeSkill ~= nil then group.mainActiveSkill = ms.activeSkill end
+		if entry and ctx.buildEdit.currentStatSet(entry) ~= statSet then ctx.buildEdit.writeStatSet(entry, statSet) end
 		build.buildFlag = true
+		return statSet, entry and entry.effect.id
 	end
 
 	-- ------------------------------------------------------------------
@@ -1251,12 +1300,17 @@ return function(ctx)
 		local ok, res = pcall(function()
 			if checked.config then undos[#undos + 1] = applyConfig(checked.config) end
 			if #checked.modLines > 0 then undos[#undos + 1] = applyModLines(checked.modLines) end
-			if #checked.gems > 0 then undos[#undos + 1] = applyGems(checked.gems) end
+			local levelChanged = nil
+			if #checked.gems > 0 then
+				local undo, lc = applyGems(checked.gems)
+				undos[#undos + 1] = undo
+				levelChanged = lc
+			end
 			if #checked.items > 0 then undos[#undos + 1] = applyItems(checked.items) end
 			if #checked.flasks > 0 then undos[#undos + 1] = applyFlasks(checked.flasks) end
 			if checked.mainSkill then undos[#undos + 1] = applyMainSkill(checked.mainSkill) end
 			local override = { }
-			local result = { }
+			local result = { levelChanged = levelChanged }
 			if checked.swap then
 				override.addNodes = { [checked.swap.add] = true }
 				override.removeNodes = { [checked.swap.remove] = true }
@@ -1576,6 +1630,9 @@ return function(ctx)
 						name = gemData.name,
 						naturalMaxLevel = gemData.naturalMaxLevel,
 						isAwakened = gemData.name:find("^Awakened ") ~= nil,
+						-- PoE2 (nil on PoE1): the support's families and lineage flag.
+						familyIds = type(support.gemFamily) == "table" and #support.gemFamily > 0 and support.gemFamily or nil,
+						isLineage = support.isLineage and true or nil,
 					}
 				end
 			end
@@ -1635,7 +1692,11 @@ return function(ctx)
 			local _, orig = applyConfig(checked.config)
 			ctx.stashCommittedConfigTables(cmd.configToken, orig, build.configTab.input)
 		end
-		if #checked.gems > 0 then applyGems(checked.gems) end
+		local levelChanged = nil
+		if #checked.gems > 0 then
+			local _, lc = applyGems(checked.gems)
+			levelChanged = lc
+		end
 		commitItems(checked.items)
 		commitFlasks(checked.flasks)
 		local function ids(list)
@@ -1661,7 +1722,7 @@ return function(ctx)
 			local node = build.spec.nodes[id]
 			if node and not build.spec.allocNodes[id] then removed[node] = true end
 		end
-		local result = { stats = readStats(output, keys, cmd.useFullDPS == false), fallback = true }
+		local result = { stats = readStats(output, keys, cmd.useFullDPS == false), fallback = true, levelChanged = levelChanged }
 		if next(added) then result.nodesAdded, result.pointsAdded = describeSet(added) end
 		if next(removed) then result.nodesRemoved, result.pointsRemoved = describeSet(removed) end
 		return result
@@ -1778,8 +1839,10 @@ return function(ctx)
 			build.configTab:BuildModList()
 			build.buildFlag = true
 		end
+		local levelChanged = nil
 		if #gems > 0 then
-			applyGems(gems)
+			local _, lc = applyGems(gems)
+			levelChanged = lc
 			build.buildFlag = true
 		end
 		edit.testFaultMidway(cmd.replay == true)
@@ -1795,7 +1858,15 @@ return function(ctx)
 		end
 		-- A crash replay re-applies a committed change as it was.
 		if cmd.replay ~= true then checkSocketsApplied(items) end
-		if mainSkill then commitMainSkill(mainSkill) end
+		-- The main skill as recorded for a crash replay: a stat set by index,
+		-- with the granted effect it was chosen for.
+		local mainSkillReport = mainSkill
+		if mainSkill then
+			local statSet, statSetEffect = commitMainSkill(mainSkill)
+			if statSet then
+				mainSkillReport = { group = mainSkill.group, activeSkill = mainSkill.activeSkill, statSet = statSet, statSetEffect = statSetEffect }
+			end
+		end
 		build.buildFlag = true
 
 		local added, listed = { }, { }
@@ -1813,7 +1884,7 @@ return function(ctx)
 		table.sort(extra)
 		for _, id in ipairs(extra) do added[#added + 1] = nodeBatch.describe(build.spec.allocNodes[id]) end
 		local result = { added = added, removed = nodeBatch.lostSince(before), allocOrder = allocOrder, gemNames = gemNames,
-			masteries = masteryReport, mainSkill = mainSkill,
+			masteries = masteryReport, mainSkill = mainSkillReport, levelChanged = levelChanged,
 			-- PoE2 (see lua/poe2/tree.lua's allocReport): what the crash replay sets exactly, and nodes allocated before that changed.
 			exactTree = treeReport and treeReport.exactTree, weaponSetChanged = treeReport and treeReport.weaponSetChanged,
 			attributeChanged = treeReport and treeReport.attributeChanged }

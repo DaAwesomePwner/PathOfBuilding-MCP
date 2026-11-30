@@ -42,7 +42,8 @@
 //  13. Conversion keeps the ascendancy by PoB-PoE2's internal id where its
 //      number moved (0_4 Invoker, 0_4 Ritualist, 0_1 Witchhunter to 0_5).
 //  14. setGem without a level: a kept level the new gem lacks becomes its
-//      natural maximum (reported); the probe's `set` does the same.
+//      natural maximum (reported); the probe's `set` does the same, with the
+//      same numbers as setGem and a recalculation, and reports levelChanged.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { BuildSession } from '../src/build-session.js';
@@ -461,10 +462,26 @@ async function test14KeptGemLevel(bridge: LuaBridge): Promise<void> {
   assert(kept.levelChanged === undefined, 'a level the new gem has is kept, unreported');
   await session.restoreSkills(snap);
   assertSameState('restore after setGem', await state(session, bridge), base);
-  // The probe's `set` with a name gives the same numbers as setGem (level 1, not a silent clamp of 20).
-  const res = await session.probe({ stats: KEY_STATS, variants: [{ gems: [{ op: 'set', group: 2, index: 2, name: 'Pierce II' }] }] });
-  assert(!res.results[0].error, `probe set: ${JSON.stringify(res.results[0])}`);
+  // The probe's `set` with a name gives the same numbers as setGem + a recalculation (level 1, not a silent
+  // clamp of 20), and reports the level change as setGem does.
+  const res = await session.probe({ stats: KEY_STATS, variants: [
+    { gems: [{ op: 'set', group: 2, index: 2, name: 'Pierce II' }] },
+    { gems: [{ op: 'set', group: 2, index: 1, name: 'Pierce II' }] },
+  ] });
+  assert(!res.results[0].error && !res.results[1].error, `probe set: ${JSON.stringify(res.results)}`);
+  assert(res.results[0].levelChanged === undefined, `a kept level the new gem has is unreported: ${JSON.stringify(res.results[0])}`);
+  const lc = res.results[1].levelChanged;
+  assert(lc?.length === 1 && lc[0].change === 1 && lc[0].from === 20 && lc[0].to === 1, `probe levelChanged: ${JSON.stringify(lc)}`);
   assertSameState('after the probe', await state(session, bridge), base);
+  for (const [i, gemIndex] of [[0, 2], [1, 1]] as const) {
+    await bridge.send({ cmd: 'setGem', groupIndex: 2, gemIndex, gemName: 'Pierce II' });
+    const real = await session.getStats();
+    for (const k of KEY_STATS) {
+      assert(Object.is(res.results[i].stats[k], real[k]), `gem ${gemIndex} -> Pierce II, ${k}: probe ${String(res.results[i].stats[k])} vs setGem ${String(real[k])}`);
+    }
+    await session.restoreSkills(snap);
+  }
+  assertSameState('restore after the parity check', await state(session, bridge), base);
   log('  ok');
 }
 

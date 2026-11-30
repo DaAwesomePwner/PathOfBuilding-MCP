@@ -68,6 +68,27 @@ end
 -- has no such level (instead of PoB clamping it silently) and returns
 -- { from, to }; nil when the level stays.
 function gameCompat.keptGemLevel(_gem, _gemData) return nil end
+-- Skills (lua/poe2/skills.lua replaces these on PoE2):
+-- extra fields of a socket group gem row (list_skill_groups,
+-- get_skill_breakdown) and of gem data (lookup_gem, list_available_supports).
+function gameCompat.gemRow(_gem, _row) end
+function gameCompat.gemDataRow(_gemData, _row) end
+-- Whether granted effect `index` of a gem makes an active skill, as
+-- CalcSetup's "Create active skills" loop decides.
+function gameCompat.isActiveEffect(effect, gem, index)
+	return not effect.support and not effect.unsupported and (not effect.hasGlobalEffect or gem["enableGlobal" .. index])
+end
+-- Stat sets (PoB-PoE2's per-skill stat set choice); false on PoE1, where a
+-- `statSet` argument is refused.
+gameCompat.hasStatSets = false
+-- PoB's gem bookkeeping kept outside the socket groups, refreshed after the
+-- bridge changes the skills (PoE2: SkillsTab:UpdateGlobalGemCountAssignments).
+function gameCompat.refreshGemAssignments(_tab) end
+-- Skill warnings Path of Building would show (PoE2: lineage supports over
+-- their limit), a list of strings, or nil.
+function gameCompat.skillWarnings() return nil end
+-- Stat keys get_skill_breakdown adds for the main group (PoE2: Spirit).
+gameCompat.BREAKDOWN_STATS = { }
 -- The class and ascendancy of `spec` by internal id (PoB-PoE2's
 -- classInternalId / ascendancyInternalId), or nil (PoE1).
 function gameCompat.classInternalIds(_spec) return nil end
@@ -2813,6 +2834,7 @@ local function getSkillBreakdown(skillIndex)
 	for _, gemInstance in ipairs(group.gemList or { }) do
 		local desc = describeGem(gemInstance)
 		if desc then
+			gameCompat.gemRow(gemInstance, desc)
 			-- Tag whether this gem grants an active skill (not a support)
 			local isActive = false
 			if gemInstance.gemData and gemInstance.gemData.grantedEffect then
@@ -2840,6 +2862,7 @@ local function getSkillBreakdown(skillIndex)
 			"Speed", "HitSpeed", "HitChance", "CritChance", "CritMultiplier",
 			"PreEffectiveCritChance", "ServerTriggerRate",
 		}
+		for _, key in ipairs(gameCompat.BREAKDOWN_STATS) do statKeysLocal[#statKeysLocal + 1] = key end
 		stats = { }
 		for _, key in ipairs(statKeysLocal) do
 			stats[key] = copyValue(out[key])
@@ -4021,7 +4044,7 @@ end
 local function describeGemData(gemData)
 	if not gemData then return nil end
 	local ge = gemData.grantedEffect
-	return {
+	local row = {
 		gemId = gemData.id or gemData.gameId,
 		name = gemData.name,
 		baseTypeName = gemData.baseTypeName,
@@ -4038,6 +4061,8 @@ local function describeGemData(gemData)
 		tagString = gemData.tagString,
 		color = ge and ge.color,
 	}
+	gameCompat.gemDataRow(gemData, row)
+	return row
 end
 
 local function getSocketGroups()
@@ -4065,6 +4090,7 @@ local function getSocketGroups()
 				color = ge and ge.color,
 				errMsg = gemInstance.errMsg,
 			}
+			gameCompat.gemRow(gemInstance, gems[j])
 		end
 		groups[i] = {
 			index = i,
@@ -4244,6 +4270,7 @@ local function getGemByNameImpl(name)
 end
 
 local function getAvailableSupports(activeSkillTags, includeAwakened)
+	if includeAwakened then gameCompat.refusePoE1Only("includeAwakened is PoE1 only: Path of Exile 2 has no Awakened gems; leave it out") end
 	local result = { }
 	if not (data and data.gems) then return result end
 	local needTags = { }
@@ -4391,8 +4418,18 @@ end
 -- a restore can give a gem back the very table it had when its content is
 -- unchanged (a fresh table with the same keys can iterate in another order,
 -- which PoB-PoE2's save follows).
+-- Stat set tables buildEdit.writeStatSet took off a gem (newest last, at
+-- most 64), offered to a restore before the live ones, so an undo of a stat
+-- set change gives the gem its very table back.
+gameCompat.retiredStatSets = { }
+
 function gameCompat.gemTablePool(tab)
 	local pool = { }
+	for _, t in ipairs(gameCompat.retiredStatSets) do
+		local key = "statSet\0" .. dkjson.encode(gameCompat.tablePairs(t, 1))
+		pool[key] = pool[key] or { }
+		table.insert(pool[key], 1, t)
+	end
 	for _, set in pairs(tab.skillSets) do
 		for _, group in ipairs(set.socketGroupList) do
 			for _, gem in ipairs(group.gemList or { }) do
@@ -4624,6 +4661,7 @@ local function restoreSkills(snap)
 	if build.calcsTab and build.calcsTab.input then
 		build.calcsTab.input.skill_number = snap.calcsSkillNumber
 	end
+	gameCompat.refreshGemAssignments(tab)
 	build.buildFlag = true
 	runCallback("OnFrame")
 	if #unlinked > 0 then
@@ -4666,25 +4704,90 @@ end
 -- and, for an effect with a global part, has that part enabled. PoB builds a
 -- group's display skill list only for enabled or main groups, so it is
 -- counted here rather than read.
-function buildEdit.activeSkillCount(group)
-	local n = 0
+function buildEdit.activeEffects(group)
+	local list = { }
 	for _, gem in ipairs(group.gemList or { }) do
 		if gem.enabled and (gem.gemData or gem.grantedEffect) then
 			local effects = gem.gemData and gem.gemData.grantedEffectList or { gem.grantedEffect }
 			for index, effect in ipairs(effects) do
-				if not effect.support and not effect.unsupported and (not effect.hasGlobalEffect or gem["enableGlobal" .. index]) then
-					n = n + 1
-				end
+				if gameCompat.isActiveEffect(effect, gem, index) then list[#list + 1] = { gem = gem, effect = effect } end
 			end
 		end
 	end
-	return n
+	return list
+end
+
+function buildEdit.activeSkillCount(group)
+	return #buildEdit.activeEffects(group)
+end
+
+-- `statSet` (a 1-based index or a label, case-insensitive) of active skill
+-- `entry` ({ gem, effect }), checked against the effect's stat sets; returns
+-- the index. Refused on PoE1 (no stat sets) and before any change.
+function buildEdit.statSetIndex(entry, statSet, label)
+	if not gameCompat.hasStatSets then
+		userError(label .. " is PoE2 only: Path of Exile 1 skills have no stat sets; leave it out")
+	end
+	local sets = entry.effect.statSets or { }
+	local names = { }
+	for i, set in ipairs(sets) do names[i] = i .. " \"" .. tostring(set.label) .. "\"" end
+	local options = #names > 0 and table.concat(names, ", ") or "none"
+	local what = tostring(entry.effect.name or (entry.gem.gemData and entry.gem.gemData.name) or "the skill")
+	if type(statSet) == "number" then
+		if not buildEdit.isInt(statSet, 1) then userError(label .. " must be a 1-based integer or a stat set label") end
+		if not sets[statSet] then userError(string.format("%s %d is out of range: %s has %d stat set(s): %s", label, statSet, what, #sets, options)) end
+		return statSet
+	end
+	if type(statSet) ~= "string" then userError(label .. " must be a 1-based integer or a stat set label") end
+	local want = statSet:lower()
+	for i, set in ipairs(sets) do
+		if type(set.label) == "string" and set.label:lower() == want then return i end
+	end
+	userError(string.format("%s \"%s\" is not a stat set of %s: %s", label, statSet, what, options))
+end
+
+-- The stat set index active skill `entry` uses now (CalcSetup: the gem's
+-- statSet[effect id], else 1).
+function buildEdit.currentStatSet(entry)
+	local t = entry.gem.statSet
+	return (type(t) == "table" and t[entry.effect.id]) or 1
+end
+
+-- { index, label, options } of the stat set `entry` uses.
+function buildEdit.describeStatSet(entry)
+	local sets = entry.effect.statSets or { }
+	local index = buildEdit.currentStatSet(entry)
+	local options = { }
+	for i, set in ipairs(sets) do options[i] = tostring(set.label) end
+	return { index = index, label = sets[index] and sets[index].label or nil, options = options, grantedEffectId = entry.effect.id }
+end
+
+-- Set stat set `index` on `entry`'s gem as PoB-PoE2's sidebar does (statSet
+-- only, not statSetCalcs), on a copy of the gem's table so a table another
+-- gem object (a probe copy) shares is never written. Returns the undo.
+function buildEdit.writeStatSet(entry, index)
+	local gem = entry.gem
+	local old = gem.statSet
+	local t = { }
+	if type(old) == "table" then for k, v in pairs(old) do t[k] = v end end
+	t[entry.effect.id] = index
+	gem.statSet = t
+	if type(old) == "table" then
+		local retired = gameCompat.retiredStatSets
+		retired[#retired + 1] = old
+		if #retired > 64 then table.remove(retired, 1) end
+	end
+	return function() gem.statSet = old end
 end
 
 function buildEdit.describeGroup(index, group)
 	local gems = { }
 	for i, gem in ipairs(group.gemList or { }) do
 		gems[i] = { name = (gem.gemData and gem.gemData.name) or gem.nameSpec or "", level = gem.level, quality = gem.quality, enabled = gem.enabled ~= false }
+		local effect = gem.gemData and gem.gemData.grantedEffect
+		if gameCompat.hasStatSets and effect and not effect.support and type(gem.statSet) == "table" and gem.statSet[effect.id] then
+			gems[i].statSet = gem.statSet[effect.id]
+		end
 	end
 	return { index = index, label = group.displayLabel or group.label or "", slot = group.slot, enabled = group.enabled ~= false, gems = gems }
 end
@@ -4719,7 +4822,9 @@ function buildEdit.createSocketGroup(cmd)
 	local gems = { }
 	for i, spec in ipairs(specs) do
 		local label = "gems[" .. i .. "]"
-		if type(spec) ~= "table" or type(spec.name) ~= "string" then userError(label .. " must be { name, level?, quality?, enabled? }") end
+		if type(spec) ~= "table" or type(spec.name) ~= "string" then
+			userError(label .. " must be { name, level?, quality?, enabled?" .. (gameCompat.hasStatSets and ", statSet?" or "") .. " }")
+		end
 		local gemData, errMsg = findGemByName(spec.name)
 		if not gemData then userError(label .. ": gem lookup failed for '" .. spec.name .. "': " .. tostring(errMsg)) end
 		if spec.level ~= nil and not buildEdit.isInt(spec.level, 1) then userError(label .. ": level must be a positive integer") end
@@ -4732,6 +4837,12 @@ function buildEdit.createSocketGroup(cmd)
 			enableGlobal1 = true, enableGlobal2 = true, count = 1,
 		}
 		gameCompat.finishNewGem(gems[i], gemData, spec.level, label)
+		if spec.statSet ~= nil then
+			local effect = gemData.grantedEffect
+			if not effect or effect.support then userError(label .. ": statSet applies to active skill gems only; " .. gemData.name .. " is a support") end
+			local index = buildEdit.statSetIndex({ gem = gems[i], effect = effect }, spec.statSet, label .. ".statSet")
+			gems[i].statSet = { [effect.id] = index }
+		end
 	end
 	if cmd.slot ~= nil and not buildEdit.GROUP_SLOTS[cmd.slot] then
 		userError("slot must be one of the slots a socket group can be socketed in (Weapon 1, Weapon 2, Helmet, Body Armour, Gloves, Boots, Amulet, Ring 1-3, Belt, or a weapon swap slot), got " .. tostring(cmd.slot))
@@ -4755,6 +4866,7 @@ function buildEdit.createSocketGroup(cmd)
 	buildEdit.applied(result, cmd.replay == true)
 	runCallback("OnFrame")
 	result.group = buildEdit.describeGroup(index, group)
+	result.warnings = gameCompat.skillWarnings()
 	return result
 end
 
@@ -4773,19 +4885,26 @@ function buildEdit.deleteSocketGroup(cmd)
 	if type(tab.RebuildImbuedSupportBySlot) == "function" then tab:RebuildImbuedSupportBySlot() end
 	if tab.displayGroup == group then tab.displayGroup = tab.socketGroupList[1] end
 	buildEdit.shiftMainAfterDelete(cmd.group)
+	gameCompat.refreshGemAssignments(tab)
 	build.buildFlag = true
 	local result = { deleted = deleted, mainSocketGroup = build.mainSocketGroup }
 	buildEdit.applied(result, cmd.replay == true)
 	runCallback("OnFrame")
+	result.warnings = gameCompat.skillWarnings()
 	return result
 end
 
--- cmd: { group, activeSkill? }: make the group the main skill group and,
--- with activeSkill, pick which of its active skills is the main skill.
+-- cmd: { group, activeSkill?, statSet?, statSetEffect? }: make the group the
+-- main skill group and, with activeSkill, pick which of its active skills is
+-- the main skill; with statSet (PoE2), the stat set that skill uses (an index
+-- or a label; PoB-PoE2's sidebar stat set list). A replay names the granted
+-- effect the stat set was chosen for (`statSetEffect`) and is refused when it
+-- differs. With statSet, a request that changes nothing is `unchanged`.
 function buildEdit.setMainSkill(cmd)
 	pumpAndRead() -- display skill lists as of the last recalculation
 	local group = buildEdit.groupAt(cmd.group)
-	local count = buildEdit.activeSkillCount(group)
+	local effects = buildEdit.activeEffects(group)
+	local count = #effects
 	if count == 0 then
 		userError("Skill group " .. cmd.group .. " has no enabled active skill gem to use as the main skill")
 	end
@@ -4795,13 +4914,33 @@ function buildEdit.setMainSkill(cmd)
 			userError("activeSkill " .. cmd.activeSkill .. " is out of range: skill group " .. cmd.group .. " has " .. count .. " active skill(s)")
 		end
 	end
+	local entry, statSet = nil, nil
+	if cmd.statSet ~= nil then
+		local active = cmd.activeSkill or group.mainActiveSkill or 1
+		entry = effects[active] or effects[1]
+		statSet = buildEdit.statSetIndex(entry, cmd.statSet, "statSet")
+		if cmd.statSetEffect ~= nil and cmd.statSetEffect ~= entry.effect.id then
+			error("set_main_skill replay: active skill " .. active .. " of group " .. cmd.group .. " is " .. tostring(entry.effect.id)
+				.. ", not " .. tostring(cmd.statSetEffect), 0)
+		end
+		if build.mainSocketGroup == cmd.group and (cmd.activeSkill == nil or cmd.activeSkill == (group.mainActiveSkill or 1))
+			and buildEdit.currentStatSet(entry) == statSet then
+			return { unchanged = true, mainSocketGroup = cmd.group, activeSkill = group.mainActiveSkill or 1,
+				statSet = buildEdit.describeStatSet(entry) }
+		end
+	end
 	buildEdit.started()
 	build.mainSocketGroup = cmd.group
 	if cmd.activeSkill ~= nil then group.mainActiveSkill = cmd.activeSkill end
+	if entry and buildEdit.currentStatSet(entry) ~= statSet then buildEdit.writeStatSet(entry, statSet) end
 	build.buildFlag = true
-	buildEdit.applied({ mainSocketGroup = cmd.group }, cmd.replay == true)
+	local applied = { mainSocketGroup = cmd.group }
+	if entry then applied.statSet = buildEdit.describeStatSet(entry) end
+	buildEdit.applied(applied, cmd.replay == true)
 	runCallback("OnFrame")
-	return { mainSocketGroup = build.mainSocketGroup, activeSkill = group.mainActiveSkill or 1 }
+	local result = { mainSocketGroup = build.mainSocketGroup, activeSkill = group.mainActiveSkill or 1 }
+	if entry then result.statSet = buildEdit.describeStatSet(entry) end
+	return result
 end
 
 -- ---------------------------------------------------------------------------
@@ -5982,6 +6121,12 @@ local DISPATCH = {
 			return { stats = getStats() }
 		end,
 	},
+	-- The note a committed change gets for the build as it is now (PoE2: more
+	-- active charms than the charm limit; none on PoE1), for commits whose
+	-- command carries none (set_config, the passive tree edits).
+	commitNote = {
+		handler = function(_cmd) return { note = gameCompat.commitNote(nil) } end,
+	},
 	restoreConfig = {
 		handler = function(cmd) ConfigTables.restoreInput(cmd.input or { }, cmd.token) return { } end,
 		mutating = true,
@@ -6293,7 +6438,8 @@ local DISPATCH = {
 		handler = function(cmd) return { breakdown = getSkillBreakdown(cmd.index) } end,
 	},
 	getSocketGroups = {
-		handler = function(_cmd) return { groups = getSocketGroups() } end,
+		-- `warnings` (PoE2): Path of Building's skill warnings (lua/poe2/skills.lua).
+		handler = function(_cmd) return { groups = getSocketGroups(), warnings = gameCompat.skillWarnings() } end,
 	},
 	getGemByName = {
 		handler = function(cmd)
