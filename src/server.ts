@@ -27,6 +27,8 @@ import { registerItemDataTools } from './item-data.js';
 import { registerTreePlanTools } from './tree-plan.js';
 import type { ProbeMasteryChoice } from './probe.js';
 import { createPathPrompt, registerEngineTools } from './engine-tools.js';
+import { attributeArg, attributesArg, attributeSchema, registerPoE2TreeTools, weaponSetArg, weaponSetSchema } from './poe2-tree.js';
+import { treeOptionsOf, type AttributeChoice, type AttributeKey } from './probe.js';
 import { EngineRegistry } from './engine-registry.js';
 import { routeLoadBuild } from './build-source.js';
 import type { BuildInfo, Stats } from './lua-bridge.js';
@@ -468,7 +470,7 @@ tools.engine<Record<string, never>>(
   'undo_last_change',
   {
     description:
-      'Undo the most recent build mutation (swap_item, unequip_item, set_config, allocate_nodes, deallocate_nodes, apply_changes, create_socket_group, delete_socket_group, set_main_skill, set_character_level, set_ascendancy, set_flask_active or convert_tree_to_latest). Returns the stats after undo.',
+      'Undo the most recent build mutation (swap_item, unequip_item, set_config, allocate_nodes, deallocate_nodes, apply_changes, create_socket_group, delete_socket_group, set_main_skill, set_character_level, set_ascendancy, set_flask_active, set_attribute_nodes or convert_tree_to_latest). Returns the stats after undo.',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -494,6 +496,8 @@ function compactTree(tree: PassiveTreeInfo): unknown {
       type: n.type,
       ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
       ...(n.isMastery || n.type === 'Mastery' ? { effect: n.effect, stats: n.stats ?? [] } : {}),
+      ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
+      ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
     })),
     ...(tree.masteryOptions ? { masteryOptions: tree.masteryOptions } : {}),
   };
@@ -504,6 +508,7 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
   {
     description:
       'Return the passive tree state: point counts and class info (`summary`), active keystones and allocated notables with their stats, and every allocated node (`allocatedNodes`: id, name, type; allocated masteries also carry `effect`, the chosen effect id, and `stats`, its text). ' +
+      'PoE2: `summary.weaponSets` gives the points spent in weapon set 1 / 2 and their budget (`maxPoints` each), each weapon-set node carries `weaponSet` (1 / 2), and each attribute node its `attribute` ("str" / "dex" / "int"). ' +
       '`detail: "full"` returns every allocated node with all its fields and stats. ' +
       '`masteries` (node ids or mastery names, e.g. "Life Mastery") adds `masteryOptions`: per mastery node its id, name, `allocated`, the chosen `effect`, `points` (path cost when unallocated) or `reachable: false`, and `options` [{effect, stats, takenBy?}] (takenBy: another mastery that has that effect chosen; each effect can be chosen once). ' +
       `A name lists every mastery of that name (allocated ones first, then the cheapest; at most 12, then {name, more}). Choose effects with allocate_nodes / evaluate_changes / apply_changes \`masteries\`.`,
@@ -514,7 +519,7 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
         .min(1)
         .max(20)
         .optional()
-        .describe('Mastery node ids or names whose effect options to list.'),
+        .describe('[PoE1 only] Mastery node ids or names whose effect options to list.'),
     },
   },
   async ({ detail, masteries }, session) => {
@@ -527,7 +532,9 @@ tools.engine<Record<string, never>>(
   'convert_tree_to_latest',
   {
     description:
-      "Convert the build's active passive tree to Path of Building's latest tree version (keeping a ruthless/alternate tree sub-type, like PoB's own convert button), so node advice targets the current league. PERMANENTLY mutates the build (use undo_last_change to revert). Reports the old/new tree version, allocated node and point counts, `lostNodes` (allocated before, not after), `changedNodes` (still allocated but renamed on the new tree), `droppedMasteries` (selections the new tree no longer offers on that node), `droppedTattoos` (tattoos the new tree lacks) and key stat deltas. Each list is capped at 50 with a total count and an omitted count. A build already on the latest tree is left unchanged.",
+      "Convert the build's active passive tree to Path of Building's latest tree version (keeping a ruthless/alternate tree sub-type, like PoB's own convert button), so node advice targets the current league. PERMANENTLY mutates the build (use undo_last_change to revert). Reports the old/new tree version, allocated node and point counts, `lostNodes` (allocated before, not after), `changedNodes` (still allocated but renamed on the new tree), `droppedMasteries` (selections the new tree no longer offers on that node), `droppedTattoos` (PoE1: tattoos the new tree lacks) and key stat deltas. " +
+      'PoE2 reports `droppedAttributeChoiceCount` / `droppedAttributeChoices` / `droppedAttributeChoicesOmitted` (attribute node choices the new tree lacks) instead of the tattoo fields, and `classChanged` / `ascendancyChanged` when the new tree has no such class or ascendancy. ' +
+      'Each list is capped at 50 with a total count and an omitted count. A build already on the latest tree is left unchanged.',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -549,7 +556,13 @@ tools.engine<Record<string, never>>(
   },
 );
 
-tools.engine<{ allocate?: Array<string | number>; deallocate?: Array<string | number> }>(
+tools.engine<{
+  allocate?: Array<string | number>;
+  deallocate?: Array<string | number>;
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+  attributes?: AttributeChoice[];
+}>(
   'simulate_passive_change',
   {
     description:
@@ -565,10 +578,13 @@ tools.engine<{ allocate?: Array<string | number>; deallocate?: Array<string | nu
         .max(50)
         .optional()
         .describe('Node names or numeric node IDs to deallocate.'),
+      weaponSet: weaponSetArg.optional(),
+      attribute: attributeArg.optional(),
+      attributes: attributesArg(true).optional(),
     },
   },
-  async ({ allocate, deallocate }, session) => {
-    const result = await session.simulatePassiveChange(allocate ?? [], deallocate ?? []);
+  async ({ allocate, deallocate, ...treeOpts }, session) => {
+    const result = await session.simulatePassiveChange(allocate ?? [], deallocate ?? [], treeOptionsOf(treeOpts));
     return {
       valid: result.valid,
       validationErrors: result.validationErrors,
@@ -592,7 +608,14 @@ function pointCounts(nodes: TreeEditNode[]): { points: number; ascendancyPoints:
 }
 
 function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocated'): unknown {
-  const node = (n: TreeEditNode) => ({ id: n.id, name: n.name, type: n.type, ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}) });
+  const node = (n: TreeEditNode) => ({
+    id: n.id,
+    name: n.name,
+    type: n.type,
+    ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
+    ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
+    ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+  });
   const s = result.summary;
   const changed = verb === 'allocated' ? result.added : result.removed;
   const cost = pointCounts(changed);
@@ -604,6 +627,8 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
     ...(verb === 'allocated' ? { added: result.added.map(node) } : {}),
     ...(result.removed.length > 0 ? { removed: result.removed.map(node) } : {}),
     ...(result.masteries && result.masteries.length > 0 ? { masteries: result.masteries } : {}),
+    ...(result.weaponSetChanged ? { weaponSetChanged: result.weaponSetChanged } : {}),
+    ...(result.attributeChanged ? { attributeChanged: result.attributeChanged } : {}),
     ...(verb === 'allocated'
       ? { pointsUsed: cost.points, ascendancyPointsUsed: cost.ascendancyPoints }
       : { pointsRefunded: cost.points, ascendancyPointsRefunded: cost.ascendancyPoints }),
@@ -613,30 +638,42 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
       remaining: s.maxNormalPoints - s.totalPoints,
       ascendancyUsed: s.ascendancyPoints,
       ascendancyMax: s.maxAscendancyPoints,
+      ...(s.weaponSets ? { weaponSets: s.weaponSets } : {}),
     },
     ...(summarizeStatDiff(result) as object),
     undo: 'Call undo_last_change to revert this change.',
   };
 }
 
-tools.engine<{ nodes?: Array<string | number>; masteries?: ProbeMasteryChoice[] }>(
+tools.engine<{
+  nodes?: Array<string | number>;
+  masteries?: ProbeMasteryChoice[];
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+  attributes?: AttributeChoice[];
+}>(
   'allocate_nodes',
   {
     description:
       "Allocate passive nodes in the build, each together with its shortest path from the allocated tree (as clicking it in PoB, simulate_passive_change and find_best_next_nodes do), and return the nodes added, the points used, the tree's point totals and the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes the change). " +
       '`masteries` [{node, effect}] allocates masteries (with their path, after `nodes`) with the chosen effect, or switches an allocated mastery to another effect (to clear a mastery, deallocate it with deallocate_nodes); get_passive_tree `masteries` lists the effect ids. ' +
       'The whole request is checked first and refused with an error (nothing changes) if any node is unknown, already allocated, a mastery listed in `nodes`, listed twice, cannot be allocated because no path from the allocated tree reaches it, or is a second option of the same choice node, or a mastery effect is not offered by that mastery or already chosen on another one. ' +
-      'A node name resolves among the unallocated nodes a path reaches; a name several of them share (e.g. "Strength") is refused with the candidate ids, so pass ids for those (a mastery name, e.g. "Life Mastery", picks the allocated mastery that has the effect, else the only allocated one of that name, else the only reachable one; pass an id to allocate a second one); masteries that already have their effect alone return `status: "unchanged"` and push nothing. `removed` lists any node the change deallocated (another option of a choice node); `masteries` the masteries given an effect (with `previousEffect` when switched). At most 50 nodes and 20 masteries.',
+      'A node name resolves among the unallocated nodes a path reaches; a name several of them share (e.g. "Strength") is refused with the candidate ids, so pass ids for those (a mastery name, e.g. "Life Mastery", picks the allocated mastery that has the effect, else the only allocated one of that name, else the only reachable one; pass an id to allocate a second one); masteries that already have their effect alone return `status: "unchanged"` and push nothing. `removed` lists any node the change deallocated (another option of a choice node); `masteries` the masteries given an effect (with `previousEffect` when switched). At most 50 nodes and 20 masteries. ' +
+      'PoE2: `weaponSet` allocates in weapon set 1 or 2 and `attribute` / `attributes` choose the attribute nodes\' attributes; nodes carry `weaponSet` / `attribute`, `points.weaponSets` the weapon-set totals, and `weaponSetChanged` lists allocated weapon-set nodes a main-tree path through them moved to the main tree (as in Path of Building), `attributeChanged` allocated attribute nodes the allocation switched.',
     inputSchema: {
       nodes: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
         .describe('Node names (e.g. "Resolute Technique") or numeric node IDs to allocate.'),
-      masteries: masteriesSchema.optional(),
+      masteries: masteriesSchema.optional().describe(`[PoE1 only] ${masteriesSchema.description ?? ''}`),
+      weaponSet: weaponSetArg.optional(),
+      attribute: attributeArg.optional(),
+      attributes: attributesArg(false).optional(),
     },
   },
-  async ({ nodes, masteries }, session) => treeEditResponse(await session.allocateNodes(nodes ?? [], masteries ?? []), 'allocated'),
+  async ({ nodes, masteries, ...treeOpts }, session) =>
+    treeEditResponse(await session.allocateNodes(nodes ?? [], masteries ?? [], treeOptionsOf(treeOpts)), 'allocated'),
 );
 
 tools.engine<{ nodes: Array<string | number> }>(
@@ -653,6 +690,7 @@ tools.engine<{ nodes: Array<string | number> }>(
 );
 
 registerBuildEditTools(tools, summarizeStatDiff);
+registerPoE2TreeTools(tools, summarizeStatDiff);
 
 const rankBySchema = z.enum(['perPoint', 'total']);
 
@@ -662,6 +700,8 @@ tools.engine<{
   includeJewelSockets?: boolean;
   maxPoints?: number;
   rankBy?: 'perPoint' | 'total';
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
 }>(
   'find_best_next_nodes',
   {
@@ -685,9 +725,15 @@ tools.engine<{
         .optional()
         .describe(`Largest path cost in passive points to consider (default ${DEFAULT_MAX_POINTS}, max ${MAX_MAX_POINTS}); 1 = only nodes next to the allocated tree.`),
       rankBy: rankBySchema.optional().describe('"perPoint" (default): gain per point spent; "total": total gain.'),
+      weaponSet: weaponSetSchema
+        .optional()
+        .describe('[PoE2 only] Rank nodes allocated in weapon set 1 or 2 (paths through the main tree and that set; keystones and jewel sockets are not candidates there). Omitted: the main tree.'),
+      attribute: attributeSchema
+        .optional()
+        .describe('[PoE2 only] The attribute ("str" / "dex" / "int") the attribute nodes of every path get. Omitted: path attribute nodes get Path of Building\'s default (Strength), and an attribute node itself is tried as each attribute and ranked by the best (its ranking names it in `attribute`).'),
     },
   },
-  async ({ count, optimizeFor, includeJewelSockets, maxPoints, rankBy }, session) => {
+  async ({ count, optimizeFor, includeJewelSockets, maxPoints, rankBy, weaponSet, attribute }, session) => {
     const target = optimizeFor ?? 'CombinedDPS';
     const result = await session.findBestNextNodes(
       count ?? 10,
@@ -695,11 +741,13 @@ tools.engine<{
       includeJewelSockets ?? false,
       maxPoints ?? DEFAULT_MAX_POINTS,
       rankBy ?? 'perPoint',
+      { ...(weaponSet !== undefined ? { weaponSet } : {}), ...(attribute !== undefined ? { attribute } : {}) },
     );
     return {
       optimizeFor: target,
       maxPoints: maxPoints ?? DEFAULT_MAX_POINTS,
       rankBy: rankBy ?? 'perPoint',
+      ...(weaponSet !== undefined ? { weaponSet } : {}),
       evaluated: result.evaluated,
       count: result.rankings.length,
       rankings: result.rankings,

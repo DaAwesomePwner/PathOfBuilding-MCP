@@ -31,7 +31,15 @@ const GROUP_SLOTS = [
 const UNDO = 'Call undo_last_change to revert this change (one step).';
 
 function node(n: TreeEditNode): Record<string, unknown> {
-  return { id: n.id, name: n.name, type: n.type, ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}) };
+  return {
+    id: n.id,
+    name: n.name,
+    type: n.type,
+    ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
+    // PoE2: the weapon set and an attribute node's choice.
+    ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
+    ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+  };
 }
 
 function points(nodes: TreeEditNode[], cost: 'passive' | 'ascendancy'): number {
@@ -45,9 +53,11 @@ function applyResponse(result: ApplyChangesResult, label: string | undefined, su
       status: 'unchanged',
       ...(label !== undefined ? { label } : {}),
       masteries: result.masteries ?? [],
-      message: result.flasksUnchanged
-        ? 'Every mastery already has that effect and every flask slot is already in that state; nothing was changed or pushed to undo.'
-        : 'Every mastery already has that effect; nothing was changed or pushed to undo.',
+      message: result.attributesUnchanged
+        ? 'Every attribute node already has that attribute (and every flask slot that state); nothing was changed or pushed to undo.'
+        : result.flasksUnchanged
+          ? 'Every mastery already has that effect and every flask slot is already in that state; nothing was changed or pushed to undo.'
+          : 'Every mastery already has that effect; nothing was changed or pushed to undo.',
     };
   }
   return {
@@ -56,6 +66,8 @@ function applyResponse(result: ApplyChangesResult, label: string | undefined, su
     ...(result.added.length > 0 ? { added: result.added.map(node) } : {}),
     ...(result.removed.length > 0 ? { removed: result.removed.map(node) } : {}),
     ...(result.masteries && result.masteries.length > 0 ? { masteries: result.masteries } : {}),
+    ...(result.weaponSetChanged ? { weaponSetChanged: result.weaponSetChanged } : {}),
+    ...(result.attributeChanged ? { attributeChanged: result.attributeChanged } : {}),
     ...(result.mainSkill !== undefined ? { mainSkill: result.mainSkill } : {}),
     ...(s
       ? {
@@ -69,6 +81,7 @@ function applyResponse(result: ApplyChangesResult, label: string | undefined, su
             remaining: s.maxNormalPoints - s.totalPoints,
             ascendancyUsed: s.ascendancyPoints,
             ascendancyMax: s.maxAscendancyPoints,
+            ...(s.weaponSets ? { weaponSets: s.weaponSets } : {}),
           },
         }
       : {}),

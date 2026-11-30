@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import { MAX_NODE_NAMES, type BuildSession, type NamedProbeVariant } from './build-session.js';
 import type { Stats } from './lua-bridge.js';
+import { attributeArg, attributesArg, weaponSetSchema } from './poe2-tree.js';
 import { MAX_FALLBACK_VARIANTS, MAX_PROBE_VARIANTS, type ProbeVariantResult } from './probe.js';
 import type { ToolRegistrar } from './tool-registry.js';
 import { UserError } from './validation.js';
@@ -409,9 +410,14 @@ export const variantSchema = z.object({
     })
     .optional()
     .describe('Config options as set_config takes them (e.g. {"enemyIsBoss":"Pinnacle"}).'),
-  masteries: masteriesSchema.optional(),
+  masteries: masteriesSchema.optional().describe(`[PoE1 only] ${masteriesSchema.description ?? ''}`),
   mainSkill: mainSkillSchema.optional(),
   flasks: flasksSchema.optional(),
+  weaponSet: weaponSetSchema
+    .optional()
+    .describe('[PoE2 only] The variant\'s `allocate` goes in weapon set 1 or 2 (paths through the main tree and that set; keystones, jewel sockets and ascendancy nodes are refused there). Omitted: the main tree.'),
+  attribute: attributeArg.optional(),
+  attributes: attributesArg(true).optional(),
 });
 
 export function registerEvaluateChanges(tools: ToolRegistrar): void {
@@ -420,7 +426,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     {
       description:
         `Try up to ${MAX_PROBE_VARIANTS} what-if variants of the build in one call and get a compact table ranked by one stat. ` +
-        'Each variant may combine passive nodes to allocate/deallocate (names or ids), mastery effects (`masteries` [{node, effect}]: allocate a mastery with that effect, or switch an allocated mastery to it), items to equip or unequip, flask slots to turn on or off (`flasks` [{slot, active}]), gem changes, config options, and `mainSkill` {group, activeSkill?} (the stats are computed with that socket group as the main skill, e.g. "what does this tree do for my other skill?"); ' +
+        'Each variant may combine passive nodes to allocate/deallocate (names or ids), mastery effects (PoE1: `masteries` [{node, effect}]: allocate a mastery with that effect, or switch an allocated mastery to it), PoE2 weapon-set passives (`weaponSet`) and attribute node choices (`attribute` / `attributes`: for the attribute nodes the variant allocates, or allocated ones to switch), items to equip or unequip, flask slots to turn on or off (`flasks` [{slot, active}]), gem changes, config options, and `mainSkill` {group, activeSkill?} (the stats are computed with that socket group as the main skill, e.g. "what does this tree do for my other skill?"); ' +
         "they apply in the order config, gems, items, flasks, nodes and masteries, main skill. Every variant is evaluated through Path of Building's own calculator (a few ms each); " +
         `variants it cannot reproduce exactly (several node or mastery changes in one variant, jewel sockets, skill-granting nodes or items) are applied, recalculated and restored instead (~0.3-0.5 s each, at most ${MAX_FALLBACK_VARIANTS} per call) and marked \`fallback\`. ` +
         'NOTHING IS APPLIED TO THE BUILD and nothing is pushed to undo. To keep a winner, pass the same variant to apply_changes (one undoable step). ' +

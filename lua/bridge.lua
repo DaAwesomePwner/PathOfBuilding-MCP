@@ -78,6 +78,65 @@ function gameCompat.prepareSpecUndo(_undo, _state, _version) end
 -- Adds what differs on PoE2 to a convertTreeToLatest report.
 function gameCompat.convertReport(_result, _oldSpec, _newSpec) end
 
+-- Passive-tree allocation options that only PoE2 has (lua/poe2/tree.lua):
+-- `weaponSet` (weapon-set passives), `attribute` / `attributes` (attribute
+-- node choices). `treeOptions(src)` reads them from a command or a probe
+-- variant: nil when none is given; on PoE1 giving one is a user error.
+function gameCompat.treeOptions(src)
+	if type(src) == "table" and (src.weaponSet ~= nil or src.attribute ~= nil or src.attributes ~= nil or src.exactTree ~= nil) then
+		-- A user error (userError is defined further down: its marker, literally).
+		error("__USER__" .. "weaponSet, attribute and attributes are PoE2 only: the Path of Exile 1 passive tree has no "
+			.. "weapon-set passives or attribute nodes; leave them out", 0)
+	end
+	return nil
+end
+-- Checks a batch of nodes to allocate against `opts` before anything changes
+-- (PoE2: weapon-set rules, attribute choices); `allowSwitch`: `attributes`
+-- may also switch allocated attribute nodes (probe / apply_changes variants).
+function gameCompat.checkAllocations(_spec, _nodes, _opts, _allowSwitch) end
+-- The path PassiveSpec:AllocNode allocates for `node` under `opts`, tree
+-- side last (PoE2: the weapon set's path), or nil when there is none.
+function gameCompat.allocPath(_spec, node, _opts) return node.path end
+-- PassiveSpec:AllocNode(node) under `opts` (PoE2: the weapon set and the
+-- default attribute set around it and put back).
+function gameCompat.allocNode(spec, node, _opts) spec:AllocNode(node) end
+-- After a batch's allocations (PoE2: attribute choices, a replay's exact
+-- weapon sets and choices); rebuilds the spec when it changed anything.
+-- `before`: nodeBatch.captureAllocated() from before the batch.
+function gameCompat.finishAllocations(_spec, _opts, _before) end
+-- Adds what an allocation changed beyond its nodes to its report (PoE2:
+-- weapon-set and attribute changes of nodes allocated before, and the tree
+-- state a crash replay reproduces exactly).
+function gameCompat.allocReport(_result, _before, _opts) end
+-- Why the calculator cannot reproduce allocating `set` under `opts` exactly
+-- (PoE2: a main-tree path through weapon-set nodes), or nil.
+function gameCompat.allocFallbackReason(_set, _opts) return nil end
+-- The node set the calculator reads for allocating `set`, the path of node
+-- `target` (PoE2: copies with the weapon set and the chosen attributes
+-- applied); PoE1: `set` itself.
+function gameCompat.calcNodes(set, _opts, _target) return set end
+-- `opts`' switches of allocated attribute nodes, as { node, copy } each (the
+-- calculator reads the copy in place of the node).
+function gameCompat.attributeSwitches(_spec, _opts) return { } end
+-- The attribute an attribute node is set to ("str" / "dex" / "int"), or nil.
+function gameCompat.attributeOf(_node) return nil end
+-- True for an attribute node ("+5 to any Attribute", PoE2).
+function gameCompat.isAttributeNode(_node) return false end
+-- Why unallocated `node` cannot be allocated under `opts` (PoE2: weapon-set
+-- rules), or nil.
+function gameCompat.allocRefusal(_spec, _node, _opts) return nil end
+-- Run after every command with a build (PoE2: no unallocated attribute node
+-- keeps a choice, no unallocated node keeps a weapon set).
+function gameCompat.afterCommand() end
+-- Refuses a probe / apply_changes variant's `items` the game cannot evaluate
+-- yet (PoE2: item text to equip); before anything is parsed or changed.
+function gameCompat.checkVariantItems(_variant) end
+-- Lines the probe fingerprint adds for state only PoE2 has.
+function gameCompat.fingerprintLines(_spec) return { } end
+-- The mod config Calcs.lua sums a "Spec:<X>Inc" output with (PoB: the tree's
+-- mods; PoB-PoE2 sums Spec:LifeInc over every source).
+function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
+
 -- The name of an XML document's root element (after the declaration,
 -- comments and a doctype), matched exactly; nil when there is none.
 function gameCompat.rootElement(xmlText)
@@ -1796,7 +1855,7 @@ end
 -- signature changes) and falls back to ImportFromNodeList with arity
 -- detection. Throws a clear internal error naming the PoB symbol that
 -- changed instead of a nil-index trace.
-local function restoreTreeFromIds(nodeIds)
+local function restoreTreeFromIds(nodeIds, extra)
 	local spec = build.spec
 	if type(spec) ~= "table" then
 		error("Tree restore failed: build.spec is unavailable (PoB Build module changed?)")
@@ -1811,9 +1870,10 @@ local function restoreTreeFromIds(nodeIds)
 		secondaryAscendClassId = spec.curSecondaryAscendClassId,
 		hashList = hashList,
 		-- PoB-PoE2: each listed node keeps its weapon set (its ImportFromNodeList
-		-- indexes this table for every node; PoB ignores the field).
-		weaponSets = gameCompat.weaponSetsOf(spec, hashList),
-		hashOverrides = shallowCopy(spec.hashOverrides),
+		-- indexes this table for every node; PoB ignores the field), or gets the
+		-- one `extra` names, as it gets `extra`'s attribute choices.
+		weaponSets = extra and extra.weaponSets or gameCompat.weaponSetsOf(spec, hashList),
+		hashOverrides = extra and extra.hashOverrides or shallowCopy(spec.hashOverrides),
 		masteryEffects = shallowCopy(spec.masterySelections),
 		treeVersion = spec.treeVersion,
 	}
@@ -2790,6 +2850,10 @@ local function describeTreeNode(node, includeStats)
 	if includeStats then
 		desc.stats = copyStats(node.sd)
 	end
+	-- PoB-PoE2: an allocated node's weapon set and an attribute node's choice
+	-- (PoB has neither).
+	if node.alloc and (node.allocMode or 0) ~= 0 then desc.weaponSet = node.allocMode end
+	desc.attribute = gameCompat.attributeOf(node)
 	return desc
 end
 
@@ -2950,15 +3014,19 @@ end
 -- current: rebuilding the cluster jewel graphs (allocating or deallocating a
 -- socket holding a cluster jewel) drops subgraph nodes from spec.nodes and
 -- replaces their objects. `pointCost` follows PassiveSpec:CountAllocNodes:
--- class starts and ascendancy choice options cost nothing.
+-- class starts, ascendancy choice options and free nodes (PoB-PoE2's
+-- isFreeAllocate ascendancy notables) cost nothing. PoB-PoE2 also reports an
+-- allocated node's weapon set and an attribute node's choice.
 function nodeBatch.describe(node)
 	local cost = "passive"
-	if node.type == "ClassStart" or node.type == "AscendClassStart" then
+	if node.type == "ClassStart" or node.type == "AscendClassStart" or node.isFreeAllocate ~= nil then
 		cost = "none"
 	elseif node.ascendancyName then
 		cost = node.isMultipleChoiceOption and "none" or "ascendancy"
 	end
-	return { id = node.id, name = node.dn, type = node.type, ascendancyName = node.ascendancyName, pointCost = cost }
+	return { id = node.id, name = node.dn, type = node.type, ascendancyName = node.ascendancyName, pointCost = cost,
+		weaponSet = node.alloc and (node.allocMode or 0) ~= 0 and node.allocMode or nil,
+		attribute = gameCompat.attributeOf(node) }
 end
 
 -- Descriptions of every allocated node, by id.
@@ -3338,7 +3406,10 @@ buildEdit.COMMANDS = { applyChanges = true, createSocketGroup = true, deleteSock
 -- crash replay lists them in nodeIds, in join order); each selection is set
 -- right before its node is allocated, those of allocated masteries first.
 -- `masteries` in the result: { id, name, effect, stats, previousEffect? } each.
-local function allocNodesBatch(nodeIds, strict, masteries)
+-- `treeOpts` (gameCompat.treeOptions; PoE2 only, nil otherwise): the weapon
+-- set and attribute choices, checked with the batch and applied around each
+-- PassiveSpec:AllocNode (gameCompat.allocNode / finishAllocations).
+local function allocNodesBatch(nodeIds, strict, masteries, treeOpts)
 	if strict then nodeBatch.record = { } end
 	masteries = masteries or { }
 	local nodes = batchNodes(nodeIds)
@@ -3382,6 +3453,7 @@ local function allocNodesBatch(nodeIds, strict, masteries)
 			choiceParent[parent] = node
 		end
 	end
+	gameCompat.checkAllocations(build.spec, nodes, treeOpts, not strict)
 	local before = nodeBatch.captureAllocated()
 	local order, listed = { }, { }
 	withTreeRollback(function()
@@ -3394,7 +3466,7 @@ local function allocNodesBatch(nodeIds, strict, masteries)
 			if not node then
 				userError("Node " .. nodeLabel(nodes[i]) .. " no longer exists after an earlier node of the batch rebuilt the cluster jewel graphs")
 			end
-			local path = node.path or { }
+			local path = gameCompat.allocPath(spec, node, treeOpts) or { }
 			if #(node.intuitiveLeapLikesAffecting or { }) > 0 then path = { node } end
 			for j = #path, 1, -1 do
 				local pathNode = path[j]
@@ -3404,10 +3476,11 @@ local function allocNodesBatch(nodeIds, strict, masteries)
 				end
 			end
 			if effectOf[id] then spec.masterySelections[id] = effectOf[id] end
-			spec:AllocNode(node)
+			gameCompat.allocNode(spec, node, treeOpts)
 		end
 		-- Allocated masteries whose effect changed get it from the rebuild.
 		if #masteries > 0 then spec:BuildAllDependsAndPaths() end
+		gameCompat.finishAllocations(spec, treeOpts, before)
 		for i, id in ipairs(nodeIds) do
 			if not spec.allocNodes[id] then
 				userError("Node " .. nodeLabel(nodes[i]) .. " could not be allocated")
@@ -3436,6 +3509,7 @@ local function allocNodesBatch(nodeIds, strict, masteries)
 		result.masteries = { }
 		for i, m in ipairs(masteries) do result.masteries[i] = nodeBatch.describeMastery(m.id, previous[m.id]) end
 	end
+	gameCompat.allocReport(result, before, treeOpts)
 	build.buildFlag = true
 	nodeBatch.recordApplied(strict, result)
 	runCallback("OnFrame")
@@ -6082,7 +6156,8 @@ local DISPATCH = {
 			if strict and #masteries > 0 and #(cmd.nodeIds or { }) == 0 and nodeBatch.allNoop(masteries) then
 				return nodeBatch.unchanged(masteries)
 			end
-			return allocNodesBatch(cmd.nodeIds or { }, strict, masteries)
+			-- PoE2: `weaponSet`, `attribute`, `attributes` (and a crash replay's `exactTree`).
+			return allocNodesBatch(cmd.nodeIds or { }, strict, masteries, gameCompat.treeOptions(cmd))
 		end,
 		mutating = true,
 	},
@@ -6118,8 +6193,24 @@ local DISPATCH = {
 		end,
 	},
 	restoreTreeFromList = {
+		-- PoB-PoE2: `weaponSets` [[nodeId, set]] and `hashOverrides` [{ nodeId,
+		-- dn }] (attribute choices by name), as captureSpecState encodes them,
+		-- give the listed nodes their weapon sets and choices; each one left out
+		-- keeps the ones the nodes have now.
 		handler = function(cmd)
-			local missing = restoreTreeFromIds(cmd.nodeIds or { })
+			local extra = nil
+			if cmd.weaponSets ~= nil or cmd.hashOverrides ~= nil then
+				local names = { }
+				for _, o in ipairs(type(cmd.hashOverrides) == "table" and cmd.hashOverrides or { }) do
+					if type(o) == "table" and tonumber(o.nodeId) and type(o.dn) == "string" then names[tonumber(o.nodeId)] = o.dn end
+				end
+				-- Whichever is not given stays as it is now (restoreTreeFromIds falls back to the current one).
+				extra = {
+					weaponSets = cmd.weaponSets ~= nil and decodeIdPairs(cmd.weaponSets, "weaponSets") or nil,
+					hashOverrides = cmd.hashOverrides ~= nil and resolveOverrides(build.spec, names) or nil,
+				}
+			end
+			local missing = restoreTreeFromIds(cmd.nodeIds or { }, extra)
 			if #missing > 0 then
 				return { missingNodeIds = missing }
 			end
@@ -7991,6 +8082,7 @@ if GAME == "poe2" then
 	local source = debug.getinfo(1, "S").source
 	local bridgeDir = (source:sub(1, 1) == "@" and source:sub(2) or (arg and arg[0] or "")):match("^(.*)[/\\][^/\\]*$") or "."
 	dofile(bridgeDir .. "/poe2/overlay.lua")({
+		dir = bridgeDir .. "/poe2",
 		GAME = GAME,
 		gameCompat = gameCompat,
 		basics = gameCompat.basics,
@@ -8002,6 +8094,7 @@ if GAME == "poe2" then
 		userError = userError,
 		jsonNull = dkjson.null,
 		shallowCopy = shallowCopy,
+		nodeLabel = nodeLabel,
 	})
 end
 
@@ -8036,7 +8129,11 @@ local function dispatch(cmd)
 	end
 	local popupsBefore = currentPopups()
 	local ok, body = pcall(function()
-		local b = entry.handler(cmd)
+		local ran, b = pcall(entry.handler, cmd)
+		-- After every command, whatever its outcome (PoE2: unallocated attribute
+		-- nodes lose a stale choice; a no-op on PoE1).
+		if expectBuild and build and build.spec then gameCompat.afterCommand() end
+		if not ran then error(b, 0) end
 		if TEST_CHANGE_COMMANDS[cmd.cmd] then testChangeDone = true end
 		if entry.mutating then
 			b.stats = getStats()
