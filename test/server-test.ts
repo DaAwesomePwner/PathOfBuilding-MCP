@@ -3,7 +3,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { TOOL_ANNOTATIONS } from '../src/tool-registry.js';
+import { TOOL_GAME_TAGS } from '../src/game.js';
+import { BUILD_CHANGING_TOOLS, NOT_BUILD_CHANGING, TOOL_ANNOTATIONS, TOOL_GAMES } from '../src/tool-registry.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -182,6 +183,36 @@ async function main(): Promise<void> {
     assert(annotated.get('undo_last_change')?.readOnlyHint === false && annotated.get('undo_last_change')?.destructiveHint === true,
       'undo_last_change should be destructive');
     log(`PASS: ${names.length} tools annotated`);
+
+    log('Test 8b: game tags and the game argument');
+    assert(
+      JSON.stringify(names) === JSON.stringify(Object.keys(TOOL_GAMES).sort()),
+      `registered tools and TOOL_GAMES differ: ${names.filter((n) => !(n in TOOL_GAMES))} / ${Object.keys(TOOL_GAMES).filter((n) => !names.includes(n))}`,
+    );
+    // Tools without an engine (and without a game argument of their own).
+    const noGameArg = new Set(['list_scenarios', 'list_samples', 'remove_sample_builds']);
+    for (const t of tools.tools) {
+      const tag = TOOL_GAME_TAGS[TOOL_GAMES[t.name]];
+      assert(t.description?.startsWith(`${tag} `), `${t.name}: description does not start with ${tag}`);
+      const game = (t.inputSchema.properties as Record<string, { enum?: string[] }> | undefined)?.game;
+      if (noGameArg.has(t.name)) assert(game === undefined, `${t.name}: unexpected game argument`);
+      else {
+        assert(JSON.stringify(game?.enum) === JSON.stringify(['poe1', 'poe2']), `${t.name}: missing the game argument`);
+        assert(!(t.inputSchema.required ?? []).includes('game'), `${t.name}: game must be optional`);
+      }
+    }
+    log(`PASS: ${names.length} tools tagged`);
+
+    log('Test 8c: every tool that may write is classified as build-changing or not');
+    for (const name of names) {
+      const changes = BUILD_CHANGING_TOOLS.has(name);
+      const other = NOT_BUILD_CHANGING.has(name);
+      if (annotated.get(name)?.readOnlyHint === true) assert(!changes && !other, `${name} is read-only but classified as writing`);
+      else assert(changes !== other, `${name}: list it in exactly one of BUILD_CHANGING_TOOLS / NOT_BUILD_CHANGING`);
+    }
+    for (const n of [...BUILD_CHANGING_TOOLS, ...NOT_BUILD_CHANGING]) assert(names.includes(n), `${n} is classified but not registered`);
+    for (const n of ['add_sample_builds', 'snapshot_and_compare']) assert(!BUILD_CHANGING_TOOLS.has(n), `${n} does not change the build`);
+    log(`PASS: ${BUILD_CHANGING_TOOLS.size} build-changing tools`);
 
     log('Test 9: compact JSON output');
     const statsText = extractText(await client.callTool({ name: 'get_stats', arguments: {} }));

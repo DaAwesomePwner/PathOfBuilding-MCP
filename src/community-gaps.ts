@@ -376,7 +376,7 @@ export async function communityGapReport(
 // Registration
 // ---------------------------------------------------------------------------
 
-export function registerCommunityGaps(tools: ToolRegistrar, engine: EngineManager, store: SampleStore = new SampleStore()): void {
+export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore = new SampleStore()): void {
   tools.engine<CommunityGapArgs>(
     'community_gap_report',
     {
@@ -423,6 +423,6 @@ export function registerCommunityGaps(tools: ToolRegistrar, engine: EngineManage
         maxPerCategory: z.number().int().min(1).max(MAX_PER_CATEGORY).optional().describe(`Rows per category (default ${DEFAULT_MAX_PER_CATEGORY}).`),
       },
     },
-    (args, session) => communityGapReport(engine, store, session, args),
+    (args, session, { engine }) => communityGapReport(engine, store, session, args),
   );
 }

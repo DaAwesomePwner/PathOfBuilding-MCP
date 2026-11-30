@@ -27,9 +27,9 @@ import { registerItemDataTools } from './item-data.js';
 import { registerTreePlanTools } from './tree-plan.js';
 import type { ProbeMasteryChoice } from './probe.js';
 import { createPathPrompt, registerEngineTools } from './engine-tools.js';
-import { EngineManager } from './engine-manager.js';
+import { EngineRegistry } from './engine-registry.js';
+import { routeLoadBuild } from './build-source.js';
 import type { BuildInfo, Stats } from './lua-bridge.js';
-import { startTimer } from './timing.js';
 import { registerTradeTools } from './trade-search.js';
 import { registerStatWeights } from './stat-weights.js';
 import { createToolRegistrar } from './tool-registry.js';
@@ -128,32 +128,35 @@ function keyStats(stats: Stats): Record<KeyStatKey, number> {
 // Server wiring
 // ---------------------------------------------------------------------------
 
-// The engine (LuaJIT + PoB) is resolved and booted lazily/in the background so
-// the MCP transport always comes up — even when PoB or LuaJIT cannot be found.
-const engine = new EngineManager();
+// The engines (LuaJIT + PoB, one per game) are resolved and booted lazily / in
+// the background so the MCP transport always comes up — even when PoB or LuaJIT
+// cannot be found.
+const engines = new EngineRegistry();
 
 const server = new McpServer({
   name: 'pob-mcp',
   version: '0.1.0',
 });
 
-const tools = createToolRegistrar(server, engine);
+const tools = createToolRegistrar(server, engines);
 
-registerEngineTools(tools, engine);
+registerEngineTools(tools, engines);
 registerTradeTools(tools);
 registerStatWeights(tools);
 registerEvaluateChanges(tools);
 registerItemDataTools(tools);
 registerTreePlanTools(tools);
-registerCompareBuilds(tools, engine);
-registerCommunitySamples(tools, engine);
-registerCommunityGaps(tools, engine);
+registerCompareBuilds(tools);
+// list_samples (a plain tool) reads PoE1's engine version: samples are PoE1 only for now.
+registerCommunitySamples(tools, engines.get('poe1'));
+registerCommunityGaps(tools);
 
 tools.engine<{ source: string }>(
   'load_build',
   {
     description:
-      'Load a Path of Building character build. Accepts a PoB build code (base64), a pastebin.com URL, a pobb.in URL, or raw XML. Must be called before any other tool.',
+      'Load a Path of Building character build. Accepts a PoB build code (base64), a pastebin.com URL, a pobb.in URL, or raw XML. Must be called before any other tool. ' +
+      "The game comes from the build (a Path of Exile 2 build loads into the PoE2 engine) and becomes the active game; the reply carries `game`. A `game` argument that disagrees with the build is refused.",
     inputSchema: {
       source: z
         .string()
@@ -164,22 +167,19 @@ tools.engine<{ source: string }>(
     },
   },
   async ({ source }, session) => {
-    const stop = startTimer('tool.load_build');
-    try {
-      const cleaned = validateBuildSource(source);
-      const info = await session.loadBuild(cleaned);
-      return {
-        status: 'loaded',
-        class: info.class,
-        ascendancy: info.ascendancy,
-        level: info.level,
-        mainSkill: info.mainSkill,
-        ...(info.engineRestart ? { engineRestart: info.engineRestart } : {}),
-      };
-    } finally {
-      stop();
-    }
+    // Already validated, downloaded and decoded by routeLoadBuild (before the gate).
+    const info = await session.loadBuild(source);
+    return {
+      status: 'loaded',
+      class: info.class,
+      ascendancy: info.ascendancy,
+      level: info.level,
+      mainSkill: info.mainSkill,
+      ...(info.engineRestart ? { engineRestart: info.engineRestart } : {}),
+    };
   },
+  // The timing covers the whole call: the download / decode in route, then the load.
+  { route: routeLoadBuild, timing: 'tool.load_build' },
 );
 
 tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: string; level?: number; treeVersion?: string }>(
@@ -190,7 +190,8 @@ tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: st
       'It REPLACES the loaded build exactly as load_build does: undo history and stat snapshots are cleared, and reset_build returns to this blank build. ' +
       'Build it up with allocate_nodes / plan_passive_points (passives), create_socket_group (skills), build_item + swap_item (gear) and set_config, then export_build. ' +
       'The level defaults to 1, as in PoB, and is in manual mode (pass the level you plan for, e.g. 90 for an endgame build, or change it later with set_character_level). ' +
-      'Unknown class, ascendancy, bloodline or tree names are refused without changing the loaded build, with the choices listed (names ignore case).',
+      'Unknown class, ascendancy, bloodline or tree names are refused without changing the loaded build, with the choices listed (names ignore case). ' +
+      "It runs on `game`'s engine (default: the active game), which becomes the active game; the reply carries `game`.",
     inputSchema: {
       className: z.string().min(1).max(30).optional().describe('Class, e.g. "Witch" (may be left out when an ascendancy is given).'),
       ascendancy: z.string().min(1).max(60).optional().describe('Ascendancy, e.g. "Elementalist" (default none).'),
@@ -1109,7 +1110,8 @@ tools.engine<{ format?: 'summary' | 'xml' | 'code' }>(
   'export_build',
   {
     description:
-      'Export the current build state. Format "summary" returns a human-readable stat summary (default), "xml" returns raw PoB XML, and "code" returns a base64-deflated PoB import code.',
+      'Export the current build state. Format "summary" returns a human-readable stat summary (default), "xml" returns raw PoB XML, and "code" returns a base64-deflated PoB import code. ' +
+      'The first content part is the summary / XML / code; a second part carries {"game": ...}.',
     inputSchema: {
       format: z.enum(['summary', 'xml', 'code']).optional().describe('Export format. Defaults to "summary".'),
     },
@@ -1162,7 +1164,8 @@ tools.engine<Record<string, never>>(
   'reset_build',
   {
     description:
-      'Reset the build to its original state (as it was when first loaded, or as new_build created it). All session mutations (item swaps, tree changes, gem swaps, config changes) are reverted.',
+      'Reset the build to its original state (as it was when first loaded, or as new_build created it). All session mutations (item swaps, tree changes, gem swaps, config changes) are reverted. ' +
+      "It runs on `game`'s engine (default: the active game), which becomes the active game; the reply carries `game`.",
     inputSchema: {},
   },
   async (_args, session) => {
@@ -1187,21 +1190,22 @@ async function main(): Promise<void> {
   // (with configure_pob_path / get_engine_info), even when PoB or LuaJIT can't
   // be found. Engine-backed tools await the background boot via
   // engine.ensureReady(), so no tool call can race the end-of-init replay.
+  // Only PoE1 pre-warms; the PoE2 engine boots on the first call for PoE2.
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  engine.setPathPrompt(createPathPrompt(server, engine));
-  setImmediate(() => engine.init());
+  engines.setPathPrompts((game) => createPathPrompt(server, engines, game));
+  setImmediate(() => engines.init());
 
   let shuttingDown = false;
   const shutdown = async (reason: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
-      await Promise.race([engine.shutdown(), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+      await Promise.race([engines.shutdown(), new Promise((resolve) => setTimeout(resolve, 5_000))]);
     } catch {
       // fall through to the hard kill
     }
-    engine.killProcess();
+    engines.killProcess();
     process.exit(reason === 'error' ? 1 : 0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
@@ -1217,6 +1221,6 @@ async function main(): Promise<void> {
 main().catch((error: unknown) => {
   // eslint-disable-next-line no-console
   console.error('pob-mcp failed to start:', error);
-  engine.killProcess();
+  engines.killProcess();
   process.exit(1);
 });

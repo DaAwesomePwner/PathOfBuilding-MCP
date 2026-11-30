@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { Game, GAME_INFO } from './game.js';
 import type { ResolvedPaths } from './paths.js';
 import type { InstallFingerprint } from './pob-install.js';
 
@@ -11,12 +12,23 @@ export const ASK_USER =
   'expanded and network paths are refused (add luajitPath, the full path of luajit.exe, if LuaJIT is not on ' +
   'PATH; the Windows PoB installer does not include luajit.exe).';
 
-export function unconfigured(resolveError: string | null, extra?: string): string {
+export const ASK_USER_POE2 =
+  'Ask the user for their Path of Building Community (PoE2) install folder (the folder containing ' +
+  'Launch.lua — on Windows usually C:\\Users\\<name>\\AppData\\Roaming\\Path of Building Community (PoE2)), then call ' +
+  "configure_pob_path with { pobPath, game: 'poe2' } as a full local path — environment variables like %APPDATA% are not " +
+  'expanded and network paths are refused (add luajitPath, the full path of luajit.exe, if LuaJIT is not on ' +
+  'PATH; the Windows PoB installer does not include luajit.exe).';
+
+export const askUser = (game: Game = 'poe1'): string => (game === 'poe2' ? ASK_USER_POE2 : ASK_USER);
+
+export function unconfigured(resolveError: string | null, extra?: string, game: Game = 'poe1'): string {
   return [
-    'Path of Building is not configured yet, so this tool cannot run.',
+    game === 'poe2'
+      ? 'Path of Building for Path of Exile 2 is not configured yet, so this tool cannot run on the PoE2 engine.'
+      : 'Path of Building is not configured yet, so this tool cannot run.',
     extra ? `\n${extra}` : '',
     resolveError ? `\n${resolveError}` : '',
-    `\n${ASK_USER}`,
+    `\n${askUser(game)}`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -45,13 +57,15 @@ export function stale(start: InstallFingerprint, current: InstallFingerprint, po
   );
 }
 
-export function bootFailed(paths: ResolvedPaths, error: string): string {
+export function bootFailed(paths: ResolvedPaths, error: string, game: Game = 'poe1'): string {
+  const which = game === 'poe2' ? ' for Path of Exile 2' : '';
+  const withGame = game === 'poe2' ? " with game: 'poe2'" : '';
   return (
-    `The Path of Building engine failed to start.\n` +
+    `The Path of Building engine${which} failed to start.\n` +
     `  PoB:    ${paths.pobPath}\n  LuaJIT: ${paths.luajitPath}\n` +
     `Error: ${error}\n\n` +
     `If either path is wrong, ask the user for the correct folder / luajit binary and call ` +
-    `configure_pob_path. If PoB was just updated, call reload_engine.`
+    `configure_pob_path${withGame}. If PoB was just updated, call reload_engine${withGame}.`
   );
 }
 
@@ -163,9 +177,10 @@ export function engineRestarted(n: RestartNotice): string {
     .join(' ');
 }
 
-export function envOverride(pobEnv: string): string {
+export function envOverride(pobEnv: string, game: Game = 'poe1'): string {
+  const envVar = GAME_INFO[game].envVar;
   return (
-    `POB_PATH is set in the server environment (${pobEnv}). It takes precedence over the saved ` +
+    `${envVar} is set in the server environment (${pobEnv}). It takes precedence over the saved ` +
     `config on the next server start — remove it from your MCP client config to use the saved path.`
   );
 }

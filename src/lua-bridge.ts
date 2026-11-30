@@ -2,6 +2,7 @@ import { ChildProcess, spawn } from 'child_process';
 import path from 'path';
 import { decodeBuildCode, fetchBuildFromURL } from './build-source.js';
 import { circuitOpen, engineDown, loadAfterRestart, MAX_CRASHES } from './engine-messages.js';
+import { Game, GAME_INFO } from './game.js';
 import { ResolvedPaths } from './paths.js';
 import { inspectPoBInstall } from './pob-install.js';
 import { startTimer } from './timing.js';
@@ -41,6 +42,12 @@ export interface RespawnReport {
 export interface LuaBridgeOptions {
   /** Strike count carried over from a previous bridge for the same paths (CrashLedger). */
   initialCrashCount?: number;
+  /**
+   * The game this engine is for (default PoE1). The bridge's ready line
+   * reports the game it detected from PoB (`game`; absent = PoE1, an older
+   * bridge); a different game is a failed startup.
+   */
+  game?: Game;
   /**
    * Test-only fault names for lua/bridge.lua (POB_MCP_TEST_FAULTS). Only this
    * option sets it for the LuaJIT child; the server's own environment value is
@@ -107,7 +114,7 @@ function waitForExit(proc: ChildProcess, ms: number): Promise<void> {
  * accept keeps the install root (the engine will not boot from it anyway).
  */
 export function bridgeWorkingDir(pobPath: string): string {
-  const inspected = inspectPoBInstall(pobPath);
+  const inspected = inspectPoBInstall(pobPath, 'any');
   return inspected.ok && inspected.info.layout === 'source' ? path.join(pobPath, 'src') : pobPath;
 }
 
@@ -153,6 +160,7 @@ export class LuaBridge {
   /** Process handle captured by dispose(), so forceKill() still reaches it after references are cleared. */
   private retiredProcess: ChildProcess | null = null;
   private testFaults: string | undefined;
+  private readonly game: Game;
   /** Processes that reached "ready". A start after the first is a respawn. */
   private spawnCount = 0;
   private respawnReport: RespawnReport | null = null;
@@ -170,6 +178,12 @@ export class LuaBridge {
     // breaker can't be reset by swapping bridge instances.
     this.crashCount = options.initialCrashCount ?? 0;
     this.testFaults = options.testFaults;
+    this.game = options.game ?? 'poe1';
+  }
+
+  /** The game this engine is for. */
+  getGame(): Game {
+    return this.game;
   }
 
   async start(): Promise<void> {
@@ -616,9 +630,19 @@ export class LuaBridge {
       this.readyResolve = null;
       clearTimeout(ready.timeout);
       try {
-        const result = JSON.parse(line) as { ok?: boolean; ready?: boolean; error?: string };
+        const result = JSON.parse(line) as { ok?: boolean; ready?: boolean; error?: string; game?: unknown };
+        const reported = result.game === undefined ? 'poe1' : result.game;
         if (result.error) {
           ready.reject(new Error(result.error));
+        } else if (result.ok && result.ready && reported !== this.game) {
+          // The install check before spawning and the bridge's own detection
+          // disagree: a failed startup (killed, a strike), never a usable engine.
+          ready.reject(
+            new Error(
+              `The Lua bridge reports ${typeof reported === 'string' && Object.prototype.hasOwnProperty.call(GAME_INFO, reported) ? GAME_INFO[reported as Game].label : JSON.stringify(reported)} ` +
+                `but this engine is for ${GAME_INFO[this.game].label} (${this.pobPath}): the install's game and the bridge's detection disagree.`,
+            ),
+          );
         } else if (result.ok && result.ready) {
           ready.resolve();
         } else {

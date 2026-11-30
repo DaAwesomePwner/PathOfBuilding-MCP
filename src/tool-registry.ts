@@ -1,8 +1,11 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import type { EngineManager } from './engine-manager.js';
+import type { EngineRegistry } from './engine-registry.js';
+import { Game, GAME_INFO, TOOL_GAME_TAGS, ToolGames, toolSupports } from './game.js';
+import { startTimer } from './timing.js';
 import { UserError } from './validation.js';
 
 type TextContent = { type: 'text'; text: string };
@@ -108,6 +111,143 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
   search_trade_mods: READ_ONLY,
 };
 
+
+/**
+ * The games each tool supports, by name; the registrar prefixes its
+ * description with the tag (`[PoE1+PoE2]`, `[PoE1 only]`, `[PoE2 only]`).
+ * server-test checks that every tool has an entry. A tool stays `poe1`
+ * until its PoE2 path is implemented and tested.
+ */
+export const TOOL_GAMES: Record<string, ToolGames> = {
+  // Engine lifecycle and static data (plain tools)
+  configure_pob_path: 'both',
+  reload_engine: 'both',
+  get_engine_info: 'both',
+  list_scenarios: 'both',
+  // Build lifecycle
+  load_build: 'both',
+  reset_build: 'both',
+  new_build: 'both',
+  undo_last_change: 'both',
+  export_build: 'both',
+  get_stats: 'both',
+  // Everything else: PoE1 until its PoE2 phase lands
+  swap_item: 'poe1',
+  unequip_item: 'poe1',
+  set_config: 'poe1',
+  convert_tree_to_latest: 'poe1',
+  allocate_nodes: 'poe1',
+  deallocate_nodes: 'poe1',
+  apply_changes: 'poe1',
+  create_socket_group: 'poe1',
+  delete_socket_group: 'poe1',
+  set_main_skill: 'poe1',
+  set_character_level: 'poe1',
+  set_ascendancy: 'poe1',
+  set_flask_active: 'poe1',
+  snapshot_and_compare: 'poe1',
+  get_skill_breakdown: 'poe1',
+  list_equipped_items: 'poe1',
+  list_valid_slots: 'poe1',
+  get_item_in_slot: 'poe1',
+  get_passive_tree: 'poe1',
+  list_skill_groups: 'poe1',
+  lookup_gem: 'poe1',
+  list_available_supports: 'poe1',
+  get_config: 'poe1',
+  diagnose_build: 'poe1',
+  evaluate_changes: 'poe1',
+  compare_items: 'poe1',
+  simulate_passive_change: 'poe1',
+  find_best_next_nodes: 'poe1',
+  find_worst_allocated_nodes: 'poe1',
+  plan_passive_points: 'poe1',
+  plan_respec: 'poe1',
+  evaluate_keystone: 'poe1',
+  swap_gem: 'poe1',
+  compare_supports: 'poe1',
+  evaluate_gem_levels: 'poe1',
+  find_optimal_links: 'poe1',
+  simulate_scenario: 'poe1',
+  compare_scenarios: 'poe1',
+  toggle_buffs: 'poe1',
+  suggest_upgrades: 'poe1',
+  stat_weights: 'poe1',
+  compare_builds: 'poe1',
+  add_sample_builds: 'poe1',
+  list_samples: 'poe1',
+  remove_sample_builds: 'poe1',
+  community_gap_report: 'poe1',
+  search_items: 'poe1',
+  get_item_text: 'poe1',
+  list_item_mods: 'poe1',
+  build_item: 'poe1',
+  generate_trade_search: 'poe1',
+  search_trade_mods: 'poe1',
+};
+
+/**
+ * Tools that change a build: given an explicit `game` they make it the active
+ * game at call entry, and their replies carry `game`. Every tool without
+ * readOnlyHint is either here or in NOT_BUILD_CHANGING (server-test checks).
+ */
+export const BUILD_CHANGING_TOOLS: ReadonlySet<string> = new Set([
+  'load_build',
+  'reset_build',
+  'new_build',
+  'undo_last_change',
+  'swap_item',
+  'unequip_item',
+  'set_config',
+  'convert_tree_to_latest',
+  'allocate_nodes',
+  'deallocate_nodes',
+  'apply_changes',
+  'create_socket_group',
+  'delete_socket_group',
+  'set_main_skill',
+  'set_character_level',
+  'set_ascendancy',
+  'set_flask_active',
+]);
+
+/** Tools without readOnlyHint that change no build (engine, sample files, stat snapshots). */
+export const NOT_BUILD_CHANGING: ReadonlySet<string> = new Set([
+  'configure_pob_path',
+  'reload_engine',
+  'snapshot_and_compare',
+  'add_sample_builds',
+  'remove_sample_builds',
+]);
+
+/** Engine tools whose reply always carries `game`, besides the build-changing ones. */
+const REPLY_CARRIES_GAME = new Set(['export_build']);
+/** Tools that make their game the active game when they succeed (load_build's game comes from the build). */
+const SETS_ACTIVE_ON_SUCCESS = new Set(['load_build', 'new_build', 'reset_build']);
+
+/** The optional `game` argument the registrar adds to every engine tool. */
+export const gameArgument = z
+  .enum(['poe1', 'poe2'])
+  .optional()
+  .describe(
+    "Which game's engine; default: the active game (set by load_build / new_build / reset_build, and by build-changing calls given an explicit game), else PoE1.",
+  );
+
+/** True when the tool changes a build: an explicit `game` on it makes that game active. */
+export function changesBuild(name: string): boolean {
+  return BUILD_CHANGING_TOOLS.has(name);
+}
+
+/** Refusal of a game-only tool for a game it does not support. */
+export function gameRefusal(name: string, games: Game, game: Game, explicit: boolean): UserError {
+  const tag = GAME_INFO[games].short;
+  return new UserError(
+    explicit
+      ? `${name} is ${tag} only, so it cannot run with game: '${game}' — pass game: '${games}' to use the ${tag} engine's build.`
+      : `${name} is ${tag} only; the active build is ${GAME_INFO[game].short} — pass game: '${games}' to use the ${tag} engine's build.`,
+  );
+}
+
 export function errorResponse(error: unknown): ToolResponse & { isError: true } {
   if (error instanceof UserError) {
     return { content: [{ type: 'text', text: error.message }], isError: true };
@@ -127,23 +267,72 @@ export function errorResponse(error: unknown): ToolResponse & { isError: true } 
 }
 
 /**
- * If the handler returns a content-array response (e.g. multi-part text from
- * diagnose_build), pass it through unchanged. Check for an array `content`
- * rather than key presence so a domain object with a string `content` field
- * isn't misrouted as a multi-part response.
+ * A content-array response (e.g. export_build's text) passes through
+ * unchanged. Check for an array `content` rather than key presence so a
+ * domain object with a string `content` field isn't misrouted as a
+ * multi-part response.
  */
+function isContentResponse(result: unknown): result is ToolResponse {
+  return !!result && typeof result === 'object' && Array.isArray((result as Record<string, unknown>).content);
+}
+
 function toResponse(result: unknown): ToolResponse {
-  if (result && typeof result === 'object' && Array.isArray((result as Record<string, unknown>).content)) {
-    return result as ToolResponse;
+  return isContentResponse(result) ? result : textResponse(result);
+}
+
+/**
+ * `game` added to a reply: a field of an object reply, or a last text part
+ * `{"game":...}` of a content-array reply (export_build's XML / code stays
+ * the first part, unchanged).
+ */
+function withGame(result: unknown, game: Game): unknown {
+  if (isContentResponse(result)) {
+    return { ...result, content: [...result.content, { type: 'text', text: JSON.stringify({ game }) }] };
   }
-  return textResponse(result);
+  if (result && typeof result === 'object' && !Array.isArray(result)) return { ...(result as object), game };
+  return result;
+}
+
+/** What an engine tool handler gets besides its arguments and the session. */
+export interface EngineCallContext {
+  /** The game this call runs on, resolved once at call entry. */
+  game: Game;
+  /** That game's engine manager (temporary engines, version). */
+  engine: EngineManager;
+}
+
+export interface EngineToolOptions<TArgs> {
+  /**
+   * Picks the call's game from its arguments before any gate or lock wait
+   * (load_build: the root element of the build it downloads / decodes), and
+   * may hand the handler rewritten arguments. `game` undefined: the usual
+   * rule (explicit, else active, else PoE1).
+   */
+  route?: (args: TArgs, explicit: Game | undefined) => Promise<{ game?: Game; args: TArgs }>;
+  /** POB_TIMING label timing the whole call, `route` included. */
+  timing?: string;
 }
 
 export interface ToolRegistrar {
-  /** Engine-backed tool: runs inside the engine gate (engine swaps wait for it) with the live session. */
-  engine<TArgs>(name: string, schema: ToolSchema, handler: (args: TArgs, session: BuildSession) => Promise<unknown>): void;
+  /**
+   * Engine-backed tool: gets an optional `game` argument (stripped before the
+   * handler) and runs inside that game's engine gate (engine swaps wait for
+   * it) with its live session.
+   */
+  engine<TArgs>(
+    name: string,
+    schema: ToolSchema,
+    handler: (args: TArgs, session: BuildSession, ctx: EngineCallContext) => Promise<unknown>,
+    options?: EngineToolOptions<TArgs>,
+  ): void;
   /** Tool that must work without a running engine (configuration, info, static data). */
   plain<TArgs>(name: string, schema: ToolSchema, handler: (args: TArgs) => Promise<unknown>): void;
+}
+
+/** The description with the tool's game tag in front. */
+function tagged(name: string, schema: ToolSchema): ToolSchema {
+  const games = TOOL_GAMES[name];
+  return games ? { ...schema, description: `${TOOL_GAME_TAGS[games]} ${schema.description}` } : schema;
 }
 
 /**
@@ -151,10 +340,11 @@ export interface ToolRegistrar {
  * (surfaced verbatim, includes EngineNotReadyError) or any other Error
  * (wrapped as Internal error).
  */
-export function createToolRegistrar(server: McpServer, engine: EngineManager): ToolRegistrar {
+export function createToolRegistrar(server: McpServer, engines: EngineRegistry): ToolRegistrar {
   const register = (name: string, schema: ToolSchema, run: (args: unknown) => Promise<unknown>) => {
     const annotations = TOOL_ANNOTATIONS[name];
-    server.registerTool(name, annotations ? { ...schema, annotations } : schema, async (args: unknown) => {
+    const full = tagged(name, schema);
+    server.registerTool(name, annotations ? { ...full, annotations } : full, async (args: unknown) => {
       try {
         return toResponse(await run(args));
       } catch (error) {
@@ -162,9 +352,42 @@ export function createToolRegistrar(server: McpServer, engine: EngineManager): T
       }
     });
   };
+
+  const runEngine = async <TArgs>(
+    name: string,
+    rawArgs: unknown,
+    handler: (args: TArgs, session: BuildSession, ctx: EngineCallContext) => Promise<unknown>,
+    options: EngineToolOptions<TArgs> | undefined,
+  ): Promise<unknown> => {
+    const { game: explicit, ...rest } = (rawArgs ?? {}) as { game?: Game } & Record<string, unknown>;
+    let args = rest as TArgs;
+    let routed: Game | undefined;
+    if (options?.route) ({ game: routed, args } = await options.route(args, explicit));
+    // Resolved once, here, before any gate or lock wait; it never changes during the call.
+    const game = routed ?? engines.resolveGame(explicit);
+    const games = TOOL_GAMES[name] ?? 'poe1';
+    if (!toolSupports(games, game)) throw gameRefusal(name, games as Game, game, explicit !== undefined);
+    // Accepted: a build-changing call given an explicit game makes it the active game, whatever the outcome.
+    if (explicit !== undefined && changesBuild(name)) engines.setActive(game);
+    const engine = engines.get(game);
+    const result = await engine.run((session) => handler(args, session, { game, engine }));
+    if (SETS_ACTIVE_ON_SUCCESS.has(name)) engines.setActive(game);
+    return REPLY_CARRIES_GAME.has(name) || changesBuild(name) ? withGame(result, game) : result;
+  };
+
   return {
-    engine: (name, schema, handler) =>
-      register(name, schema, (args) => engine.run((session) => handler(args as never, session))),
+    engine: (name, schema, handler, options) => {
+      if ('game' in schema.inputSchema) throw new Error(`${name}: engine tools get their \`game\` argument from the registrar`);
+      const withArg: ToolSchema = { ...schema, inputSchema: { ...schema.inputSchema, game: gameArgument } };
+      register(name, withArg, async (args) => {
+        const stop = options?.timing ? startTimer(options.timing) : null;
+        try {
+          return await runEngine(name, args, handler, options);
+        } finally {
+          stop?.();
+        }
+      });
+    },
     plain: (name, schema, handler) => register(name, schema, (args) => handler(args as never)),
   };
 }

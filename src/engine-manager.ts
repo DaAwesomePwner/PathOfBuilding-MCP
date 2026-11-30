@@ -1,8 +1,9 @@
 import { AsyncMutex, BuildSession } from './build-session.js';
-import { configFilePath, loadConfig, saveConfig, SavedConfig } from './config-store.js';
+import { configFilePath, loadConfig, saveGameConfig } from './config-store.js';
 import { CrashLedger } from './crash-ledger.js';
 import { EngineGate } from './engine-gate.js';
 import * as msg from './engine-messages.js';
+import { Game, GAME_INFO } from './game.js';
 import { BuildInfo, encodeBuildCode, LuaBridge } from './lua-bridge.js';
 import {
   bridgeLuaPath,
@@ -40,7 +41,7 @@ export type EngineStatus = 'unconfigured' | 'stopped' | 'starting' | 'ready' | '
 /** Asks the user for a path (MCP elicitation). */
 export type PathPrompt = () => Promise<{ configured: boolean; message?: string }>;
 
-export type BridgeFactory = (paths: ResolvedPaths, opts: { initialCrashCount: number }) => LuaBridge;
+export type BridgeFactory = (paths: ResolvedPaths, opts: { initialCrashCount: number; game: Game }) => LuaBridge;
 
 /** Per-command timeout of a temporary engine (boot, build load and each read). */
 export const TEMPORARY_ENGINE_TIMEOUT_MS = 60_000;
@@ -52,9 +53,16 @@ export interface TemporaryEngineOptions {
   testFaults?: string;
 }
 
-export type TemporaryBridgeFactory = (paths: ResolvedPaths, opts: { timeoutMs: number; testFaults?: string }) => LuaBridge;
+export type TemporaryBridgeFactory = (
+  paths: ResolvedPaths,
+  opts: { timeoutMs: number; testFaults?: string; game: Game },
+) => LuaBridge;
 
 export interface EngineManagerOptions {
+  /** The game this manager's engines are for (default PoE1): its install, saved config entry and texts. */
+  game?: Game;
+  /** Crash ledger shared by every manager of the server (default: a new one). */
+  ledger?: CrashLedger;
   env?: NodeJS.ProcessEnv;
   bridgeFactory?: BridgeFactory;
   /** Builds the bridge of a temporary engine (withTemporaryEngine); tests inject it. */
@@ -83,12 +91,13 @@ export interface ReloadResult extends CarryResult {
 }
 
 export class EngineManager {
+  readonly game: Game;
   private readonly env: NodeJS.ProcessEnv;
   private readonly bridgeFactory: BridgeFactory;
   private readonly log: (line: string) => void;
   private readonly resolveOptions: Partial<ResolveOptions>;
   private readonly gate = new EngineGate();
-  private readonly ledger = new CrashLedger();
+  private readonly ledger: CrashLedger;
   private readonly retiring = new Set<LuaBridge>();
   private readonly temporaryBridgeFactory: TemporaryBridgeFactory;
   /** Temporary engines (compare_builds) run one at a time. */
@@ -115,15 +124,21 @@ export class EngineManager {
   private prompted = false;
   private promptMessage: string | undefined;
   private initDone = false;
+  /** resolvePaths resolved the paths (or found none); never set while configure_pob_path held the gate or set them. */
+  private resolveDone = false;
+  private unconfiguredNote: (() => string | undefined) | null = null;
   /** Saved luajitPath values already reported as invalid (warn once each). */
   private readonly warnedSavedLuajit = new Set<string>();
   private shuttingDown = false;
 
   constructor(opts: EngineManagerOptions = {}) {
+    this.game = opts.game ?? 'poe1';
+    this.ledger = opts.ledger ?? new CrashLedger();
     this.env = opts.env ?? process.env;
     this.bridgeFactory = opts.bridgeFactory ?? ((p, o) => new LuaBridge(p, 60_000, o));
     this.temporaryBridgeFactory =
-      opts.temporaryBridgeFactory ?? ((p, o) => new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults }));
+      opts.temporaryBridgeFactory ??
+      ((p, o) => new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game }));
     this.log = opts.log ?? ((line) => process.stderr.write(`pob-mcp-server: ${line}\n`));
     this.resolveOptions = opts.resolveOptions ?? {};
   }
@@ -132,13 +147,53 @@ export class EngineManager {
     this.pathPrompt = prompt;
   }
 
-  /** Resolve paths (env → saved config → auto-detect) and boot in the background. Never throws. */
+  /**
+   * Resolve paths (env → saved config → auto-detect) and boot in the
+   * background. Never throws. The server calls it for PoE1 right after
+   * connect; the PoE2 manager runs it on the first call for PoE2.
+   */
   init(): void {
     if (this.initDone) return;
     this.initDone = true;
-    if (this.paths || this.gate.busy) return; // configure_pob_path already ran
+    this.resolvePaths();
+    // Not when configure_pob_path already booted (or is booting) an engine.
+    if (this.paths && !this.startFingerprint && !this.booting && !this.gate.busy) {
+      void this.boot().catch(() => undefined); // failure recorded in bootError
+    }
+  }
+
+  /**
+   * Whether this game's paths resolve (env, saved config or auto-detect, or
+   * configure_pob_path). Resolves them once if needed; never starts anything.
+   */
+  isConfigured(): boolean {
+    this.resolvePaths();
+    return this.paths !== null;
+  }
+
+  /** Text added to this game's not-configured error (the registry names a configured other game). */
+  setUnconfiguredNote(note: (() => string | undefined) | null): void {
+    this.unconfiguredNote = note;
+  }
+
+  private unconfiguredText(extra?: string): string {
+    const note = this.unconfiguredNote?.();
+    return msg.unconfigured(this.resolveError, [extra, note].filter(Boolean).join('\n') || undefined, this.game);
+  }
+
+  /**
+   * Path resolution, once (configure_pob_path sets the paths itself). While
+   * configure_pob_path holds the gate, or after it set the paths, nothing is
+   * resolved and nothing is marked done, so after a failed configure the env
+   * var / saved config / auto-detect are still tried.
+   */
+  private resolvePaths(): void {
+    if (this.resolveDone) return;
+    if (this.paths || this.gate.busy) return; // configure_pob_path ran or is running
+    this.resolveDone = true;
     const saved = this.loadVettedConfig();
     const opts: ResolveOptions = {
+      game: this.game,
       env: this.env,
       savedPoBPath: saved.pobPath,
       savedLuaJITPath: saved.luajitPath,
@@ -147,21 +202,25 @@ export class EngineManager {
     let pobNote = '';
     try {
       const pob = resolvePoB(opts);
-      pobNote = `Found Path of Building ${pob.info.version ?? '(unknown version)'} at ${pob.info.dir}, but LuaJIT is missing.\n`;
+      pobNote = `Found Path of Building${this.forGame()} ${pob.info.version ?? '(unknown version)'} at ${pob.info.dir}, but LuaJIT is missing.\n`;
       const lj = resolveLuaJIT(pob.info.dir, opts);
       this.paths = {
         pobPath: pob.info.dir, luajitPath: lj.luajitPath, bridgeLua: bridgeLuaPath(),
         pobSource: pob.source, luajitSource: lj.source, pobInfo: pob.info,
       };
-      this.log(`using PoB at ${pob.info.dir} (${pob.source}), LuaJIT ${lj.luajitPath} (${lj.source})`);
-      void this.boot().catch(() => undefined); // failure recorded in bootError
+      this.log(`using PoB${this.forGame()} at ${pob.info.dir} (${pob.source}), LuaJIT ${lj.luajitPath} (${lj.source})`);
     } catch (e) {
       const known = e instanceof PoBInstallNotFoundError || e instanceof LuaJITNotFoundError;
       const text = e instanceof Error ? e.message : String(e);
       this.resolveError =
         (e instanceof LuaJITNotFoundError ? pobNote : '') + (known ? text : `Path discovery failed: ${text}`);
-      this.log(`not configured yet — engine tools will ask for the PoB folder.\n${this.resolveError}`);
+      this.log(`not configured yet${this.forGame()} — engine tools will ask for the PoB folder.\n${this.resolveError}`);
     }
+  }
+
+  /** " for Path of Exile 2" on the PoE2 manager, "" on PoE1 (whose texts stay as they were). */
+  private forGame(): string {
+    return this.game === 'poe1' ? '' : ` for ${GAME_INFO[this.game].label}`;
   }
 
   /**
@@ -169,8 +228,9 @@ export class EngineManager {
    * argument (it is executed). A failing value is ignored with a warning, so
    * resolution falls back to auto-detect.
    */
-  private loadVettedConfig(): SavedConfig {
-    const saved = loadConfig(this.env);
+  private loadVettedConfig(): { pobPath?: string; luajitPath?: string } {
+    const entry = loadConfig(this.env).games[this.game] ?? {};
+    const saved = { pobPath: entry.pobPath, luajitPath: entry.luajitPath };
     if (saved.luajitPath) {
       try {
         saved.luajitPath = validateLuajitArgument(saved.luajitPath, this.env);
@@ -190,7 +250,7 @@ export class EngineManager {
   private boot(): Promise<void> {
     if (this.booting) return this.booting;
     const paths = this.paths;
-    if (!paths) return Promise.reject(new EngineNotReadyError(msg.unconfigured(this.resolveError)));
+    if (!paths) return Promise.reject(new EngineNotReadyError(this.unconfiguredText()));
     if (this.shuttingDown) return Promise.reject(new EngineNotReadyError('The server is shutting down.'));
     const run = (async () => {
       if (detectUpdateState(paths.pobPath) === 'applying') {
@@ -198,7 +258,7 @@ export class EngineManager {
       }
       if (!this.bridge) {
         const inherited = this.ledger.initial(paths.pobPath, paths.luajitPath);
-        this.bridge = this.bridgeFactory(paths, { initialCrashCount: inherited.count });
+        this.bridge = this.bridgeFactory(paths, { initialCrashCount: inherited.count, game: this.game });
         this.bridgePaths = paths;
         this.bridgeBootFingerprint = inherited.fingerprint;
         this.session = new BuildSession(this.bridge);
@@ -212,7 +272,7 @@ export class EngineManager {
       this.startedAt = new Date().toISOString();
       this.bootError = null;
       this.log(
-        `engine started: Path of Building ${fp.version ?? '(unknown version)'} ` +
+        `engine started: Path of Building${this.forGame()} ${fp.version ?? '(unknown version)'} ` +
           `(${paths.pobInfo.layout} layout) at ${paths.pobPath}; LuaJIT ${paths.luajitPath}`,
       );
       if (this.carryXML && this.session) {
@@ -273,6 +333,7 @@ export class EngineManager {
    */
   async run<T>(fn: (session: BuildSession) => Promise<T>): Promise<T> {
     this.init(); // no-op after the first call
+    this.resolvePaths(); // no-op once resolved; retries resolution an earlier configure_pob_path held off
     if (!this.paths && !this.gate.busy) await this.promptOnce();
     const release = await this.gate.enterShared();
     try {
@@ -297,7 +358,7 @@ export class EngineManager {
   /** Must be called while holding a shared gate slot. */
   private async readySession(): Promise<BuildSession> {
     const paths = this.paths;
-    if (!paths) throw new EngineNotReadyError(msg.unconfigured(this.resolveError, this.promptMessage));
+    if (!paths) throw new EngineNotReadyError(this.unconfiguredText(this.promptMessage));
     if (this.shuttingDown) throw new EngineNotReadyError('The server is shutting down.');
     if (detectUpdateState(paths.pobPath) === 'applying') {
       throw new EngineNotReadyError(msg.updating(paths.pobPath));
@@ -312,10 +373,10 @@ export class EngineManager {
         await this.boot();
       } catch (e) {
         if (e instanceof EngineNotReadyError) throw e;
-        throw new EngineNotReadyError(msg.bootFailed(paths, (e as Error).message));
+        throw new EngineNotReadyError(msg.bootFailed(paths, (e as Error).message, this.game));
       }
     }
-    if (!this.session) throw new EngineNotReadyError(msg.bootFailed(paths, this.bootError ?? 'engine not started'));
+    if (!this.session) throw new EngineNotReadyError(msg.bootFailed(paths, this.bootError ?? 'engine not started', this.game));
     return this.session;
   }
 
@@ -336,7 +397,7 @@ export class EngineManager {
     let bridge: LuaBridge | null = null;
     try {
       const paths = this.paths;
-      if (!paths) throw new EngineNotReadyError(msg.unconfigured(this.resolveError, this.promptMessage));
+      if (!paths) throw new EngineNotReadyError(this.unconfiguredText(this.promptMessage));
       if (this.shuttingDown) throw new EngineNotReadyError('The server is shutting down.');
       // The same install checks engine tools get, right before spawning.
       if (detectUpdateState(paths.pobPath) === 'applying') throw new EngineNotReadyError(msg.updating(paths.pobPath));
@@ -361,6 +422,7 @@ export class EngineManager {
       bridge = this.temporaryBridgeFactory(paths, {
         timeoutMs: options.timeoutMs ?? TEMPORARY_ENGINE_TIMEOUT_MS,
         testFaults: options.testFaults,
+        game: this.game,
       });
       this.temporary.add(bridge);
       await bridge.start();
@@ -448,8 +510,8 @@ export class EngineManager {
   async reload(): Promise<ReloadResult> {
     return this.gate.exclusive(async () => {
       const paths = this.paths;
-      if (!paths) throw new EngineNotReadyError(msg.unconfigured(this.resolveError));
-      const r = inspectPoBInstall(paths.pobPath);
+      if (!paths) throw new EngineNotReadyError(this.unconfiguredText());
+      const r = inspectPoBInstall(paths.pobPath, this.game);
       if (!r.ok) throw new UserError(`Cannot reload: ${r.message}`);
       if (detectUpdateState(paths.pobPath) === 'applying') throw new EngineNotReadyError(msg.updating(paths.pobPath));
       const oldVersion = this.startFingerprint?.version ?? null;
@@ -457,7 +519,7 @@ export class EngineManager {
         await this.restartWith({ ...paths, pobInfo: r.info });
       } catch (e) {
         const exportErr = this.lastExport?.error ? `\n${msg.exportFailedNote(this.lastExport.error)}` : '';
-        throw new EngineNotReadyError(msg.bootFailed(paths, (e as Error).message) + exportErr);
+        throw new EngineNotReadyError(msg.bootFailed(paths, (e as Error).message, this.game) + exportErr);
       }
       return {
         oldVersion,
@@ -478,7 +540,7 @@ export class EngineManager {
     return this.gate.exclusive(async () => {
       let info: PoBInstallInfo;
       try {
-        info = validatePoBPath(pobPathRaw, 'pobPath', this.env, { expandEnv: false, rejectNetwork: true });
+        info = validatePoBPath(pobPathRaw, 'pobPath', this.env, { expandEnv: false, rejectNetwork: true, game: this.game });
       } catch (e) {
         throw new UserError((e as Error).message);
       }
@@ -521,7 +583,9 @@ export class EngineManager {
           `The engine failed to start with pobPath=${info.dir} and luajitPath=${luajitPath}; nothing was saved.\n${(e as Error).message}`,
         );
       }
-      const configFile = saveConfig(
+      // This game's entry only; the other game's is kept as it is on disk.
+      const configFile = saveGameConfig(
+        this.game,
         {
           pobPath: info.dir,
           // Keep a user-supplied binary whether it came in this call or from
@@ -542,7 +606,9 @@ export class EngineManager {
         luajitSource,
         configFile,
         ...this.carryResult(),
-        ...(this.env.POB_PATH ? { warning: msg.envOverride(this.env.POB_PATH) } : {}),
+        ...(this.env[GAME_INFO[this.game].envVar]
+          ? { warning: msg.envOverride(this.env[GAME_INFO[this.game].envVar] as string, this.game) }
+          : {}),
       };
     });
   }
@@ -551,6 +617,7 @@ export class EngineManager {
 
   /** Snapshot for get_engine_info. Never throws, never starts the engine. */
   async info(): Promise<Record<string, unknown>> {
+    this.resolvePaths(); // a game no call has used yet still shows whether its install is found
     const p = this.paths;
     const onDisk = p ? fingerprintInstall(p.pobPath) : null;
     const changed = !!(this.startFingerprint && onDisk && installChanged(this.startFingerprint, onDisk));
@@ -580,6 +647,7 @@ export class EngineManager {
       }
     }
     return {
+      game: this.game,
       status,
       pobVersion: this.startFingerprint?.version ?? onDisk?.version ?? null,
       onDiskVersion: onDisk?.version ?? null,
@@ -597,7 +665,7 @@ export class EngineManager {
       build,
       ...(this.resolveError ? { configurationError: this.resolveError } : {}),
       ...(this.bootError && !this.startFingerprint ? { startError: this.bootError } : {}),
-      ...(status === 'unconfigured' ? { hint: msg.ASK_USER } : {}),
+      ...(status === 'unconfigured' ? { hint: msg.askUser(this.game) } : {}),
       ...(status === 'stale' ? { hint: 'Call reload_engine to switch to the updated Path of Building.' } : {}),
       ...(status === 'stopped' && this.startFingerprint
         ? { hint: 'The engine process is not running; the next engine tool call restarts it.' }

@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { Game, GAME_INFO } from './game.js';
 
 /**
  * Inspection of a Path of Building Community directory on disk: layout,
@@ -12,6 +13,8 @@ export type PoBLayout = 'installed' | 'source';
 export interface PoBInstallInfo {
   dir: string;
   layout: PoBLayout;
+  /** Which game this Path of Building is for (PoE2 markers: detectPoE2Marker). */
+  game: Game;
   /** `<Version number="...">` from manifest.xml, or null when it can't be read. */
   version: string | null;
   manifestPath: string;
@@ -19,7 +22,7 @@ export interface PoBInstallInfo {
 
 export type InspectResult =
   | { ok: true; info: PoBInstallInfo }
-  | { ok: false; reason: 'missing' | 'not-pob' | 'poe2'; message: string };
+  | { ok: false; reason: 'missing' | 'not-pob' | 'poe2' | 'poe1'; message: string };
 
 const isFile = (p: string): boolean => {
   try {
@@ -92,8 +95,27 @@ function detectLayout(dir: string): PoBLayout | null {
   return null;
 }
 
-/** Validate that `dir` is a usable PoE1 Path of Building Community install or source clone. */
-export function inspectPoBInstall(dir: string): InspectResult {
+/**
+ * The refusal of an install of the other game: names the game it is for and
+ * how to use it for that game (env var or configure_pob_path `game`).
+ */
+export function wrongGameMessage(dir: string, found: Game, marker: string | null): string {
+  const want: Game = found === 'poe1' ? 'poe2' : 'poe1';
+  const f = GAME_INFO[found];
+  const w = GAME_INFO[want];
+  return (
+    `${dir} is Path of Building for ${f.label}${marker ? ` (${marker})` : ` ("${f.edition}")`}, not ${w.label}. ` +
+    `To use it for ${f.label}, set ${f.envVar} or call configure_pob_path with game: '${found}'; ` +
+    `for ${w.label}, point at the "${w.edition}" install instead.`
+  );
+}
+
+/**
+ * Validate that `dir` is a usable Path of Building install or source clone
+ * for `expect` (default PoE1): an install of the other game is refused
+ * (reason 'poe2' / 'poe1') naming how to use it. 'any' accepts either game.
+ */
+export function inspectPoBInstall(dir: string, expect: Game | 'any' = 'poe1'): InspectResult {
   if (!isDir(dir)) {
     return { ok: false, reason: 'missing', message: `${dir} does not exist or is not a directory` };
   }
@@ -108,17 +130,12 @@ export function inspectPoBInstall(dir: string): InspectResult {
     };
   }
   const poe2 = detectPoE2Marker(dir, layout);
-  if (poe2) {
-    return {
-      ok: false,
-      reason: 'poe2',
-      message:
-        `${dir} is Path of Building for Path of Exile 2 (${poe2}). Only the Path of Exile 1 ` +
-        `edition ("Path of Building Community") is supported — point at that install instead.`,
-    };
+  const game: Game = poe2 ? 'poe2' : 'poe1';
+  if (expect !== 'any' && expect !== game) {
+    return { ok: false, reason: game, message: wrongGameMessage(dir, game, poe2) };
   }
   const manifestPath = path.join(dir, 'manifest.xml');
-  return { ok: true, info: { dir, layout, version: readManifestVersion(manifestPath), manifestPath } };
+  return { ok: true, info: { dir, layout, game, version: readManifestVersion(manifestPath), manifestPath } };
 }
 
 // ---------------------------------------------------------------------------

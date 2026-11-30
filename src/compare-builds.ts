@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import { resolveBuildSource } from './build-source.js';
 import type { EngineManager, TemporaryEngineOptions } from './engine-manager.js';
+import { Game, GAME_INFO, gameOfBuildXML } from './game.js';
 import { roundStat } from './evaluate-changes.js';
 import type { BuildInfo, LuaBridge } from './lua-bridge.js';
 import type { ToolRegistrar } from './tool-registry.js';
@@ -635,6 +636,21 @@ export async function resolvedSource(value: string, arg: string): Promise<string
 }
 
 /**
+ * Both sides must be builds of the loaded build's game (the engine's): a
+ * build of the other game (by its root element) is refused before any
+ * engine work. A root of neither game is left to Path of Building to refuse.
+ */
+function checkSameGame(xml: string, arg: string, game: Game): void {
+  const other = gameOfBuildXML(xml);
+  if (other && other !== game) {
+    throw new UserError(
+      `${arg}: this is a ${GAME_INFO[other].label} build, but the loaded build is ${GAME_INFO[game].label}: ` +
+        'compare_builds compares builds of the same game.',
+    );
+  }
+}
+
+/**
  * Compare side A (the loaded build, or `against`) with side B (`source`).
  * `options` reach the temporary engine (tests: timeout, fault seam).
  */
@@ -654,6 +670,8 @@ export async function compareBuilds(
     sourceA !== undefined ? resolvedSource(sourceA, 'against') : Promise.resolve(null),
     resolvedSource(sourceB, 'source'),
   ]);
+  checkSameGame(xmlB, 'source', engine.game);
+  if (xmlA !== null) checkSameGame(xmlA, 'against', engine.game);
   const stats = [...COMPARE_STAT_KEYS];
   let a: BuildSnapshot;
   let b: BuildSnapshot;
@@ -675,7 +693,7 @@ const sourceSchema = z
   .min(1)
   .describe('Build code (base64), pastebin URL, pobb.in URL, or raw XML starting with <?xml or <PathOfBuilding (as load_build takes)');
 
-export function registerCompareBuilds(tools: ToolRegistrar, engine: EngineManager): void {
+export function registerCompareBuilds(tools: ToolRegistrar): void {
   tools.engine<CompareBuildsArgs>(
     'compare_builds',
     {
@@ -693,6 +711,6 @@ export function registerCompareBuilds(tools: ToolRegistrar, engine: EngineManage
         against: sourceSchema.optional().describe('Optional: compare this build (side a) with `source` instead of the loaded build.'),
       },
     },
-    async (args, session) => compareBuilds(engine, session, args),
+    async (args, session, { engine }) => compareBuilds(engine, session, args),
   );
 }
