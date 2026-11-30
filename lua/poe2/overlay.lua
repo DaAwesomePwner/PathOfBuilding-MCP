@@ -32,12 +32,16 @@
 --   lua/poe2/tree.lua: weapon-set passives, attribute node choices, the
 --     setAttributeNodes command (gameCompat.treeOptions and the allocation
 --     hooks, afterCommand, fingerprintLines).
+--   lua/poe2/items.lua: charm slots' active state, the charm limit, PoE2 slot
+--     refusal reasons and listing fields (slotChecks, gameCompat.refusalReason,
+--     slotRow, commitNote, whatIfRefusal).
 return function(ctx)
 	local gameCompat = ctx.gameCompat
 	local userError = ctx.userError
 	local basics = ctx.basics
 
 	dofile(ctx.dir .. "/tree.lua")(ctx)
+	dofile(ctx.dir .. "/items.lua")(ctx)
 
 	-- ------------------------------------------------------------------
 	-- Passive tree

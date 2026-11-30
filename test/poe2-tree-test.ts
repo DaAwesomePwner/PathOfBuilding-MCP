@@ -10,14 +10,15 @@
 //      weapon-set nodes moves them to the main tree (weaponSetChanged), as
 //      PoB does, with an exact replay.
 //   2. Attribute choices: allocate_nodes `attribute` / `attributes` (default
-//      Strength), refusals, undo and crash replay; set_attribute_nodes
+//      Strength), refusals, an attribute node only a later path of a batch
+//      holds (allowed; one on no path rolled back), undo and crash replay; set_attribute_nodes
 //      (switch, previous, unchanged pushes nothing, refusals, undo, replay);
 //      unallocated attribute nodes never keep a stale choice.
 //   3. Probe parity, bit exact: probe / simulate_passive_change against
 //      apply_changes + recalc for normal, weapon-set, attribute and
 //      attribute-path nodes, attribute switches and the promotion fallback,
 //      plus the variant kinds evaluate_changes / apply_changes share (gems,
-//      config, an unequipped item, a flask slot, mainSkill); the build is
+//      config, an unequipped and an equipped item, a flask slot, mainSkill); the build is
 //      unchanged after every probe.
 //   4. Free ascendancy nodes (isFreeAllocate) cost no point; new_build /
 //      set_ascendancy with PoE2 classes, set_character_level, set_config, undo.
@@ -56,6 +57,9 @@ const ATTRIBUTE_NODE = 1140;
 /** Unallocated notable whose path (48401 > 10909 > 16489) holds attribute node 10909. */
 const THROUGH_ATTRIBUTE = 16489;
 const PATH_ATTRIBUTE = 10909;
+/** With PATH_ATTRIBUTE allocated first, this notable's path is BATCH_ATTRIBUTE > BATCH_LATER (before: through weapon set 1). */
+const BATCH_LATER = 21280;
+const BATCH_ATTRIBUTE = 61312;
 /** An unallocated notable two points away (22795 > 42781). */
 const NOTABLE = 42781;
 const STATS = ['Life', 'CombinedDPS', 'TotalEHP', 'Str', 'Dex', 'Int', 'Evasion', 'Mana', 'Spirit', 'Spec:LifeInc', 'Spec:ManaInc', 'Spec:EvasionInc'];
@@ -311,6 +315,22 @@ async function test2Attributes(bridge: LuaBridge): Promise<void> {
   await expectUserError('bad attribute', () => session.allocateNodes([NOTABLE], [], { attribute: 'wis' as 'str' }), /attribute must be "str", "dex" or "int"/);
   assertSameState('after the refusals', await state(session, bridge), base);
 
+  // A batch of several nodes: each path is recomputed as earlier nodes join the tree, so a later path can
+  // run through an attribute node no pre-batch path holds (PATH_ATTRIBUTE joins first, then BATCH_LATER's
+  // path is BATCH_ATTRIBUTE > BATCH_LATER instead of its pre-batch path through weapon set 1). Allowed;
+  // an attribute node on no final path is refused after the allocation and rolled back exactly.
+  const batchOpts = { attributes: [{ node: BATCH_ATTRIBUTE, attribute: 'dex' as const }] };
+  const batched = await session.allocateNodes([PATH_ATTRIBUTE, BATCH_LATER], [], batchOpts);
+  assert(batched.added.some((n) => n.id === BATCH_ATTRIBUTE && n.attribute === 'dex'), `batch added: ${JSON.stringify(batched.added)}`);
+  assert(overrides(await specState(bridge))[BATCH_ATTRIBUTE] === 'Dexterity', 'the later path\'s attribute node gets its choice');
+  // (Undo only: this engine's crash budget goes to the replays around it.)
+  await session.undoLastChange();
+  assertSameState('undo the batch', await state(session, bridge), base);
+  const batchProbe = await session.probe({ stats: STATS, variants: [{ allocate: [PATH_ATTRIBUTE, BATCH_LATER], ...batchOpts }] });
+  assert(batchProbe.results[0].error === undefined, `the same batch as a probe variant: ${batchProbe.results[0].error}`);
+  await expectUserError('attributes off every batch path', () => session.allocateNodes([PATH_ATTRIBUTE, BATCH_LATER], [], { attributes: [{ node: ATTRIBUTE_NODE, attribute: 'dex' }] }), /not allocated by this change/);
+  assertSameState('after the rolled-back batch', await state(session, bridge), base);
+
   // set_attribute_nodes: switches, previous, undo, unchanged, refusals, crash replay.
   const switched = await session.setAttributeNodes([{ node: 6772, attribute: 'int' }, { node: 24825, attribute: 'dex' }]);
   assert(!switched.unchanged && switched.nodes[0].previous === 'dex' && switched.nodes[1].previous === 'str', `set_attribute_nodes: ${JSON.stringify(switched.nodes)}`);
@@ -380,12 +400,10 @@ async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
   await assertParity(session, bridge, base, 'flask off', { flasks: [{ slot: 'Flask 1', active: false }] });
   await assertParity(session, bridge, base, 'main skill', { mainSkill: { group: 3 } });
 
-  // Equipping item text is refused on PoE2 for now, before any change (unequips run, above).
+  // Item text equips (test/poe2-items-test.ts covers the slot kinds), alone and with a weapon-set allocation.
   const ring = ['Rarity: RARE', 'Test Loop', 'Iron Ring', '+10 to maximum Life'].join('\n');
-  const equip = await session.probe({ stats: STATS, variants: [{ items: [{ slot: 'Ring 1', itemText: ring }] }] });
-  assert(equip.results[0].userError === true && /not supported on Path of Exile 2 yet/.test(equip.results[0].error ?? ''), `probe equip: ${equip.results[0].error}`);
-  await expectUserError('apply_changes equip', () => session.applyChanges({ items: [{ slot: 'Ring 1', itemText: ring }], allocate: [NOTABLE] }), /not supported on Path of Exile 2 yet/);
-  assertSameState('after the refused equips', await state(session, bridge), base);
+  await assertParity(session, bridge, base, 'equip a ring', { items: [{ slot: 'Ring 1', itemText: ring }] });
+  await assertParity(session, bridge, base, 'equip a ring, weapon set 1 node', { items: [{ slot: 'Ring 1', itemText: ring }], allocate: [NEXT_TO_SET1], weaponSet: 1 });
 
   // A switch on a node the same variant deallocates, an attribute choice off the path: refused.
   const refused = await session.probe({

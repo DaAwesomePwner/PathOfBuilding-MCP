@@ -1601,7 +1601,8 @@ export class BuildSession {
       if (res.unchanged === true) return { ...base, unchanged: true, before, after: before, diff: {} };
       return this.commitAfterUnlocked(entry, journal, command, async () => {
         const after = await this.bridge.getStats();
-        return { ...base, before, after, diff: computeDiff(before, after) };
+        // PoE2: more charms active than the build's charm slots.
+        return { ...base, before, after, diff: computeDiff(before, after), ...(typeof res.note === 'string' ? { note: res.note } : {}) };
       });
     });
   }
@@ -1946,6 +1947,7 @@ export class BuildSession {
           before,
           after,
           diff: computeDiff(before, after),
+          ...(typeof res.note === 'string' ? { note: res.note } : {}),
         };
       });
     });
@@ -3337,8 +3339,20 @@ export interface EquippedItem {
   parentSlot?: string;
   /** false for a jewel in an unallocated passive-tree socket (left out otherwise). */
   allocated?: false;
-  /** Flask slots: whether the slot is active (PoB applies a flask or tincture only then). */
+  /** Flask slots (PoE2: and charm slots): whether the slot is active (PoB applies a flask, tincture or charm only then). */
   active?: boolean;
+  /** PoE2: gear / flask / charm / gearJewelSocket / treeJewel / treeCharmSocket. */
+  kind?: string;
+  /** PoE2: rune sockets and the rune or soul core in each ("None" when empty). */
+  runeSockets?: number;
+  runes?: string[];
+  /** PoE2: the item's jewel sockets ("Sockets: J"), its charm slots (belts) and spirit. */
+  jewelSockets?: number;
+  charmSlots?: number;
+  spirit?: number;
+  sanctified?: boolean;
+  twiceCorrupted?: boolean;
+  desecrated?: boolean;
   rarity?: string;
   name?: string;
   title?: string;
@@ -3365,8 +3379,12 @@ export interface SlotInfo {
   parentSlot?: string;
   /** Passive-tree jewel sockets: whether the socket node is allocated (a jewel in an unallocated one counts for nothing). */
   allocated?: boolean;
-  /** Flask slots: whether the slot is active (PoB applies a flask or tincture only then; kept for an empty slot too). */
+  /** Flask slots (PoE2: and charm slots): whether the slot is active (PoB applies a flask, tincture or charm only then; kept for an empty slot too). */
   active?: boolean;
+  /** PoE2: gear / flask / charm / gearJewelSocket / treeJewel / treeCharmSocket. */
+  kind?: string;
+  /** PoE2: a slot Path of Building hides for this build (Ring 3 without an additional ring slot), or active charms beyond the charm limit. */
+  note?: string;
 }
 
 export interface SlotItem {
@@ -3578,6 +3596,8 @@ interface RawApplyChanges {
   exactTree?: ExactTree;
   weaponSetChanged?: TreeNodeChange[];
   attributeChanged?: TreeNodeChange[];
+  /** PoE2: more charms active than the build's charm slots after the change. */
+  note?: string;
 }
 
 /** A mastery a committed change gave an effect (allocate_nodes, apply_changes). */
@@ -3681,6 +3701,8 @@ interface RawFlaskChange {
   item?: string;
   itemType?: string;
   unchanged?: boolean;
+  /** PoE2: more charms active than the build's charm slots (PoB counts only some, in no defined order). */
+  note?: string;
 }
 
 export interface FlaskActiveResult extends StatDiffResult {

@@ -128,11 +128,21 @@ function gameCompat.allocRefusal(_spec, _node, _opts) return nil end
 -- Run after every command with a build (PoE2: no unallocated attribute node
 -- keeps a choice, no unallocated node keeps a weapon set).
 function gameCompat.afterCommand() end
--- Refuses a probe / apply_changes variant's `items` the game cannot evaluate
--- yet (PoE2: item text to equip); before anything is parsed or changed.
-function gameCompat.checkVariantItems(_variant) end
 -- Lines the probe fingerprint adds for state only PoE2 has.
 function gameCompat.fingerprintLines(_spec) return { } end
+-- Items and slots (PoE2: lua/poe2/items.lua). Why ItemsTab:IsItemValidForSlot
+-- refused `item` for `slotName` when the game knows better, else nil.
+function gameCompat.refusalReason(_tab, _item, _slotName) return nil end
+-- Fields the slot listings add for `slot` (row: its list_valid_slots or
+-- list_equipped_items entry; item: the item there or nil).
+function gameCompat.slotRow(_slot, _row, _item) end
+-- A note for a committed item or active-state change (PoE2: active charms
+-- beyond the charm limit), appended to `note`; nil when there is none.
+function gameCompat.commitNote(note) return note end
+-- Probe: a user error message when a what-if's result (its calculator or
+-- full-recalc env) is not reproducible (PoE2: more active charms than the
+-- charm limit, with a charm slot changed), else nil.
+function gameCompat.whatIfRefusal(_env, _checked) return nil end
 -- The mod config Calcs.lua sums a "Spec:<X>Inc" output with (PoB: the tree's
 -- mods; PoB-PoE2 sums Spec:LifeInc over every source).
 function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
@@ -1189,6 +1199,8 @@ end
 
 -- Why ItemsTab:IsItemValidForSlot refused `item` for `slotName`.
 function slotChecks.refusalReason(tab, item, slotName)
+	local gameReason = gameCompat.refusalReason(tab, item, slotName)
+	if gameReason then return gameReason end
 	local kind = item.type or (item.base and item.base.type) or "unknown"
 	if slotName:match("^Jewel %d+$") then
 		if kind ~= "Jewel" then
@@ -1226,17 +1238,48 @@ end
 -- That per-slot state is not the `conditionUsingFlask` config option (the
 -- `flasks` alias), which only says whether the character counts as using a
 -- flask for "while using a flask" modifiers.
+-- PoE2 adds its charm slots (Charm 1-3), which have the same check box
+-- ("Activate this charm"); CalcSetup counts a charm only while it is on.
+slotChecks.ACTIVE_SLOT_PATTERNS = { "^Flask %d+$" }
 function slotChecks.isFlaskSlot(slot)
-	return type(slot) == "table" and not slot.nodeId and not slot.parentSlot and type(slot.slotName) == "string"
-		and slot.slotName:match("^Flask %d+$") ~= nil
+	if not (type(slot) == "table" and not slot.nodeId and not slot.parentSlot and type(slot.slotName) == "string") then
+		return false
+	end
+	for _, pattern in ipairs(slotChecks.ACTIVE_SLOT_PATTERNS) do
+		if slot.slotName:match(pattern) then return true end
+	end
+	return false
 end
+
+-- Texts naming the slots with an activate check box (PoE2 names charms too).
+slotChecks.text = {
+	notActiveSlot = function(slotName)
+		return tostring(slotName) .. " is not a flask slot: only Flask 1 to Flask 5 can be set active or inactive"
+	end,
+	activateOnly = function(slotName)
+		return "activate only applies to flask slots (Flask 1 to Flask 5); " .. tostring(slotName) .. " is not one"
+	end,
+	emptySlot = function(slotName)
+		return slotName .. " is empty: Path of Building only lets a flask slot holding a flask or tincture be "
+			.. "turned on or off. Equip one first (swap_item)"
+	end,
+	emptyInVariant = function(slotName, afterItems)
+		return slotName .. " is empty" .. (afterItems and " after this variant's items" or "") .. ": only a flask slot holding "
+			.. "a flask or tincture can be turned on or off (equip one in the same variant's items, or with swap_item)"
+	end,
+	listedTwice = function(slotName) return "Flask slot " .. slotName .. " is listed twice in flasks" end,
+	inactiveNote = function(_slot, item)
+		return "The flask slot is not active, so Path of Building does not apply this "
+			.. (item.type == "Tincture" and "tincture" or "flask") .. ". set_flask_active turns it on"
+	end,
+}
 
 -- The flask slot named `slotName`; anything else is refused.
 function slotChecks.flaskSlot(slotName)
 	local slot = build.itemsTab.slots[slotName]
 	if not slot then userError("Unknown slot: " .. tostring(slotName)) end
 	if not slotChecks.isFlaskSlot(slot) then
-		userError(tostring(slotName) .. " is not a flask slot: only Flask 1 to Flask 5 can be set active or inactive")
+		userError(slotChecks.text.notActiveSlot(slotName))
 	end
 	return slot
 end
@@ -3848,7 +3891,7 @@ local function getValidSlots()
 			-- Flask slots: PoB's activate check box (also kept for an empty slot,
 			-- where it applies to the next flask equipped).
 			if slotChecks.isFlaskSlot(slot) then active = slot.active == true end
-			table.insert(result, {
+			local row = {
 				slot = slot.slotName,
 				occupied = itemId ~= 0,
 				active = active,
@@ -3858,7 +3901,9 @@ local function getValidSlots()
 				allocated = allocated,
 				-- A socket a cluster jewel in that socket would add; not on the tree yet.
 				requiresClusterIn = clusterParent and ("Jewel " .. clusterParent) or nil,
-			})
+			}
+			gameCompat.slotRow(slot, row, item)
+			table.insert(result, row)
 		end
 	end
 	return result
@@ -3914,11 +3959,10 @@ local function listEquippedItems()
 					if slotChecks.isFlaskSlot(slot) then
 						active = slot.active == true
 						if not active then
-							note = "The flask slot is not active, so Path of Building does not apply this "
-								.. (item.type == "Tincture" and "tincture" or "flask") .. ". set_flask_active turns it on"
+							note = slotChecks.text.inactiveNote(slot, item)
 						end
 					end
-					table.insert(result, {
+					local row = {
 						hidden = gate and true or nil,
 						note = note,
 						slot = slot.slotName,
@@ -3943,7 +3987,9 @@ local function listEquippedItems()
 						explicits = describeModLines(item.explicitModLines),
 						enchants = describeModLines(item.enchantModLines),
 						raw = item.raw,
-					})
+					}
+					gameCompat.slotRow(slot, row, item)
+					table.insert(result, row)
 				end
 			end
 		end
@@ -6000,16 +6046,16 @@ local DISPATCH = {
 			local slot = build.itemsTab.slots[cmd.slot]
 			local nodeId = slotChecks.unallocatedSocket(slot)
 			if nodeId then
-				return { note = "The jewel is equipped, but the socket is not allocated, so Path of Building ignores it. "
-					.. slotChecks.socketRemedy(nodeId) }
+				return { note = gameCompat.commitNote("The jewel is equipped, but the socket is not allocated, so Path of "
+					.. "Building ignores it. " .. slotChecks.socketRemedy(nodeId)) }
 			end
 			-- Allowed too (PoB's UI equips into an inactive flask slot), but the
 			-- flask or tincture does nothing until the slot is activated.
 			if slotChecks.isFlaskSlot(slot) and not slot.active then
-				return { note = "The item is equipped, but " .. cmd.slot .. " is not active, so Path of Building does not "
-					.. "apply it. set_flask_active turns the slot on" }
+				return { note = gameCompat.commitNote("The item is equipped, but " .. cmd.slot .. " is not active, so Path of "
+					.. "Building does not apply it. set_flask_active turns the slot on") }
 			end
-			return { }
+			return { note = gameCompat.commitNote(nil) }
 		end,
 		mutating = true,
 	},
@@ -6031,7 +6077,7 @@ local DISPATCH = {
 			if nodeId then userError(slotChecks.unallocatedText(cmd.slot, nodeId)) end
 			local isFlask = slotChecks.isFlaskSlot(slot)
 			if cmd.activate ~= nil and not isFlask then
-				userError("activate only applies to flask slots (Flask 1 to Flask 5); " .. tostring(cmd.slot) .. " is not one")
+				userError(slotChecks.text.activateOnly(cmd.slot))
 			end
 			if cmd.whatIf and isFlask and not slot.active and cmd.activate ~= true then
 				userError(slotChecks.inactiveFlaskText(cmd.slot, "Pass activate: true to compare the candidates with the slot "
@@ -6078,8 +6124,7 @@ local DISPATCH = {
 			if type(cmd.active) ~= "boolean" then userError("active must be true or false") end
 			local item = tab.items[slot.selItemId or 0]
 			if not item then
-				userError(slot.slotName .. " is empty: Path of Building only lets a flask slot holding a flask or tincture be "
-					.. "turned on or off. Equip one first (swap_item)")
+				userError(slotChecks.text.emptySlot(slot.slotName))
 			end
 			local entry = tab.activeItemSet[slot.slotName]
 			local result = { slot = slot.slotName, active = cmd.active, previous = slot.active == true,
@@ -6096,6 +6141,7 @@ local DISPATCH = {
 				error("test fault: set_flask_active failed after changing the build", 0)
 			end
 			runCallback("OnFrame")
+			result.note = gameCompat.commitNote(nil)
 			return result
 		end,
 	},
@@ -6483,7 +6529,8 @@ do
 		isFlaskSlot = slotChecks.isFlaskSlot,
 		flaskSlot = slotChecks.flaskSlot,
 		setFlaskFlags = slotChecks.setFlaskFlags,
-		inactiveFlaskText = slotChecks.inactiveFlaskText,
+		inactiveFlaskText = function(...) return slotChecks.inactiveFlaskText(...) end,
+		slotText = slotChecks.text,
 		clusterParent = slotChecks.clusterParent,
 		construct = construct,
 		findGemByName = findGemByName,
