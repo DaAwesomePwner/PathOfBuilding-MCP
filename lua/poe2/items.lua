@@ -23,11 +23,20 @@
 --   gameCompat.commitNote / whatIfRefusal: the charm limit. CalcPerform
 --     counts at most min(CharmLimit, 3) active charms (CharmLimit: the belt's
 --     "Charm Slots", plus other CharmLimit mods), taking them in `pairs()`
---     order of a table keyed by item objects, so which charms count when more
---     are active is not defined and changes with the objects: a what-if that
---     changes a charm slot and ends with more active charms than the limit is
---     a user error (its numbers could not be reproduced by the commit); a
---     committed change that leaves too many active gets a note.
+--     order of env.charms, a table keyed by item objects that CalcSetup wipes
+--     and refills for every pass, so which charms count when more are active
+--     is not defined: it changes with the item objects (a what-if parses its
+--     own) and with the table's history, even for the same charms (turning an
+--     equipped charm on or off adds no object but refills the table). So a
+--     what-if that ends with more active charms than the limit is a user error
+--     (its numbers could not be reproduced by the commit) when it changes a
+--     charm slot (an item or its active flag) or the overflow itself (the
+--     count of active charms or the limit, e.g. a belt with fewer charm
+--     slots); one that leaves an overflow the committed build already has as
+--     it is (same count and limit, no charm slot changed) is evaluated. A
+--     committed change that leaves too many active gets a note (swap_item,
+--     unequip_item, set_flask_active, apply_changes, set_config,
+--     allocate_nodes / deallocate_nodes).
 return function(ctx)
 	local gameCompat = ctx.gameCompat
 	local slotChecks = ctx.slotChecks
@@ -104,7 +113,8 @@ return function(ctx)
 	-- Feature-checked: an env without `charms` (no charm support) never
 	-- overflows.
 	local function charmOverflow(env)
-		local modDB = type(env) == "table" and env.modDB
+		if type(env) ~= "table" then return nil end
+		local modDB = env.modDB
 		if type(env.charms) ~= "table" or type(modDB) ~= "table" or type(modDB.Sum) ~= "function" then return nil end
 		local active = 0
 		for _ in pairs(env.charms) do active = active + 1 end
@@ -135,6 +145,8 @@ return function(ctx)
 	end
 
 	function gameCompat.whatIfRefusal(env, checked)
+		local o = charmOverflow(env)
+		if not o then return nil end
 		local touches = false
 		for _, p in ipairs(checked.items or { }) do
 			if isCharmSlot(p.slot) then touches = true end
@@ -142,9 +154,11 @@ return function(ctx)
 		for _, f in ipairs(checked.flasks or { }) do
 			if isCharmSlot(f.slot) then touches = true end
 		end
-		if not touches then return nil end
-		local o = charmOverflow(env)
-		if not o then return nil end
+		if not touches then
+			-- The committed build's own overflow, left as it is.
+			local c = committedOverflow()
+			if c and c.active == o.active and c.limit == o.limit then return nil end
+		end
 		return overflowText(o, "After this change ") .. ", so the result would not be reproducible. Turn a charm off in the "
 			.. "same variant (flasks: [{ slot, active: false }]) or first with set_flask_active, or equip a belt with more charm slots"
 	end
@@ -190,9 +204,14 @@ return function(ctx)
 		if slot.nodeId then
 			local spec = build.spec
 			local node = spec and ((spec.tree and spec.tree.nodes[slot.nodeId]) or spec.nodes[slot.nodeId])
+			-- PoB's IsItemValidForSlot takes only type "Jewel" items in tree
+			-- sockets (charms are type "Charm", so a charm never fits one, a
+			-- Charm Socket included); a jewel never goes in a Charm Socket.
+			if node and node.charmSocket then
+				if item.type == "Jewel" then return "that passive tree socket is a Charm Socket: Path of Building puts no jewel there" end
+				return "that passive tree socket is a Charm Socket, but Path of Building's slot check takes only jewels in passive tree sockets"
+			end
 			if node and item.type == "Jewel" then
-				if node.charmSocket and subType ~= "Charm" then return "that passive tree socket is a Charm Socket: it takes only charms" end
-				if subType == "Charm" and not node.charmSocket then return "charms go only in Charm Sockets of the passive tree" end
 				if node.sinister and isUnique then return "that passive tree socket takes only non-unique jewels" end
 				if node.containJewelSocket and (isUnique or subType ~= nil) then
 					return "that passive tree socket (part of a notable) takes only basic non-unique jewels"

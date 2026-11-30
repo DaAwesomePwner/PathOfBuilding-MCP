@@ -1,7 +1,9 @@
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
 import { BuildInfo, EngineCommandError, LuaBridge, Stats } from './lua-bridge.js';
+import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
+import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
   checkVariant,
   committedFingerprint,
@@ -1776,9 +1778,21 @@ export class BuildSession {
           before,
           after,
           diff: computeDiff(before, after),
+          ...(await this.commitNoteUnlocked()),
         };
       });
     });
+  }
+
+  /**
+   * The note of a commit whose command carries none (set_config, the tree
+   * edits): PoE2 notes more active charms than the charm limit (a config or
+   * passive can change the limit). Nothing on PoE1.
+   */
+  private async commitNoteUnlocked(): Promise<{ note?: string }> {
+    if (this.game !== 'poe2') return {};
+    const res = await this.bridge.send<{ ok: true; note?: unknown }>({ cmd: 'commitNote' });
+    return typeof res.note === 'string' ? { note: res.note } : {};
   }
 
   /**
@@ -1928,6 +1942,10 @@ export class BuildSession {
       // PoE2: the exact weapon sets and attribute choices the change left stand for its attribute options.
       delete replay.attribute;
       delete replay.attributes;
+      // PoE2: the main skill's stat set by the index it resolved to.
+      if (toEngine.mainSkill?.statSet !== undefined && typeof res.mainSkill?.statSet === 'number') {
+        replay.mainSkill = { ...toEngine.mainSkill, statSet: res.mainSkill.statSet };
+      }
       const replayCommand = { cmd: 'applyChanges', replay: true, variant: { ...replay, ...treeReplayFields(undefined, res.exactTree) } };
       return this.commitAfterUnlocked(entry, journal, replayCommand, async () => {
         if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
@@ -1943,6 +1961,8 @@ export class BuildSession {
           ...(masteries.length > 0 ? { masteries } : {}),
           ...treeChanges(res),
           ...(toEngine.mainSkill ? { mainSkill: this.buildInfo?.mainSkill ?? null } : {}),
+          ...(typeof res.mainSkill?.statSet === 'number' ? { statSet: res.mainSkill.statSet } : {}),
+          ...(Array.isArray(res.levelChanged) && res.levelChanged.length > 0 ? { levelChanged: res.levelChanged } : {}),
           ...(summary ? { summary } : {}),
           before,
           after,
@@ -1960,8 +1980,14 @@ export class BuildSession {
    */
   async createSocketGroup(spec: CreateSocketGroupSpec): Promise<SkillEditResult> {
     return this.skillsEdit({ cmd: 'createSocketGroup', ...spec }, (res) => {
-      const names = (res.group as { gems?: Array<{ name?: string }> } | undefined)?.gems ?? [];
-      return { cmd: 'createSocketGroup', ...spec, gems: spec.gems.map((g, i) => ({ ...g, name: names[i]?.name || g.name })), replay: true };
+      const made = (res.group as { gems?: Array<{ name?: string; statSet?: number }> } | undefined)?.gems ?? [];
+      // Gem names as PoB names them; a stat set (PoE2) by the index it resolved to.
+      const gems = spec.gems.map((g, i) => ({
+        ...g,
+        name: made[i]?.name || g.name,
+        ...(g.statSet !== undefined && typeof made[i]?.statSet === 'number' ? { statSet: made[i].statSet } : {}),
+      }));
+      return { cmd: 'createSocketGroup', ...spec, gems, replay: true };
     });
   }
 
@@ -1970,9 +1996,24 @@ export class BuildSession {
     return this.skillsEdit({ cmd: 'deleteSocketGroup', group });
   }
 
-  /** Make a group the main skill group, optionally picking its active skill (set_main_skill). */
-  async setMainSkill(group: number, activeSkill?: number): Promise<SkillEditResult> {
-    return this.skillsEdit({ cmd: 'setMainSkill', group, ...(activeSkill !== undefined ? { activeSkill } : {}) });
+  /**
+   * Make a group the main skill group, optionally picking its active skill
+   * and (PoE2) that skill's stat set, an index or a label (set_main_skill).
+   * With statSet, a request that changes nothing is `unchanged`; the replay
+   * names the stat set by index and the granted effect it was chosen for.
+   */
+  async setMainSkill(group: number, activeSkill?: number, statSet?: number | string): Promise<SkillEditResult> {
+    const command = {
+      cmd: 'setMainSkill',
+      group,
+      ...(activeSkill !== undefined ? { activeSkill } : {}),
+      ...(statSet !== undefined ? { statSet } : {}),
+    };
+    return this.skillsEdit(command, (res) => {
+      const chosen = res.statSet as { index?: number; grantedEffectId?: string } | undefined;
+      if (statSet === undefined || typeof chosen?.index !== 'number') return { ...command, replay: true };
+      return { ...command, activeSkill: res.activeSkill, statSet: chosen.index, statSetEffect: chosen.grantedEffectId, replay: true };
+    });
   }
 
   /**
@@ -1993,6 +2034,10 @@ export class BuildSession {
       const { res, failure } = await this.sendBuildEditUnlocked<Record<string, unknown>>(command, entry, journal, () =>
         this.restoreSkillsUnlocked(snapshot),
       );
+      if (res.unchanged === true && failure === undefined) {
+        const { ok: _ok, unchanged: _unchanged, ...details } = res;
+        return { details, mainSkill: this.buildInfo?.mainSkill ?? null, unchanged: true, before, after: before, diff: {} };
+      }
       return this.commitAfterUnlocked(entry, journal, replayOf(res), async () => {
         if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
         const after = await this.bridge.getStats();
@@ -2387,11 +2432,17 @@ export class BuildSession {
   }
 
   async listSkillGroups(): Promise<SkillGroupInfo[]> {
+    return (await this.listSkillGroupsReport()).groups;
+  }
+
+  /** The socket groups and, on PoE2, Path of Building's skill warnings (lineage supports, skill slots). */
+  async listSkillGroupsReport(): Promise<{ groups: SkillGroupInfo[]; warnings?: string[] }> {
     return this.withLock(async () => {
-      const result = await this.bridge.send<{ ok: true; groups: SkillGroupInfo[] }>({
+      const result = await this.bridge.send<{ ok: true; groups: SkillGroupInfo[]; warnings?: unknown }>({
         cmd: 'getSocketGroups',
       });
-      return result.groups ?? [];
+      const groups = Array.isArray(result.groups) ? result.groups : [];
+      return { groups, ...(Array.isArray(result.warnings) ? { warnings: result.warnings as string[] } : {}) };
     });
   }
 
@@ -2405,9 +2456,15 @@ export class BuildSession {
     });
   }
 
+  /**
+   * Every support gem, optionally those sharing a tag with `activeSkillTags`
+   * and, with `activeSkill`, only those PoB's own compatibility check lets
+   * support that skill (`probe` `supportsFor`, as find_optimal_links uses).
+   */
   async getAvailableSupports(
     activeSkillTags?: string[],
     includeAwakened = false,
+    activeSkill?: string,
   ): Promise<GemDataInfo[]> {
     return this.withLock(async () => {
       const result = await this.bridge.send<{ ok: true; supports: GemDataInfo[] }>({
@@ -2415,8 +2472,18 @@ export class BuildSession {
         activeSkillTags,
         includeAwakened,
       });
-      return result.supports ?? [];
+      const supports = Array.isArray(result.supports) ? result.supports : [];
+      if (activeSkill === undefined) return supports;
+      const listed = await this.bridge.send<{ ok: true; supports: unknown }>({ cmd: 'probe', supportsFor: { active: activeSkill, locked: [] } });
+      // The engine's JSON encoder writes an empty list as {}.
+      const can = new Set((Array.isArray(listed.supports) ? listed.supports : []).map((x: { name: string }) => x.name));
+      return supports.filter((g) => can.has(g.name));
     });
+  }
+
+  /** The game of this session's engine. */
+  get game(): Game {
+    return this.bridge.getGame();
   }
 
   /**
@@ -2431,24 +2498,28 @@ export class BuildSession {
     tool: string,
     groupIndex: number,
     variants: ProbeGemChange[][],
-  ): Promise<Array<{ stats: Stats | null; error: string | null }>> {
+  ): Promise<GemVariantResult[]> {
     const groups = (await this.bridge.send<{ ok: true; groups: SkillGroupInfo[] }>({ cmd: 'getSocketGroups' })).groups ?? [];
     if (!groups[groupIndex - 1]?.source) {
       const probed = await this.probeUnlocked({ variants: variants.map((gems) => ({ gems })) });
       return probed.results.map((r) => {
-        if (r.error === undefined) return { stats: withoutNulls(r.stats), error: null };
+        if (r.error === undefined) {
+          const levelChanged = r.levelChanged?.[0];
+          return { stats: withoutNulls(r.stats), error: null, ...(levelChanged ? { levelChanged: { from: levelChanged.from, to: levelChanged.to } } : {}) };
+        }
         if (!r.userError) throw new Error(`${tool}: ${r.error}`);
         return { stats: null, error: r.error.replace(/^gems\[\d+\]: /, '') };
       });
     }
-    const out: Array<{ stats: Stats | null; error: string | null }> = [];
+    const out: GemVariantResult[] = [];
     for (const changes of variants) {
       try {
+        let levelChanged: { from: number; to: number } | undefined;
         const stats = await this.withSkillsProbeUnlocked(async () => {
-          for (const ch of changes) await this.sendGemChangeUnlocked(tool, ch);
+          for (const ch of changes) levelChanged = (await this.sendGemChangeUnlocked(tool, ch)) ?? levelChanged;
           return this.bridge.getStats();
         });
-        out.push({ stats, error: null });
+        out.push({ stats, error: null, ...(levelChanged ? { levelChanged } : {}) });
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
         out.push({ stats: null, error: error.message });
@@ -2457,12 +2528,13 @@ export class BuildSession {
     return out;
   }
 
-  /** One gem change through the bridge's mutating gem commands (granted groups only, inside a skills probe). */
-  private async sendGemChangeUnlocked(tool: string, ch: ProbeGemChange): Promise<void> {
+  /** One gem change through the bridge's mutating gem commands (granted groups only, inside a skills probe); setGem's levelChanged (PoE2). */
+  private async sendGemChangeUnlocked(tool: string, ch: ProbeGemChange): Promise<{ from: number; to: number } | undefined> {
     if (ch.op === 'remove') {
       await this.bridge.send({ cmd: 'removeGem', groupIndex: ch.group, gemIndex: ch.index });
     } else if (ch.op === 'set' && ch.name !== undefined) {
-      await this.bridge.send({ cmd: 'setGem', groupIndex: ch.group, gemIndex: ch.index, gemName: ch.name, level: ch.level, quality: ch.quality });
+      const res = await this.bridge.send<{ levelChanged?: { from: number; to: number } }>({ cmd: 'setGem', groupIndex: ch.group, gemIndex: ch.index, gemName: ch.name, level: ch.level, quality: ch.quality });
+      return res.levelChanged ?? undefined;
     } else if (ch.op === 'set' && ch.enabled === undefined) {
       await this.bridge.send({ cmd: 'setGemLevel', groupIndex: ch.group, gemIndex: ch.index, level: ch.level, quality: ch.quality });
     } else {
@@ -2472,7 +2544,10 @@ export class BuildSession {
 
   /**
    * Swap one gem (as setGem does) and return the stat diff, without changing
-   * the build (gemVariantsUnlocked). A refused change is a UserError.
+   * the build (gemVariantsUnlocked). A refused change is a UserError. PoE2:
+   * `levelChanged` when the kept level is one the new gem lacks (it gets its
+   * natural maximum), and the same-family supports it supersedes or that
+   * supersede it.
    */
   async swapGemWithDiff(
     skillGroupIndex: number,
@@ -2480,37 +2555,58 @@ export class BuildSession {
     newGemName: string,
     level?: number,
     quality?: number,
-  ): Promise<StatDiffResult> {
+  ): Promise<GemSwapResult> {
     return this.withLock(async () => {
       const before = await this.bridge.getStats();
       const [r] = await this.gemVariantsUnlocked('swap_gem', skillGroupIndex, [
         [{ op: 'set', group: skillGroupIndex, index: gemIndex, name: newGemName, level, quality }],
       ]);
       if (!r.stats) throw new UserError(r.error ?? 'swap_gem: the change was refused');
-      return { before, after: r.stats, diff: computeDiff(before, r.stats) };
+      const result: GemSwapResult = { before, after: r.stats, diff: computeDiff(before, r.stats) };
+      if (this.game !== 'poe2') return result;
+      const notes: string[] = [];
+      if (r.levelChanged) {
+        result.levelChanged = r.levelChanged;
+        notes.push(`${newGemName} has no level ${r.levelChanged.from}, so it was evaluated at level ${r.levelChanged.to} (its natural maximum)`);
+      }
+      const group = (await this.socketGroupsUnlocked())[skillGroupIndex - 1];
+      const gem = (await this.bridge.send<{ ok: true; gem: GemDataInfo }>({ cmd: 'getGemByName', name: newGemName })).gem;
+      if (group && gem) {
+        const report = supersedeReport(group, gemIndex, gem);
+        if (report.supersedes) result.supersedes = report.supersedes;
+        if (report.supersededBy) result.supersededBy = report.supersededBy;
+        if (report.note) notes.push(report.note);
+      }
+      if (notes.length > 0) result.note = notes.join('. ');
+      return result;
     });
+  }
+
+  private async socketGroupsUnlocked(): Promise<SkillGroupInfo[]> {
+    return (await this.bridge.send<{ ok: true; groups: SkillGroupInfo[] }>({ cmd: 'getSocketGroups' })).groups ?? [];
   }
 
   /**
    * The weakest enabled support of a group (the smallest CombinedDPS loss when
-   * removed), then each candidate in its place at level 20 / quality 20. A
-   * candidate the engine refuses (unknown gem, ...) carries its error and
-   * null numbers; any other failure fails the call.
+   * removed), then each candidate in its place, at level 20 / quality 20 on
+   * PoE1. PoE2: at the gem's natural maximum level and quality 0, and a
+   * candidate of the same support family as a support in the group is tested
+   * in that support's place (`replaces`), since Path of Building applies only
+   * one of a family. A candidate the engine refuses (unknown gem, ...)
+   * carries its error and null numbers; any other failure fails the call.
    */
   async compareSupports(
     skillGroupIndex: number,
     candidates: string[],
   ): Promise<SupportComparison> {
     return this.withLock(async () => {
-      const groupsRes = await this.bridge.send<{ ok: true; groups: SkillGroupInfo[] }>({
-        cmd: 'getSocketGroups',
-      });
-      const group = groupsRes.groups[skillGroupIndex - 1];
+      const group = (await this.socketGroupsUnlocked())[skillGroupIndex - 1];
       if (!group) throw new UserError(`Skill group ${skillGroupIndex} not found`);
       const supports = group.gems.filter((g) => g.isSupport && g.enabled);
       if (supports.length === 0) {
         throw new UserError(`Skill group ${skillGroupIndex} has no enabled support gems to swap`);
       }
+      const poe2 = this.game === 'poe2';
 
       const baselineStats = await this.bridge.getStats();
       const baselineDPS = toNumber(baselineStats.CombinedDPS);
@@ -2533,16 +2629,36 @@ export class BuildSession {
       }
       const w = weakest;
 
-      // Phase 2: each candidate in the weakest support's place.
+      // PoE2: a candidate of a family the group already has goes in that support's place.
+      const places = new Map<string, { name: string; gemIndex: number }>();
+      if (poe2) {
+        for (const name of candidates) {
+          const gem = await this.bridge
+            .send<{ ok: true; gem: GemDataInfo }>({ cmd: 'getGemByName', name })
+            .then((res) => res.gem)
+            .catch((e: unknown) => {
+              if (e instanceof UserError) return undefined; // refused below, with the engine's error
+              throw e;
+            });
+          const mate = gem ? familyMates(group, gem)[0] : undefined;
+          if (mate) places.set(name, { name: mate.name, gemIndex: mate.index });
+        }
+      }
+
+      // Phase 2: each candidate in the weakest support's place (or its family's).
       const swaps = await this.gemVariantsUnlocked(
         'compare_supports',
         skillGroupIndex,
-        candidates.map((name) => [{ op: 'set', group: skillGroupIndex, index: w.index, name, level: 20, quality: 20 }]),
+        candidates.map((name): ProbeGemChange[] => {
+          const index = places.get(name)?.gemIndex ?? w.index;
+          return [poe2 ? { op: 'set', group: skillGroupIndex, index, name, quality: 0 } : { op: 'set', group: skillGroupIndex, index, name, level: 20, quality: 20 }];
+        }),
       );
       const results: SupportCandidate[] = candidates.map((name, i) => {
         const r = swaps[i];
         const dps = r.stats ? toNumber(r.stats.CombinedDPS) : null;
-        return { name, dps, dpsDelta: dps === null ? null : dps - baselineDPS, error: r.error };
+        const replaces = places.get(name);
+        return { name, dps, dpsDelta: dps === null ? null : dps - baselineDPS, error: r.error, ...(replaces ? { replaces } : {}) };
       });
       results.sort((a, b) => (b.dps ?? -Infinity) - (a.dps ?? -Infinity));
 
@@ -2561,11 +2677,21 @@ export class BuildSession {
     gemIndex: number,
     levels?: number[],
   ): Promise<GemLevelScaling[]> {
+    return (await this.evaluateGemLevelReport(skillGroupIndex, gemIndex, levels)).scaling;
+  }
+
+  /**
+   * evaluate_gem_levels: by default the current level -1 to +4, capped at 24
+   * on PoE1 and at the gem's last level on PoE2 (a PoE2 support has one
+   * level: [1] and a note).
+   */
+  async evaluateGemLevelReport(
+    skillGroupIndex: number,
+    gemIndex: number,
+    levels?: number[],
+  ): Promise<GemLevelReport> {
     return this.withLock(async () => {
-      const groupsRes = await this.bridge.send<{ ok: true; groups: SkillGroupInfo[] }>({
-        cmd: 'getSocketGroups',
-      });
-      const group = groupsRes.groups[skillGroupIndex - 1];
+      const group = (await this.socketGroupsUnlocked())[skillGroupIndex - 1];
       if (!group) throw new UserError(`Skill group ${skillGroupIndex} not found`);
       const gem = group.gems[gemIndex - 1];
       if (!gem) throw new UserError(`Gem ${gemIndex} not found in group ${skillGroupIndex}`);
@@ -2574,32 +2700,36 @@ export class BuildSession {
       const baselineStats = await this.bridge.getStats();
       const baselineDPS = toNumber(baselineStats.CombinedDPS);
 
-      const testLevels = levels && levels.length > 0
-        ? Array.from(new Set(levels)).sort((a, b) => a - b)
-        : (() => {
-            const arr: number[] = [];
-            for (let lv = Math.max(1, currentLevel - 1); lv <= Math.min(currentLevel + 4, 24); lv++) {
-              arr.push(lv);
-            }
-            return arr;
-          })();
+      let note: string | undefined;
+      let testLevels: number[];
+      if (levels && levels.length > 0) {
+        testLevels = Array.from(new Set(levels)).sort((a, b) => a - b);
+      } else if (this.game === 'poe2') {
+        const data = (await this.bridge.send<{ ok: true; gem: GemDataInfo }>({ cmd: 'getGemByName', name: gem.name })).gem;
+        ({ levels: testLevels, note } = poe2DefaultLevels(currentLevel, data));
+      } else {
+        testLevels = [];
+        for (let lv = Math.max(1, currentLevel - 1); lv <= Math.min(currentLevel + 4, 24); lv++) testLevels.push(lv);
+      }
 
       const probed = await this.gemVariantsUnlocked(
         'evaluate_gem_levels',
         skillGroupIndex,
         testLevels.map((level) => [{ op: 'set', group: skillGroupIndex, index: gemIndex, level }]),
       );
-      return testLevels.map((level, i) => {
+      const scaling = testLevels.map((level, i) => {
         const r = probed[i];
         const dps = r.stats ? toNumber(r.stats.CombinedDPS) : null;
         return { level, dps, dpsDelta: dps === null ? null : dps - baselineDPS, error: r.error };
       });
+      return { scaling, ...(note ? { note } : {}) };
     });
   }
 
   /**
    * The best support combination for an active skill in the main socket
    * group, searched on the probe engine (src/link-search.ts). Changes nothing.
+   * PoE2: at most POE2_MAX_LINK_SLOTS slots, and the family rules.
    */
   async findOptimalLinks(
     activeSkill: string,
@@ -2608,10 +2738,16 @@ export class BuildSession {
     options: { topN?: number; topAlternatives?: number } = {},
   ): Promise<OptimalLinksResult> {
     if (availableSlots < 1) throw new UserError('availableSlots must be >= 1');
+    const game = this.game;
+    if (game === 'poe2' && availableSlots + 1 > POE2_MAX_LINK_SLOTS) {
+      throw new UserError(
+        `availableSlots ${availableSlots + 1} is more than a Path of Exile 2 skill gem takes: at most ${POE2_MAX_LINK_SLOTS} (the skill gem and 5 support gems)`,
+      );
+    }
     return this.withLock(() =>
       findOptimalLinks(
         { send: (command) => this.bridge.send(command), probe: (request) => this.probeUnlocked(request) },
-        { activeSkill, supportSlots: availableSlots, constraints, topN: options.topN, topAlternatives: options.topAlternatives },
+        { activeSkill, supportSlots: availableSlots, constraints, topN: options.topN, topAlternatives: options.topAlternatives, game },
       ),
     );
   }
@@ -2740,7 +2876,7 @@ export class BuildSession {
       }
       return this.commitAfterUnlocked(entry, journal, { cmd: 'setConfig', options: { ...options } }, async () => {
         const after = await this.bridge.getStats();
-        return { before, after, diff: computeDiff(before, after) };
+        return { before, after, diff: computeDiff(before, after), ...(await this.commitNoteUnlocked()) };
       });
     });
   }
@@ -3592,6 +3728,10 @@ interface RawApplyChanges {
   flasks?: boolean;
   /** With `unchanged`: the variant listed attribute nodes (PoE2), all already set so. */
   attributes?: boolean;
+  /** The main skill set; PoE2 with a stat set: the index chosen and the granted effect it was chosen for. */
+  mainSkill?: { group: number; activeSkill?: number; statSet?: number; statSetEffect?: string } | null;
+  /** PoE2: gem `set` changes whose kept level the new gem lacks. */
+  levelChanged?: Array<{ change: number; from: number; to: number }>;
   /** PoE2 (see TreeEditApplied). */
   exactTree?: ExactTree;
   weaponSetChanged?: TreeNodeChange[];
@@ -3655,6 +3795,10 @@ export interface ApplyChangesResult extends StatDiffResult {
   attributesUnchanged?: boolean;
   /** The build's main skill after the change, when the variant set one. */
   mainSkill?: string | null;
+  /** PoE2: the main skill's stat set index, when the variant chose one. */
+  statSet?: number;
+  /** PoE2: gem `set` changes (by position in `gems`) whose kept level the new gem lacks, set to its natural maximum. */
+  levelChanged?: Array<{ change: number; from: number; to: number }>;
   /** The tree after the change (point counts), when nodes changed. */
   summary?: PassiveTreeSummary;
   /** PoE2: allocated nodes the change moved to another weapon set or switched to another attribute. */
@@ -3663,7 +3807,8 @@ export interface ApplyChangesResult extends StatDiffResult {
 }
 
 export interface CreateSocketGroupSpec {
-  gems: Array<{ name: string; level?: number; quality?: number; enabled?: boolean }>;
+  /** statSet (PoE2): the active gem's stat set, a 1-based index or a label. */
+  gems: Array<{ name: string; level?: number; quality?: number; enabled?: boolean; statSet?: number | string }>;
   slot?: string;
   label?: string;
   enabled?: boolean;
@@ -3675,6 +3820,8 @@ export interface SkillEditResult extends StatDiffResult {
   details: Record<string, unknown>;
   /** The build's main skill after the change. */
   mainSkill: string | null;
+  /** Nothing changed (set_main_skill with a statSet already as asked): nothing pushed or journaled. */
+  unchanged?: true;
 }
 
 export interface NewBuildSpec {
@@ -3894,6 +4041,20 @@ export interface SkillGemInstance {
   isSupport: boolean;
   color?: number;
   errMsg?: string | null;
+  /** PoE2 (lua/poe2/skills.lua): the support family (display name) and PoB's family ids. */
+  family?: string;
+  familyIds?: string[];
+  /** PoE2: a lineage support (one of each per build). */
+  isLineage?: boolean;
+  corrupted?: boolean;
+  corruptLevel?: number;
+  /** PoE2: a later support of the same family in the group replaces it (last full recalculation). */
+  superseded?: boolean;
+  /** PoE2: an active gem's stat set labels (when it has more than one) and the 1-based one it uses. */
+  statSets?: string[];
+  statSet?: number;
+  /** PoE2: Spirit the skill reserves at its level. */
+  spiritReservation?: number;
 }
 
 export interface SkillGroupInfo {
@@ -3914,8 +4075,9 @@ export interface GemDataInfo {
   variantId?: string;
   grantedEffectId?: string;
   isSupport: boolean;
-  isVaal: boolean;
-  isAwakened: boolean;
+  /** PoE1 only. */
+  isVaal?: boolean;
+  isAwakened?: boolean;
   naturalMaxLevel?: number;
   reqStr?: number;
   reqDex?: number;
@@ -3923,6 +4085,21 @@ export interface GemDataInfo {
   tags: string[];
   tagString?: string;
   color?: number;
+  /** PoE2 (lua/poe2/skills.lua). */
+  gemType?: string;
+  family?: string;
+  familyIds?: string[];
+  /** A support's tier from its name (Pierce II → 2). */
+  tier?: number;
+  /** PoB's gem tier (the uncut gem tier). */
+  gemTier?: number;
+  weaponRequirements?: string;
+  isLineage?: boolean;
+  isMeta?: boolean;
+  /** Levels Path of Building has for the gem. */
+  maxLevel?: number;
+  statSets?: string[];
+  spiritReservation?: number;
 }
 
 /**
@@ -3945,6 +4122,8 @@ export interface SupportCandidate {
   dps: number | null;
   dpsDelta: number | null;
   error: string | null;
+  /** PoE2: the support of the same family the candidate was tested in place of (not the weakest support). */
+  replaces?: { name: string; gemIndex: number };
 }
 
 export interface SupportComparison {
@@ -3952,6 +4131,28 @@ export interface SupportComparison {
   slotTested: number;
   baselineDPS: number;
   candidates: SupportCandidate[];
+}
+
+/** evaluate_gem_levels: the levels and, on PoE2 for a one-level support, a note. */
+/** One gem-change variant's numbers (gemVariantsUnlocked). */
+export interface GemVariantResult {
+  stats: Stats | null;
+  error: string | null;
+  /** PoE2: the first `set` whose kept level the new gem lacks. */
+  levelChanged?: { from: number; to: number };
+}
+
+export interface GemLevelReport {
+  scaling: GemLevelScaling[];
+  note?: string;
+}
+
+/** swap_gem: the stat diff plus what PoE2 changed or superseded. */
+export interface GemSwapResult extends StatDiffResult {
+  /** PoE2: the kept level the new gem lacks, and the level it got. */
+  levelChanged?: { from: number; to: number };
+  supersedes?: Array<{ index: number; name: string }>;
+  supersededBy?: Array<{ index: number; name: string }>;
 }
 
 export interface GemLevelScaling {

@@ -36,6 +36,7 @@ import { registerTradeTools } from './trade-search.js';
 import { registerStatWeights } from './stat-weights.js';
 import { createToolRegistrar } from './tool-registry.js';
 import { DEFAULT_LINK_POOL, EXHAUSTIVE_BUDGET, MAX_COMBINATIONS } from './link-search.js';
+import { POE2_MAX_LINK_SLOTS } from './poe2-skills.js';
 import { DEFAULT_MAX_POINTS, MAX_MAX_POINTS, MAX_SEARCH_FALLBACKS } from './tree-search.js';
 import { UserError, validateBuildSource, validateItemText, validateSlot } from './validation.js';
 
@@ -264,7 +265,8 @@ tools.engine<{ skillIndex?: number }>(
   'get_skill_breakdown',
   {
     description:
-      'Get detailed breakdown of a skill group: active gem, support gems (with levels and qualities), and DPS stats when it is the main skill group.',
+      'Get detailed breakdown of a skill group: active gem, support gems (with levels and qualities), and DPS stats when it is the main skill group. ' +
+      'Path of Exile 2: gems also carry `family` / `familyIds` (support family), `isLineage`, `superseded` (a later support of the same family in the group replaces it), `corrupted` / `corruptLevel`, an active gem its `statSets` and chosen `statSet` and `spiritReservation`; the stats add Spirit, SpiritReserved and SpiritUnreserved (PoE1-only stats are left out).',
     inputSchema: {
       skillIndex: z
         .number()
@@ -445,7 +447,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots gets an `error` (PoB would count only some of them, in no defined order).",
+      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, or a belt with fewer Charm Slots) gets an `error` (PoB would count only some of them, in no defined order, so the numbers could not be reproduced).",
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z
@@ -816,9 +818,12 @@ tools.engine<{ keystone: string }>(
 // Phase 5 tools: skill gems
 // ---------------------------------------------------------------------------
 
-/** A gem with its index, name, level and quality, plus disabled / count / error only when they apply. */
+/** PoE2 gem fields list_skill_groups keeps in its summary (lua/poe2/skills.lua; absent on PoE1). */
+const POE2_GEM_SUMMARY_FIELDS = ['family', 'isLineage', 'superseded', 'corrupted', 'corruptLevel', 'statSets', 'statSet', 'spiritReservation'] as const;
+
+/** A gem with its index, name, level and quality, plus disabled / count / error (and the PoE2 fields) only when they apply. */
 function compactGem(gem: SkillGemInstance): Record<string, unknown> {
-  return {
+  const out: Record<string, unknown> = {
     index: gem.index,
     name: gem.name,
     level: gem.level,
@@ -827,6 +832,10 @@ function compactGem(gem: SkillGemInstance): Record<string, unknown> {
     ...(gem.count !== undefined && gem.count !== 1 ? { count: gem.count } : {}),
     ...(gem.errMsg ? { errMsg: gem.errMsg } : {}),
   };
+  for (const key of POE2_GEM_SUMMARY_FIELDS) {
+    if (gem[key] !== undefined) out[key] = gem[key];
+  }
+  return out;
 }
 
 tools.engine<{ detail?: 'summary' | 'full' }>(
@@ -835,13 +844,14 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
     description:
       'List every socket group (skill setup) with active gems, support gems, slot, label, and which group is the main skill. ' +
       'Each gem has its `index` in the group (the 1-based index swap_gem and evaluate_changes take), name, level and quality, plus `enabled: false` / `count` / `errMsg` only when they apply; ' +
-      '`detail: "full"` returns every gem field (gem and skill ids, color, isSupport).',
+      '`detail: "full"` returns every gem field (gem and skill ids, color, isSupport). ' +
+      'Path of Exile 2: gems also carry `family` (support family), `isLineage`, `superseded` (a later support of the same family in the group replaces it: Path of Building applies one per family), `corrupted` / `corruptLevel`, an active gem with several stat sets its `statSets` labels and chosen `statSet` (set_main_skill `statSet` changes it), and `spiritReservation`; `warnings` lists what Path of Building warns about (a lineage support socketed more than once in the build, more skill groups than skill slots).',
     inputSchema: {
       detail: detailSchema.optional().describe('"summary" (default) or "full" (every gem field).'),
     },
   },
   async ({ detail }, session) => {
-    const groups = await session.listSkillGroups();
+    const { groups, warnings } = await session.listSkillGroupsReport();
     const gems = (list: SkillGemInstance[]) => (detail === 'full' ? list : list.map(compactGem));
     const formatted = groups.map((g) => ({
       index: g.index,
@@ -852,7 +862,7 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
       activeGems: gems(g.gems.filter((gem) => !gem.isSupport)),
       supportGems: gems(g.gems.filter((gem) => gem.isSupport)),
     }));
-    return { count: formatted.length, groups: formatted };
+    return { count: formatted.length, groups: formatted, ...(warnings ? { warnings } : {}) };
   },
 );
 
@@ -860,7 +870,8 @@ tools.engine<{ name: string }>(
   'lookup_gem',
   {
     description:
-      'Look up gem metadata by name (active or support). Returns tags, color, requirements, max level, and whether it is a support / vaal / awakened gem.',
+      'Look up gem metadata by name (active or support). Returns tags, color, requirements, max level, and whether it is a support / vaal / awakened gem. ' +
+      "Path of Exile 2 (no vaal / awakened flags): `gemType`, `family` / `familyIds` (a support's family: Path of Building applies one support of a family per group, the later one), `tier` (a support's tier from its name, e.g. Pierce II = 2), `gemTier`, `weaponRequirements`, `isLineage`, `isMeta`, `maxLevel` (levels Path of Building has; supports have one), an active gem's `statSets` labels and `spiritReservation`.",
     inputSchema: {
       name: z.string().min(1).describe('Gem name. Fuzzy abbreviations supported (e.g. "Mlts" → Multistrike).'),
     },
@@ -870,21 +881,23 @@ tools.engine<{ name: string }>(
   },
 );
 
-tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean }>(
+tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean; activeSkill?: string }>(
   'list_available_supports',
   {
     description:
-      'List all support gems known to PoB. Optionally filter by tag overlap with an active skill (coarse — does not replicate full PoB CanSupport logic).',
+      'List all support gems known to PoB. Optionally filter by tag overlap with an active skill (coarse — does not replicate full PoB CanSupport logic), or with `activeSkill` to the supports Path of Building\'s own compatibility check lets support that skill (what find_optimal_links searches). ' +
+      'Path of Exile 2: each support carries `family` / `familyIds`, `tier` and `isLineage` (see lookup_gem); there are no Awakened gems, so `includeAwakened: true` is refused.',
     inputSchema: {
       activeSkillTags: z
         .array(z.string().min(1))
         .optional()
         .describe('Tags to require on the support (e.g. ["spell","cold"]). Support must share at least one tag.'),
-      includeAwakened: z.boolean().optional().describe('Include Awakened variants (default false).'),
+      includeAwakened: z.boolean().optional().describe('[PoE1 only] Include Awakened variants (default false).'),
+      activeSkill: z.string().min(1).optional().describe('Active skill gem name: only supports PoB lets support it.'),
     },
   },
-  async ({ activeSkillTags, includeAwakened }, session) => {
-    const supports = await session.getAvailableSupports(activeSkillTags, includeAwakened ?? false);
+  async ({ activeSkillTags, includeAwakened, activeSkill }, session) => {
+    const supports = await session.getAvailableSupports(activeSkillTags, includeAwakened ?? false, activeSkill);
     return { count: supports.length, supports };
   },
 );
@@ -893,7 +906,8 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; newGemName: string; le
   'swap_gem',
   {
     description:
-      "Swap a single gem in a skill group (as PoB does: the new gem keeps the old one's level and quality unless given) and return the stat diff, evaluated through Path of Building's own calculator in milliseconds; the build never changes and nothing is pushed to undo. An unknown gem or bad index is an error.",
+      "Swap a single gem in a skill group (as PoB does: the new gem keeps the old one's level, quality and corruption unless given) and return the stat diff, evaluated through Path of Building's own calculator in milliseconds; the build never changes and nothing is pushed to undo. An unknown gem or bad index is an error. " +
+      "Path of Exile 2: a kept level the new gem does not have (e.g. a level 20 skill gem replaced by a support, which has one level) becomes the new gem's natural maximum, reported as `levelChanged` {from, to}; a level given that the gem lacks is refused. A support of the same family as another support in the group is reported in `supersedes` (earlier ones it replaces) or `supersededBy` (later ones that replace it: it then does nothing), with a `note`.",
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based index from list_skill_groups.'),
       gemIndex: z.number().int().positive().describe('1-based index of the gem within the group.'),
@@ -904,7 +918,12 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; newGemName: string; le
   },
   async ({ skillGroupIndex, gemIndex, newGemName, level, quality }, session) => {
     const result = await session.swapGemWithDiff(skillGroupIndex, gemIndex, newGemName, level, quality);
-    return summarizeStatDiff(result);
+    return {
+      ...(summarizeStatDiff(result) as object),
+      ...(result.levelChanged ? { levelChanged: result.levelChanged } : {}),
+      ...(result.supersedes ? { supersedes: result.supersedes } : {}),
+      ...(result.supersededBy ? { supersededBy: result.supersededBy } : {}),
+    };
   },
 );
 
@@ -912,7 +931,8 @@ tools.engine<{ skillGroupIndex: number; candidates: string[] }>(
   'compare_supports',
   {
     description:
-      "Identify the weakest enabled support in a skill group (the smallest CombinedDPS loss when removed) and rank candidate replacements (each at level 20 / quality 20 in its place) by resulting DPS, evaluated through Path of Building's own calculator in milliseconds; the build never changes. A candidate PoB refuses (e.g. an unknown gem name) is listed with its `error` and null `dps` / `dpsDelta`, after the others.",
+      "Identify the weakest enabled support in a skill group (the smallest CombinedDPS loss when removed) and rank candidate replacements (each at level 20 / quality 20 in its place) by resulting DPS, evaluated through Path of Building's own calculator in milliseconds; the build never changes. A candidate PoB refuses (e.g. an unknown gem name) is listed with its `error` and null `dps` / `dpsDelta`, after the others. " +
+      "Path of Exile 2: candidates go in at their one level and quality 0, and a candidate of the same support family as a support in the group (e.g. Pierce II for Pierce I) is tested in that support's place instead of the weakest one's, reported as `replaces` {name, gemIndex} (Path of Building applies one support of a family per group).",
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based index of the skill group.'),
       candidates: z
@@ -931,7 +951,7 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; levels?: number[] }>(
   'evaluate_gem_levels',
   {
     description:
-      "Show how DPS scales with gem level for a specific gem, evaluated through Path of Building's own calculator in milliseconds (the build never changes). Default tests the current level -1 through +4 (capped at 24); pass `levels` to override. A level PoB refuses has its `error` and null `dps` / `dpsDelta`.",
+      "Show how DPS scales with gem level for a specific gem, evaluated through Path of Building's own calculator in milliseconds (the build never changes). Default tests the current level -1 through +4 (capped at 24; Path of Exile 2: at the gem's last level, and a support gem, which has one level, gets [1] and a `note`); pass `levels` to override. A level PoB refuses (PoE2: one the gem does not have) has its `error` and null `dps` / `dpsDelta`.",
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based skill group index.'),
       gemIndex: z.number().int().positive().describe('1-based gem index within the group.'),
@@ -942,8 +962,8 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; levels?: number[] }>(
     },
   },
   async ({ skillGroupIndex, gemIndex, levels }, session) => {
-    const scaling = await session.evaluateGemLevels(skillGroupIndex, gemIndex, levels);
-    return { count: scaling.length, scaling };
+    const { scaling, note } = await session.evaluateGemLevelReport(skillGroupIndex, gemIndex, levels);
+    return { count: scaling.length, scaling, ...(note ? { note } : {}) };
   },
 );
 
@@ -951,7 +971,8 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
   'find_optimal_links',
   {
     description:
-      "Find the best support gem combination for an active skill in the main skill group (its gems are replaced by the active skill, the locked `constraints` and the candidates, each at its natural maximum level capped at 20, e.g. 3 for Empower, and quality 20), evaluated through Path of Building's own calculator; the build never changes. Every support PoB's own compatibility check lets support the skill (after the locked supports add their skill types; Awakened gems left out) is scored alone, then combinations of the best `topN` are searched: exhaustively when they fit the budget (" + EXHAUSTIVE_BUDGET + " combinations), otherwise exhaustively over the best singles the budget allows and then improved by pairwise swaps with the rest of the pool (at most " + MAX_COMBINATIONS + " combinations in all). About 1-3 seconds for a 6-link. Returns `bestCombination`, `bestDPS`, `baselineDPS` (the build as it is) and `dpsDelta`, `bestGroup` (the evaluated group with levels), the `mainGroup` replaced, `singleSupportDPS` (the pool), `topAlternatives`, and `search` (method, supports and combinations evaluated, skipped supports).",
+      "Find the best support gem combination for an active skill in the main skill group (its gems are replaced by the active skill, the locked `constraints` and the candidates, each at its natural maximum level capped at 20, e.g. 3 for Empower, and quality 20), evaluated through Path of Building's own calculator; the build never changes. Every support PoB's own compatibility check lets support the skill (after the locked supports add their skill types; Awakened gems left out) is scored alone, then combinations of the best `topN` are searched: exhaustively when they fit the budget (" + EXHAUSTIVE_BUDGET + " combinations), otherwise exhaustively over the best singles the budget allows and then improved by pairwise swaps with the rest of the pool (at most " + MAX_COMBINATIONS + " combinations in all). About 1-3 seconds for a 6-link. Returns `bestCombination`, `bestDPS`, `baselineDPS` (the build as it is) and `dpsDelta`, `bestGroup` (the evaluated group with levels), the `mainGroup` replaced, `singleSupportDPS` (the pool), `topAlternatives`, and `search` (method, supports and combinations evaluated, skipped supports). " +
+      "Path of Exile 2: the links are the support gems socketed in the skill gem, so `availableSlots` is at most " + POE2_MAX_LINK_SLOTS + " (the skill gem and 5 supports); supports go in at their one level and quality 0, the active skill keeps the level, quality and stat set it has in the main group; Path of Building applies one support of a family per group, so locked supports of one family are refused and the search never combines two of a family (the pool keeps the best of each); a meta gem is refused as `activeSkill`; `lineageConflict` lists lineage supports of `bestGroup` that another group also uses (Path of Building allows one of each).",
     inputSchema: {
       activeSkill: z.string().min(1).describe('Active skill gem name (e.g. "Vortex").'),
       availableSlots: z
@@ -959,7 +980,7 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
         .int()
         .min(1)
         .max(7)
-        .describe('Total gem slots including the active skill (e.g. 6 for a 6-link).'),
+        .describe(`Total gem slots including the active skill (e.g. 6 for a 6-link; Path of Exile 2: at most ${POE2_MAX_LINK_SLOTS}).`),
       constraints: z
         .array(z.string().min(1))
         .optional()
