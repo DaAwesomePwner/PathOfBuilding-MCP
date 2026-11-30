@@ -73,45 +73,72 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
   portable / `%LOCALAPPDATA%\Programs` equivalents, and the macOS / Linux
   equivalents of the PoE1 list. A path whose install is the other game is
   refused with a message naming the right env var / `game`. `LUAJIT_PATH` and
-  the LuaJIT probes are shared.
-- **Saved config v2:** `{ version: 2, luajitPath?, games: { poe1?: { pobPath,
-  pobVersion, savedAt }, poe2?: {...} } }`. A v1 file (`{ pobPath, luajitPath,
-  pobVersion, savedAt }`) is read as `poe1` and rewritten as v2 only on the
-  next save. The saved `luajitPath` is re-checked as today.
+  the LuaJIT probes are shared. As `POB_PATH` does today, a set but invalid
+  `POB2_PATH` skips PoE2 auto-detect (tests that need "PoE2 unconfigured" set
+  it to a missing folder). The uninstall key name of the PoE2 edition is taken
+  from PoB-PoE2's installer sources when they name it, else
+  `Path of Building Community (PoE2)`.
+- **Saved config v2:** `{ version: 2, pobPath?, luajitPath?, pobVersion?,
+  savedAt?, games: { poe1?: { pobPath, luajitPath?, pobVersion, savedAt },
+  poe2?: {...} } }`. Each game keeps its own `luajitPath` (configuring one
+  game never changes the other's); the top-level fields mirror `games.poe1` so
+  an older server still reads its PoE1 entry. A v1 file (top-level fields only)
+  is read as `poe1` and rewritten as v2 only on the next save. Every save is a
+  read-merge-write of the file under one in-process mutex (configuring PoE2
+  keeps the PoE1 entry, and vice versa). Each saved `luajitPath` is re-checked
+  at startup as today.
 - **One `EngineManager` per game** in an `EngineRegistry` (`Map<Game,
   EngineManager>`), each with its own gate, temporary-engine mutex and
   readiness state; the `CrashLedger` stays one instance (its keys already
-  differ per install). Both managers pre-warm in the background after connect
-  only when their paths resolve; an unresolvable game stays unconfigured
-  silently until a tool asks for it. The invariant becomes "one persistent
-  engine per game".
-- **Bridge handshake:** the bridge reports `game` in its ready line (detected
-  from PoB itself, below); `LuaBridge` refuses a ready line whose game is not
-  the manager's (startup error, not a strike).
+  differ per install). Only the PoE1 manager pre-warms in the background after
+  connect (as today); the PoE2 engine boots on the first call that resolves to
+  `poe2`, so PoE1 behaviour, LuaJIT process counts and the unconfigured flow
+  are unchanged for users and tests who never use PoE2. Elicitation of a
+  missing path happens once per game, on the first call for that game. The
+  invariant becomes "one persistent engine per game"; temporary engines are
+  one at a time per game (up to two persistent plus two temporary LuaJIT
+  processes); `CLAUDE.md` and the decision log are reworded in phase 4.
+- **Bridge handshake:** the ready line is `{"ok":true,"ready":true,"game":
+  "poe1"|"poe2"}` (detected from PoB itself, below); a ready line without
+  `game` (an older bridge) means `poe1`. Before spawning, the manager already
+  checks the install's game (`inspectPoBInstall`), so a mismatch on the ready
+  line means the TypeScript and Lua detection disagree: `LuaBridge` treats it
+  as a failed startup (the process is killed and it is a strike, as every
+  failed startup is), so it can never loop without tripping the breaker.
 - **Tool tags.** `TOOL_GAMES: Record<string, 'poe1' | 'poe2' | 'both'>` next
   to `TOOL_ANNOTATIONS` in `src/tool-registry.ts`; `test:server` checks every
   tool has one. The registrar prefixes the description with the tag and, for
   engine tools, adds an optional `game: 'poe1' | 'poe2'` argument to the
   schema (described once: "Which game's engine; default: the active game").
-- **Active game.** Explicit `game` → the active game → the only game whose
-  install resolves → `poe1`. The active game is the game of the most recent
-  successful `load_build` / `new_build` / `reset_build` (any game); an explicit
-  `game` on other calls does not change it. A game-only tool whose resolved
+  The registrar strips `game` from the arguments before calling the handler.
+- **Active game.** Explicit `game` → the active game → `poe1`. The game of a
+  call is resolved **once, at call entry**, before the call waits for any gate
+  or lock, and never changes during the call. The active game is set by a
+  successful `load_build` / `new_build` / `reset_build`, and by any successful
+  call that changes a build (every tool without `readOnlyHint`, e.g.
+  `allocate_nodes`, `undo_last_change`) that was given an explicit `game`; an
+  explicit `game` on a read-only call does not change it. So after
+  `allocate_nodes({game:'poe1'})`, a bare `undo_last_change()` undoes the
+  PoE1 change. Replies of `load_build`, `new_build`, `reset_build`,
+  `undo_last_change`, `export_build` and every build-changing tool carry
+  `game`. A game-only tool whose resolved
   game it does not support returns a `UserError` ("`<tool>` is PoE1 only; the
   active build is PoE2 — pass game: 'poe1' to use the PoE1 engine's build").
   Plain tools: `configure_pob_path` (`game` optional, default: detected from
   the folder), `get_engine_info` (both engines plus `activeGame`),
   `reload_engine` (`game`, default the active game), `list_scenarios`
   (per game).
-- **`load_build` infers the game** from the decoded XML's root element (after
+- **`load_build` infers the game** from the decoded XML's root element, matched
+  by exact element name (`<PathOfBuilding2` must not count as
+  `<PathOfBuilding`; today's checks are prefix matches) (after
   `resolveBuildSource`, before the lock), refuses a `game` argument that
   disagrees, loads into that game's engine and returns `game`. Build-source
   validation accepts either root (`src/validation.ts`, `src/build-source.ts`).
   Accepted link hosts stay pastebin.com and pobb.in (pobb.in serves both
   games); poe.ninja stays refused (decision log). maxroll / poe2db are not
   added in this goal.
-- **Cross-game refusals:** `compare_builds` (side B must be the loaded build's
-  game), samples (below).
+- **Cross-game refusals:** `compare_builds` (side B, and the `against` build,
+  must be the loaded build's game), samples (below).
 - **Samples:** sample file v2 adds `game`; a v1 file is `poe1`. A sample's game
   is its first build's game (or an explicit `game` on `add_sample_builds`);
   builds of another game are listed under `failed`. `community_gap_report`
@@ -124,9 +151,10 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
 
 ### Game detection and PoE2 code (Lua)
 
-- `bridge.lua` detects the game once at boot from PoB itself (the build XML
-  root it writes, `PathOfBuilding2`, or an equivalent PoB-provided marker,
-  never the folder name) and exposes `GAME` (`"poe1"` / `"poe2"`) to
+- `bridge.lua` detects the game once at boot from PoB itself: the root element
+  of PoB's own save of the build it has open after boot (`PathOfBuilding2` on
+  PoB-PoE2, from `Modules/Build.lua`'s save), never the folder name or the
+  version number (PoE2's `GameVersions` will change at 1.0), and exposes `GAME` (`"poe1"` / `"poe2"`) to
   `probe.lua`. It is reported in the ready line.
 - **PoE1 behaviour stays byte-identical.** PoE2-only code lives in new files
   under `lua/poe2/` where practical (loaded only when `GAME == "poe2"`,
@@ -135,10 +163,21 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
   or, better, on a feature check of PoB (`type(tab.UpdateSocketGroups) ==
   "function"`, `ImportFromNodeList` arity, `spec.hashOverrides`), never on a
   PoB version number.
-- **Roots:** `loadXML` accepts the running game's root and refuses the other
-  game's with a `UserError` ("this is a Path of Exile 2 build; load it with
-  game: 'poe2'"). `new_build`'s request uses the running game's root; the
-  bridge writes `classInternalId` / `ascendancyInternalId` on PoE2.
+- **Roots:** `loadXML` accepts the running game's root (exact element name)
+  and refuses the other game's with a `UserError` ("this is a Path of Exile 2
+  build; load it with game: 'poe2'"). **Contract between TS and Lua:** the
+  internal new-build request stays exactly what `newBuildRequestXML` writes
+  today (`<PathOfBuilding><MCPNewBuild …/></PathOfBuilding>`) on both games;
+  the bridge recognises it before the root check on either game, and the blank
+  build it then writes and loads uses the running game's root, with
+  `classInternalId` / `ascendancyInternalId` on PoE2.
+- **Weapon set 2 on export:** PoB-PoE2's save writes `<WeaponSetN>` only while
+  `#weaponSets > 0` (`PassiveSpec.lua:271`), so a tree with weapon-set-2 nodes
+  but none in set 1 loses them on save, and they come back as main-tree nodes.
+  The bridge's `exportXML` (used by `export_build`, engine-swap carry and the
+  compare / sample snapshots) adds the missing `WeaponSetN` elements to each
+  spec from the spec state; PoB files are never patched. A round-trip test
+  covers it.
 - **Tree state** carries per-node `allocMode` (weapon set), `hashOverrides`
   (attribute choices) and excludes item-granted passives; capture, restore,
   `treeStateDifferences`, the probe fingerprint, undo and crash replay are
@@ -154,7 +193,7 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
 
 - **Weapon-set passives:** `allocate_nodes`, `evaluate_changes` /
   `apply_changes` variants and the tree searches take `weaponSet: 1 | 2`
-  (`[PoE2 only]`; default 0 = the main tree), set as PoB's `spec.allocMode`
+  (`[PoE2 only]`; omitted = the main tree), set as PoB's `spec.allocMode`
   around `AllocNode` and journaled. `get_passive_tree` reports the weapon-set
   budgets and each allocated node's set.
 - **Attribute choices:** allocating an attribute node takes `attribute:
@@ -192,6 +231,11 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
   level. A tool stays `poe1` until its PoE2 path is implemented and tested.
 - `[PoE1+PoE2]`: every other tool, once its phase lands. Interim: the tags are
   promoted per phase; a tool whose PoE2 path is not done yet stays `poe1`.
+  End of phase 1: the plain tools (`configure_pob_path`, `get_engine_info`,
+  `reload_engine`, `list_scenarios`) and `load_build`, `reset_build`,
+  `new_build`, `export_build`, `get_stats`, `undo_last_change` are `both`.
+  Before T2 merges, T1 tests PoE2 routing with `get_stats` on PoB-PoE2's blank
+  boot build; full PoE2 loads are tested once both have merged.
 
 ### 1.0 readiness
 
