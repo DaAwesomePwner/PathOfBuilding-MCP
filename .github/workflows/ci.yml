@@ -94,13 +94,12 @@ jobs:
       - name: Clone Path of Building (PoE2) ${{ env.POB2_TAG }}
         shell: bash
         run: |
-          git -c advice.detachedHead=false clone --depth 1 --branch "$POB2_TAG"             https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2 "$RUNNER_TEMP/pob2-src"
+          git -c advice.detachedHead=false clone --depth 1 --branch "$POB2_TAG" \
+            https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2 "$RUNNER_TEMP/pob2-src"
           git -C "$RUNNER_TEMP/pob2-src" log -1 --format='PoB-PoE2 %H %cs'
           mkdir "$RUNNER_TEMP/pob2"
           cp -R "$RUNNER_TEMP/pob2-src/src/." "$RUNNER_TEMP/pob2-src/runtime/." "$RUNNER_TEMP/pob2/"
-          for f in manifest.xml changelog.txt help.txt LICENSE.md; do
-            if [ -f "$RUNNER_TEMP/pob2-src/$f" ]; then cp "$RUNNER_TEMP/pob2-src/$f" "$RUNNER_TEMP/pob2/"; fi
-          done
+          cp "$RUNNER_TEMP/pob2-src"/{manifest.xml,changelog.txt,help.txt,LICENSE.md} "$RUNNER_TEMP/pob2/"
 
       - name: Test (npm run test:all)
         shell: bash

@@ -38,7 +38,7 @@ import {
   SampleStore,
   sampleSlug,
 } from './sample-store.js';
-import type { EngineCallContext, ToolRegistrar } from './tool-registry.js';
+import type { ToolRegistrar } from './tool-registry.js';
 import { detectBuildSourceKind, parseBuildURL, UserError } from './validation.js';
 
 export const MAX_ADD_BUILDS = 20;
@@ -61,57 +61,25 @@ const ENTRY_BYTES_PER_CODE_CHAR = 5;
 // Engines by game
 // ---------------------------------------------------------------------------
 
-/** The engines a sample call may use, by game. */
-export interface SampleEngines {
-  /** The game's engine manager, or null when this call has none for it (never starts anything). */
-  get(game: Game): EngineManager | null;
-  /**
-   * Runs `fn` with the game's engine inside that engine's gate slot, so a
-   * temporary engine started in it follows the `withTemporaryEngine` rules
-   * (the manager's paths resolved, swaps wait for the call).
-   */
-  run<T>(game: Game, fn: (engine: EngineManager) => Promise<T>): Promise<T>;
-}
-
-/** What the sample functions take: a game's engine manager (its caller holds its gate slot) or per-game engines. */
-export type SampleEngineSource = EngineManager | SampleEngines;
-
-function sampleEngines(source: SampleEngineSource): SampleEngines {
-  if (!('game' in source)) return source;
-  const only = source;
-  const get = (game: Game): EngineManager | null => (game === only.game ? only : null);
-  return {
-    get,
-    run: (game, fn) => {
-      const engine = get(game);
-      if (!engine) throw new UserError(noEngineText(game, only.game));
-      return fn(engine);
-    },
-  };
-}
-
-const noEngineText = (want: Game, have: Game): string =>
-  `No ${GAME_INFO[want].short} engine is available to this call (it has the ${GAME_INFO[have].short} engine only).`;
-
 /**
- * Per-game engines from a lookup (the registry's `get`). `current` is the
- * engine whose gate slot the calling tool already holds: it is used as it is,
- * every other game's engine is entered with its own `run` (nesting the same
- * gate could deadlock behind a waiting engine swap).
+ * A game's engine manager, or null when this caller has none for it. Only
+ * list_samples uses it (the PoB version a sample's snapshots are compared with);
+ * it never starts or enters an engine. add_sample_builds works on the one
+ * engine it is routed to (`prepareAddSampleBuilds`).
  */
-export function sampleEnginesFrom(get: (game: Game) => EngineManager, current?: EngineManager): SampleEngines {
-  return {
-    get,
-    run: (game, fn) => {
-      const engine = get(game);
-      return engine === current ? fn(engine) : engine.run(() => fn(engine));
-    },
-  };
+export type EngineLookup = (game: Game) => EngineManager | null;
+
+/** A lookup, or one manager (which knows its own game only). */
+export type SampleEngineSource = EngineManager | EngineLookup;
+
+function engineLookup(source: SampleEngineSource): EngineLookup {
+  if (typeof source === 'function') return source;
+  return (game) => (game === source.game ? source : null);
 }
 
 /** PoB version of a game's engine, null when this call has none, its paths do not resolve or the version is unknown. */
-function versionOf(engines: SampleEngines, game: Game): string | null {
-  const engine = engines.get(game);
+function versionOf(lookup: EngineLookup, game: Game): string | null {
+  const engine = lookup(game);
   return engine && engine.isConfigured() ? engine.pobVersion() : null;
 }
 
@@ -288,11 +256,24 @@ export async function freshSampleSnapshots(
 // add_sample_builds
 // ---------------------------------------------------------------------------
 
+/** One build argument after its source was decoded or downloaded. */
+interface ResolvedBuild {
+  index: number;
+  arg: string;
+  source: string;
+  label?: string;
+  /** The build XML, or why it could not be had (a download or decode error). */
+  xml?: string;
+  error?: string;
+}
+
 export interface AddSampleBuildsArgs {
   sample: string;
   builds: Array<{ source: string; label?: string }>;
   /** The sample's game when the caller named one explicitly; a new sample otherwise takes its first build's. */
   game?: Game;
+  /** Internal: the sources `prepareAddSampleBuilds` already decoded / downloaded, so the routed call does not fetch twice. */
+  resolved?: ResolvedBuild[];
 }
 
 /** The sample's file when it exists; null when it does not and one more may be created. */
@@ -304,22 +285,9 @@ async function existingSample(store: SampleStore, name: string): Promise<SampleF
   return file;
 }
 
-const fileBytes = (file: SampleFile): number => Buffer.byteLength(`${JSON.stringify(file)}\n`, 'utf8');
-
-/**
- * Decode, deduplicate and read new builds (one temporary engine), then save
- * them. Nothing is saved when the temporary engine fails; a build PoB refuses
- * is reported under `failed` and the others are still added.
- */
-export async function addSampleBuilds(
-  engineSource: SampleEngineSource,
-  store: SampleStore,
-  args: AddSampleBuildsArgs,
-  options: TemporaryEngineOptions = {},
-): Promise<Record<string, unknown>> {
+/** The arguments checked (UserError), each build's source validated and its label cleaned. */
+function checkedAddArgs(args: AddSampleBuildsArgs): { name: string; inputs: Array<Omit<ResolvedBuild, 'xml' | 'error'>> } {
   sampleSlug(args.sample);
-  const engines = sampleEngines(engineSource);
-  const name = args.sample.trim();
   if (args.game !== undefined && !isGame(args.game)) throw new UserError(`game: use one of ${GAMES.map((g) => `'${g}'`).join(', ')}.`);
   if (!Array.isArray(args.builds) || args.builds.length < 1 || args.builds.length > MAX_ADD_BUILDS) {
     throw new UserError(`builds: give 1-${MAX_ADD_BUILDS} builds per call (got ${Array.isArray(args.builds) ? args.builds.length : 'none'}).`);
@@ -330,16 +298,12 @@ export async function addSampleBuilds(
     source: checkedSource(b?.source, `builds[${index}].source`),
     label: cleanLabel(b?.label),
   }));
-  const existing = await existingSample(store, name);
-  if (existing && args.game !== undefined && args.game !== existing.game) {
-    throw new UserError(
-      `Sample "${name}" holds ${sampleGameText(existing.game)} builds, so game: '${args.game}' does not fit it. ` +
-        `A sample holds builds of one game; use another sample name for ${GAME_INFO[args.game].short} builds.`,
-    );
-  }
+  return { name: args.sample.trim(), inputs };
+}
 
-  // Downloads and decoding happen before any engine work.
-  const resolved = await Promise.all(
+/** Downloads and decoding: a source that cannot be had keeps its error. No engine is involved. */
+async function resolveInputs(inputs: Array<Omit<ResolvedBuild, 'xml' | 'error'>>): Promise<ResolvedBuild[]> {
+  return Promise.all(
     inputs.map(async (b) => {
       try {
         return { ...b, xml: await resolvedSource(b.source, b.arg) };
@@ -349,20 +313,74 @@ export async function addSampleBuilds(
       }
     }),
   );
-  // The sample's game: the explicit one, else the existing sample's, else the first build whose root element names a game, else PoE1.
-  const sampleGame: Game =
-    args.game ??
+}
+
+/**
+ * The sample's game: the explicit one, else the existing sample's, else the
+ * first build whose root element names a game, else PoE1. An explicit game
+ * that contradicts the existing sample is a UserError.
+ */
+function decideSampleGame(name: string, explicit: Game | undefined, existing: SampleFile | null, resolved: ResolvedBuild[]): Game {
+  if (existing && explicit !== undefined && explicit !== existing.game) {
+    throw new UserError(
+      `Sample "${name}" holds ${sampleGameText(existing.game)} builds, so game: '${explicit}' does not fit it. ` +
+        `A sample holds builds of one game; use another sample name for ${GAME_INFO[explicit].short} builds.`,
+    );
+  }
+  return (
+    explicit ??
     existing?.game ??
-    resolved.map((r) => ('xml' in r ? gameOfBuildXML(r.xml) : null)).find((g): g is Game => g !== null) ??
-    'poe1';
+    resolved.map((r) => (r.xml !== undefined ? gameOfBuildXML(r.xml) : null)).find((g): g is Game => g !== null) ??
+    'poe1'
+  );
+}
+
+/**
+ * Routing for add_sample_builds (the registrar's `route`, which runs before
+ * any engine gate): works out the sample's game without an engine (explicit
+ * game, else the existing sample's, else the first build's root element;
+ * downloads happen here) and returns it with the arguments carrying the
+ * resolved sources. The call then runs on that game's engine only, so it
+ * never holds, enters or boots another game's engine.
+ */
+export async function prepareAddSampleBuilds(
+  store: SampleStore,
+  args: AddSampleBuildsArgs,
+  explicit?: Game,
+): Promise<{ game: Game; args: AddSampleBuildsArgs }> {
+  const asked: AddSampleBuildsArgs = { ...args, game: explicit ?? args.game };
+  const { name, inputs } = checkedAddArgs(asked);
+  const existing = await existingSample(store, name);
+  const resolved = asked.resolved ?? (await resolveInputs(inputs));
+  return { game: decideSampleGame(name, asked.game, existing, resolved), args: { ...asked, resolved } };
+}
+
+const fileBytes = (file: SampleFile): number => Buffer.byteLength(`${JSON.stringify(file)}\n`, 'utf8');
+
+/**
+ * Decode, deduplicate and read new builds (one temporary engine), then save
+ * them. Nothing is saved when the temporary engine fails; a build PoB refuses
+ * is reported under `failed` and the others are still added.
+ */
+export async function addSampleBuilds(
+  engine: EngineManager,
+  store: SampleStore,
+  args: AddSampleBuildsArgs,
+  options: TemporaryEngineOptions = {},
+): Promise<Record<string, unknown>> {
+  const { name, inputs } = checkedAddArgs(args);
+  const existing = await existingSample(store, name);
+  // Downloads and decoding happen before any engine work (already done when the call was routed).
+  const resolved = args.resolved ?? (await resolveInputs(inputs));
+  const sampleGame = decideSampleGame(name, args.game, existing, resolved);
   const why = args.game !== undefined ? ` (game: '${args.game}')` : existing ? '' : ' (the first build added decides)';
   const failed: Array<{ index: number; label?: string; error: string }> = [];
   const duplicates: Array<{ id: string; label?: string }> = [];
-  const fresh: Array<(typeof inputs)[number] & { xml: string; id: string; code: string }> = [];
+  const fresh: Array<ResolvedBuild & { xml: string; id: string; code: string }> = [];
   const known = new Set(existing?.builds.map((b) => b.id) ?? []);
   for (const r of resolved) {
-    if ('error' in r) {
-      failed.push({ index: r.index, ...withLabel(r.label), error: r.error });
+    if (r.xml === undefined) {
+      failed.push({ index: r.index, ...withLabel(r.label), error: r.error ?? 'the build could not be read' });
       continue;
     }
     // A build of the other game (by its root element) is never saved here; a root of neither game is left to Path of Building to refuse.
@@ -383,7 +401,7 @@ export async function addSampleBuilds(
       continue;
     }
     known.add(id);
-    fresh.push({ ...r, id, code: encodeBuildCode(r.xml) });
+    fresh.push({ ...r, xml: r.xml, id, code: encodeBuildCode(r.xml) });
   }
   const count = existing?.builds.length ?? 0;
   if (count + fresh.length > MAX_SAMPLE_BUILDS) {
@@ -412,11 +430,15 @@ export async function addSampleBuilds(
   });
   if (!fresh.length) return reply(count, []);
 
-  // One temporary engine of the sample's game, whatever game the loaded build is.
-  const { reads, version } = await engines.run(sampleGame, async (engine) => ({
-    reads: await readSampleBuilds(engine, fresh.map((b) => ({ label: `builds[${b.index}]`, xml: b.xml })), options, 'add_sample_builds'),
-    version: engine.pobVersion() ?? UNKNOWN_VERSION,
-  }));
+  // One temporary engine of the sample's game: the call was routed to that game's engine, the only one it uses.
+  if (engine.game !== sampleGame) {
+    throw new UserError(
+      `Sample "${name}" holds ${sampleGameText(sampleGame)} builds but this call runs on the ${sampleGameText(engine.game)} engine ` +
+        '(the sample changed meanwhile); retry add_sample_builds. Nothing was added.',
+    );
+  }
+  const reads = await readSampleBuilds(engine, fresh.map((b) => ({ label: `builds[${b.index}]`, xml: b.xml })), options, 'add_sample_builds');
+  const version = engine.pobVersion() ?? UNKNOWN_VERSION;
   const now = new Date().toISOString();
   const readOk: SampleBuild[] = [];
   reads.forEach((r, k) => {
@@ -517,7 +539,7 @@ function buildRow(b: SampleBuild, version: string | null): Record<string, unknow
 
 /** Every sample, one sample's builds, or one build's items (and one item's text). Read-only. */
 export async function listSamples(engineSource: SampleEngineSource, store: SampleStore, args: ListSamplesArgs = {}): Promise<Record<string, unknown>> {
-  const engines = sampleEngines(engineSource);
+  const lookup = engineLookup(engineSource);
   if (args.build !== undefined && args.sample === undefined) throw new UserError('`build` needs `sample`.');
   if (args.slot !== undefined && args.build === undefined) throw new UserError('`slot` needs `sample` and `build`.');
   if (args.game !== undefined && !isGame(args.game)) throw new UserError(`game: use one of ${GAMES.map((g) => `'${g}'`).join(', ')}.`);
@@ -540,7 +562,7 @@ export async function listSamples(engineSource: SampleEngineSource, store: Sampl
   if (args.game !== undefined && args.game !== file.game) {
     throw new UserError(`Sample "${file.name}" holds ${sampleGameText(file.game)} builds, not ${sampleGameText(args.game)}.`);
   }
-  const version = versionOf(engines, file.game);
+  const version = versionOf(lookup, file.game);
   if (args.build === undefined) {
     return { sample: file.name, game: file.game, count: file.builds.length, updatedAt: file.updatedAt, builds: file.builds.map((b) => buildRow(b, version)) };
   }
@@ -631,31 +653,14 @@ export async function removeSampleBuilds(store: SampleStore, args: RemoveSampleB
 
 const sampleName = z.string().min(1).max(80).describe("Sample name: 1-60 letters, digits, spaces and - _ . ' ( ) +.");
 
-/** A game's engine manager (the engine registry's `get`). */
-export type EngineLookup = (game: Game) => EngineManager;
-
 /**
- * What a call's context may carry besides `EngineCallContext`: the `game` the
- * caller passed explicitly (the registrar strips it from the arguments, and
- * `game` is otherwise the active game, which would decide a new sample's game
- * where the first build's root element should).
+ * `engines`: the lookup of the server's per-game engines (`(g) => engines.get(g)`),
+ * used by list_samples (a plain tool) only, to compare snapshots with each
+ * game's PoB version. A single manager still works, for its own game only.
+ * add_sample_builds is routed to the sample's game before its engine gate
+ * (`prepareAddSampleBuilds`), so it needs no lookup.
  */
-type SampleCallContext = EngineCallContext & { explicitGame?: Game };
-
-/**
- * `engines`: the lookup of the server's per-game engines (the registry's
- * `get`). A single manager still works, for its own game only: list_samples
- * (a plain tool) then compares snapshots with its PoB version, and a sample of
- * another game cannot be read or added.
- */
-export function registerCommunitySamples(
-  tools: ToolRegistrar,
-  engines: EngineLookup | SampleEngineSource,
-  store: SampleStore = new SampleStore(),
-): void {
-  const callEngines = (ctx: EngineCallContext): SampleEngineSource =>
-    typeof engines === 'function' ? sampleEnginesFrom(engines, ctx.engine) : 'game' in engines ? ctx.engine : engines;
-  const listEngines: SampleEngineSource = typeof engines === 'function' ? sampleEnginesFrom(engines) : engines;
+export function registerCommunitySamples(tools: ToolRegistrar, engines: SampleEngineSource, store: SampleStore = new SampleStore()): void {
   tools.engine<AddSampleBuildsArgs>(
     'add_sample_builds',
     {
@@ -681,7 +686,9 @@ export function registerCommunitySamples(
           .max(MAX_ADD_BUILDS),
       },
     },
-    async (args, _session, ctx) => addSampleBuilds(callEngines(ctx), store, { ...args, game: (ctx as SampleCallContext).explicitGame }),
+    // The handler's engine is the sample's game's (routed below): the call never touches the other game's engine.
+    async (args, _session, { engine }) => addSampleBuilds(engine, store, args),
+    { route: (args, explicit) => prepareAddSampleBuilds(store, args, explicit) },
   );
 
   tools.plain<ListSamplesArgs>(
@@ -698,7 +705,7 @@ export function registerCommunitySamples(
         slot: z.string().min(1).max(80).optional().describe('Item slot of that build (e.g. "Body Armour", "Ring 1", "Tree jewel 26725").'),
       },
     },
-    async (args) => listSamples(listEngines, store, args),
+    async (args) => listSamples(engines, store, args),
   );
 
   tools.plain<RemoveSampleBuildsArgs>(
