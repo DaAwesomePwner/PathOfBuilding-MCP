@@ -39,6 +39,8 @@ const REPORT_STATS = ['CombinedDPS', 'TotalEHP', 'Life', 'EnergyShield'];
 const DELTA_STATS = ['CombinedDPS', 'TotalEHP', 'Life'];
 const BUDGET_NOTE = 'not measured: budget';
 const AMBIGUOUS_RE = /matches \d+ nodes/;
+/** PoE2's charm-limit refusal of a what-if (lua/poe2/items.lua). */
+const CHARM_LIMIT_RE = /charms are active but the build has \d+ charm slot/;
 
 /** Probe budget per call (tests lower it). */
 export interface GapLimits {
@@ -151,7 +153,7 @@ function median(values: number[]): number | null {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-const isItemKind = (k: string): boolean => k === 'item' || k === 'flask' || k === 'jewel';
+const isItemKind = (k: string): boolean => k === 'item' || k === 'flask' || k === 'charm' || k === 'jewel';
 
 interface BuiltRow {
   out: Record<string, unknown>;
@@ -161,12 +163,18 @@ interface BuiltRow {
   share: number;
 }
 
-function buildRow(row: Row, rank: Ranking, base: Stats): BuiltRow {
+/** Notes joined into one. */
+const addNote = (out: Record<string, unknown>, note: string): void => {
+  out.note = typeof out.note === 'string' ? `${out.note} ${note}` : note;
+};
+
+function buildRow(row: Row, rank: Ranking, base: Stats, weaponSetInUse: 1 | 2): BuiltRow {
   const { c } = row;
   const head: Record<string, unknown> = {
     kind: c.kind,
     name: c.name,
-    ...(c.slot && c.kind === 'item' && c.slot !== 'Ring' ? { slot: c.slot } : {}),
+    ...(c.slot && c.kind === 'item' && c.slot !== 'Ring' && c.slot !== 'Arm' && c.slot !== 'Leg' ? { slot: c.slot } : {}),
+    ...(c.weaponSet ? { weaponSet: c.weaponSet } : {}),
     share: c.share,
     count: c.count,
   };
@@ -174,6 +182,11 @@ function buildRow(row: Row, rank: Ranking, base: Stats): BuiltRow {
     head.value = c.config.value;
     head.yours = c.config.yours;
     if (c.config.assumption) head.assumption = true;
+  }
+  if (c.attribute) {
+    head.node = c.attribute.node;
+    head.value = c.attribute.value;
+    head.yours = c.attribute.yours;
   }
   const ok = row.budget ? [] : row.probes.filter((p) => p.result && p.result.error === undefined);
   if (row.note !== undefined || ok.length === 0) {
@@ -226,6 +239,12 @@ function buildRow(row: Row, rank: Ranking, base: Stats): BuiltRow {
     if (best.p.activated) {
       out.note = `${best.p.slot} is not active in your build; measured with it turned on (set_flask_active, or flasks [{slot, active: true}] in apply_changes).`;
     }
+    // PoE2: slots where the charm would leave more charms active than the build's charm slots count.
+    const overLimit = row.probes.filter((p) => p.result?.error !== undefined && CHARM_LIMIT_RE.test(p.result.error));
+    if (overLimit.length) {
+      const slots = [...new Set(overLimit.map((p) => p.slot).filter((s): s is string => !!s))];
+      addNote(out, `Not measured in ${slots.join(', ')}: ${clip(overLimit[0].result!.error!)}`);
+    }
     const off = best.p.offHand;
     if (off) {
       const offSlot = best.p.slot!.replace('Weapon 1', 'Weapon 2');
@@ -240,6 +259,12 @@ function buildRow(row: Row, rank: Ranking, base: Stats): BuiltRow {
     out.apply = best.p.variant;
   }
   if (row.retried) out.note = `"${c.name}" names several nodes on your tree; measured on node ${c.nodeIds?.[0]}, the one the sample uses.`;
+  if (c.weaponSet && c.weaponSet !== weaponSetInUse) {
+    addNote(
+      out,
+      `Path of Building applies weapon set ${c.weaponSet} passives only while that weapon set is in use; your build uses weapon set ${weaponSetInUse}, so they add nothing to these numbers.`,
+    );
+  }
   return { out, category: c.category, measured: true, sortKey, share: c.share };
 }
 
@@ -291,12 +316,14 @@ export async function communityGapReport(
 ): Promise<Record<string, unknown>> {
   const { categories, minShare, maxPerCategory } = checkArgs(args);
   if (!session.hasBuild()) throw new UserError('No build loaded — call load_build first (the gap report measures each gap on the loaded build).');
+  // PoE2: while the build has more active charms than charm slots no what-if can be reproduced; refused before anything is read.
+  await session.refuseUnreproducibleWhatIfs('community_gap_report');
 
   const fresh = await freshSampleSnapshots(engine, store, args.sample);
   const used = filterSample(fresh.file.name, fresh.builds, args.filter);
   const ctx = await loadedContext(session);
   const configMeta = categories.has('settings') ? new Map((await session.getConfigMetadata()).map((m) => [m.var, m])) : new Map();
-  const shares = sampleShares(ctx.snapshot, used, { categories, minShare, configMeta });
+  const shares = sampleShares(ctx.snapshot, used, { categories, minShare, configMeta, game: ctx.game });
   const samples = new Map(used.map((b) => [b.id, b]));
 
   // Plan every gap, most shared first, so the budget goes to the most common gaps.
@@ -327,7 +354,7 @@ export async function communityGapReport(
 
   const base = runner.base ?? (await session.probe({ stats, variants: [] })).base;
   const rank = ranking(args, base);
-  const built = rows.map((r) => buildRow(r, rank, base));
+  const built = rows.map((r) => buildRow(r, rank, base, ctx.weaponSet));
 
   const out: Record<string, unknown> = {
     sample: {
@@ -392,6 +419,9 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
         'supports replace each support of your main group (and are added when it has fewer than 6 gems) at the sample\'s usual level / quality. ' +
         'Ranking: `rankBy` (stat key, default CombinedDPS) or `objective` {weights, mode} as evaluate_changes (not both). `filter` {ascendancy, mainSkill, minLevel} narrows the sample first. ' +
         `At most ${MAX_GAP_VARIANTS} what-ifs (${MAX_GAP_FALLBACKS} full recalculations) per call; gaps past that are listed unmeasured (note "${BUDGET_NOTE}"). ` +
+        'PoE2: gear includes the Arm / Leg slots (pooled) and charms (kind `charm`, up to 3 copies in each charm slot, an inactive slot turned on; a slot where the charm would leave more charms active than the charm slots is named in the row\'s note, ' +
+        'and a build already over its charm limit is refused up front), non-unique jewels go in the first empty gear jewel socket whose item takes their base, else a tree socket; tree rows are split by weapon set (`weaponSet`: the sample allocates the node there; apply allocates it there), ' +
+        'a node you have in another place is listed unmeasured, and `attribute` rows (attribute nodes you both allocate where the sample chooses another attribute: `node`, `value`, `yours`) are measured as a switch (apply `attributes`); no masteries. ' +
         "The sample must hold builds of the loaded build's game (list_samples shows each sample's `game`); a sample of the other game is refused. " +
         'Stale sample builds (read with another PoB version) are read again first in a short-lived second engine. ' +
         'Returns { sample: {name, size, used, filter, mainSkillMatched, ascendancies, mainSkills, levelMedian}, rankBy | objective, base, gear, tree, gems, settings, more (rows cut by maxPerCategory), ' +

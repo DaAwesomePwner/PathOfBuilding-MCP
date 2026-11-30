@@ -20,6 +20,10 @@
 --     desecrated; a note on a slot PoB hides for this build (Ring 3 and its
 --     jewel sockets without an additional ring slot) and on active charms
 --     beyond the charm limit.
+--   gameCompat.socketLetter / snapshotItem: compareSnapshot rows (compare_builds,
+--     community samples): rune sockets as "S" (PoB-PoE2's "Sockets:" text) and
+--     the runes socketed in them; gapGearSockets: the gear jewel sockets and
+--     the jewel bases their parent takes (community_gap_report).
 --   gameCompat.commitNote / whatIfRefusal: the charm limit. CalcPerform
 --     counts at most min(CharmLimit, 3) active charms (CharmLimit: the belt's
 --     "Charm Slots", plus other CharmLimit mods), taking them in `pairs()`
@@ -333,5 +337,49 @@ return function(ctx)
 		if item.doubleCorrupted then row.twiceCorrupted = true end
 		if item.desecrated then row.desecrated = true end
 		row.shaper, row.elder = nil, nil
+	end
+
+	-- ------------------------------------------------------------------
+	-- compareSnapshot
+	-- ------------------------------------------------------------------
+
+	gameCompat.socketLetter = "S"
+
+	-- `gapContext` (community_gap_report): every gear jewel socket the parent's
+	-- item has, of the weapon set in use, with `takes`: the jewel bases the
+	-- parent takes when it restricts them (its canSocketJewelBase, as
+	-- refusalReason reads it; absent: any non-unique jewel).
+	function gameCompat.gapGearSockets(useSecond)
+		local out = { }
+		local tab = build.itemsTab
+		for _, slot in ipairs(tab and tab.orderedSlots or { }) do
+			local parent = slot.parentSlot
+			if parent and parent.jewelSocketList and not slot.nodeId then
+				local index, count = slotChecks.abyssalSocket(slot)
+				local inUse = not parent.weaponSet or parent.weaponSet == (useSecond and 2 or 1)
+				if inUse and index > 0 and index <= count then
+					local parentItem = tab.items[parent.selItemId or 0]
+					local takes
+					if parentItem and type(parentItem.canSocketJewelBase) == "table" then
+						takes = { }
+						for base, ok in pairs(parentItem.canSocketJewelBase) do
+							if ok then takes[#takes + 1] = base end
+						end
+						table.sort(takes)
+					end
+					out[#out + 1] = { slot = slot.slotName, occupied = (slot.selItemId or 0) ~= 0, takes = takes }
+				end
+			end
+		end
+		return out
+	end
+
+	-- The rune in each rune socket ("None" for an empty one), as the slot listings give them.
+	function gameCompat.snapshotItem(item, row)
+		local count = item.itemSocketCount or 0
+		if count <= 0 then return end
+		local runes = { }
+		for i = 1, count do runes[i] = item.runes and item.runes[i] or "None" end
+		row.runes = runes
 	end
 end

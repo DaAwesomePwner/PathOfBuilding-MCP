@@ -202,6 +202,10 @@ async function main(): Promise<void> {
         assert(!(t.inputSchema.required ?? []).includes('game'), `${t.name}: game must be optional`);
       }
     }
+    // Every tool runs on both games except set_attribute_nodes (PoE2's attribute nodes).
+    const notBoth = names.filter((n) => TOOL_GAMES[n] !== 'both');
+    assert(JSON.stringify(notBoth) === JSON.stringify(['set_attribute_nodes']) && TOOL_GAMES.set_attribute_nodes === 'poe2',
+      `tools not tagged both: ${notBoth.map((n) => `${n}=${TOOL_GAMES[n]}`).join(', ')}`);
     log(`PASS: ${names.length} tools tagged`);
 
     log('Test 8c: every tool that may write is classified as build-changing or not');

@@ -13,8 +13,18 @@ import { UserError } from './validation.js';
  * become file names only through `sampleSlug`.
  */
 
-/** Bumped when the bridge's `compareSnapshot` output changes; older snapshots are stale. */
+/** Bumped when the bridge's `compareSnapshot` output changes; older snapshots are stale. (PoE1's: see sampleSnapshotFormat.) */
 export const SAMPLE_SNAPSHOT_FORMAT = 1;
+/**
+ * The snapshot format of each game's samples. PoE2 snapshots gained weapon
+ * sets, attribute choices, granted passives, runes and stat sets (format 2);
+ * PoE1 snapshots did not change, so PoE1 samples are not re-read.
+ */
+export const SAMPLE_SNAPSHOT_FORMATS: Readonly<Record<Game, number>> = { poe1: SAMPLE_SNAPSHOT_FORMAT, poe2: 2 };
+
+export function sampleSnapshotFormat(game: Game): number {
+  return SAMPLE_SNAPSHOT_FORMATS[game];
+}
 export const MAX_SAMPLE_BUILDS = 50;
 export const MAX_SAMPLES = 100;
 export const MAX_SAMPLE_FILE_BYTES = 8 * 1024 * 1024;

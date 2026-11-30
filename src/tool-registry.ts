@@ -159,7 +159,7 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   unequip_item: 'both',
   compare_items: 'both',
   set_flask_active: 'both',
-  // Everything else: PoE1 until its PoE2 phase lands
+  // Skills, diagnostics, what-ifs, comparisons, samples, item data and trade
   create_socket_group: 'both',
   delete_socket_group: 'both',
   set_main_skill: 'both',
@@ -177,11 +177,11 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   toggle_buffs: 'both',
   suggest_upgrades: 'both',
   stat_weights: 'both',
-  compare_builds: 'poe1',
+  compare_builds: 'both',
   add_sample_builds: 'both',
   list_samples: 'both',
   remove_sample_builds: 'both',
-  community_gap_report: 'poe1',
+  community_gap_report: 'both',
   search_items: 'both',
   get_item_text: 'both',
   list_item_mods: 'both',

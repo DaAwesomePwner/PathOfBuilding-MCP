@@ -16,7 +16,7 @@ import { decodeBuildCode, encodeBuildCode } from './build-source.js';
 import {
   type BuildSnapshot,
   checkedSource,
-  COMPARE_STAT_KEYS,
+  compareStatKeys,
   normalizeSnapshot,
   type RawSnapshot,
   readInTemporaryEngine,
@@ -32,11 +32,11 @@ import {
   MAX_SAMPLE_FILE_BYTES,
   MAX_SAMPLE_LABEL,
   MAX_SAMPLES,
-  SAMPLE_SNAPSHOT_FORMAT,
   type SampleBuild,
   type SampleFile,
   SampleStore,
   sampleSlug,
+  sampleSnapshotFormat,
 } from './sample-store.js';
 import type { ToolRegistrar } from './tool-registry.js';
 import { detectBuildSourceKind, parseBuildURL, UserError } from './validation.js';
@@ -100,9 +100,9 @@ function storedSnapshot(b: SampleBuild): BuildSnapshot | null {
   }
 }
 
-/** Stale: no usable snapshot, another snapshot format, or (when `version` is known) another PoB version. */
-function isStale(b: SampleBuild, version: string | null): boolean {
-  if (!b.snapshot || b.snapshot.format !== SAMPLE_SNAPSHOT_FORMAT) return true;
+/** Stale: no usable snapshot, another snapshot format (of the sample's game), or (when `version` is known) another PoB version. */
+function isStale(b: SampleBuild, version: string | null, game: Game): boolean {
+  if (!b.snapshot || b.snapshot.format !== sampleSnapshotFormat(game)) return true;
   if (version !== null && b.snapshot.pobVersion !== version) return true;
   return storedSnapshot(b) === null;
 }
@@ -145,7 +145,7 @@ async function readSampleBuilds(
   tool: string,
 ): Promise<TemporaryRead[]> {
   try {
-    return await readInTemporaryEngine(engine, builds, [...COMPARE_STAT_KEYS], options, {
+    return await readInTemporaryEngine(engine, builds, compareStatKeys(engine.game), options, {
       purpose: PURPOSE,
       loadName: LOAD_NAME,
       itemText: true,
@@ -160,9 +160,9 @@ async function readSampleBuilds(
   }
 }
 
-const snapshotRecord = (snapshot: BuildSnapshot, version: string): NonNullable<SampleBuild['snapshot']> => ({
+const snapshotRecord = (snapshot: BuildSnapshot, version: string, game: Game): NonNullable<SampleBuild['snapshot']> => ({
   pobVersion: version,
-  format: SAMPLE_SNAPSHOT_FORMAT,
+  format: sampleSnapshotFormat(game),
   data: snapshot,
 });
 
@@ -212,7 +212,7 @@ export async function freshSampleSnapshots(
   const fresh = new Map<string, BuildSnapshot>();
   const dropped: FreshSamples['dropped'] = [];
   const toRead: Array<{ build: SampleBuild; xml: string }> = [];
-  for (const b of file.builds.filter((x) => isStale(x, version))) {
+  for (const b of file.builds.filter((x) => isStale(x, version, file.game))) {
     try {
       toRead.push({ build: b, xml: decodeBuildCode(b.code) });
     } catch (e) {
@@ -234,7 +234,7 @@ export async function freshSampleSnapshots(
     saved = await store.update(sampleName, (cur) => {
       const next: SampleFile = {
         ...cur!,
-        builds: cur!.builds.map((b) => (fresh.has(b.id) ? { ...b, snapshot: snapshotRecord(fresh.get(b.id)!, version) } : b)),
+        builds: cur!.builds.map((b) => (fresh.has(b.id) ? { ...b, snapshot: snapshotRecord(fresh.get(b.id)!, version, file.game) } : b)),
       };
       return { file: next, result: next };
     });
@@ -245,7 +245,7 @@ export async function freshSampleSnapshots(
   const builds: FreshSampleBuild[] = [];
   for (const b of saved.builds) {
     if (droppedIds.has(b.id)) continue;
-    const snapshot = fresh.get(b.id) ?? (isStale(b, version) ? null : storedSnapshot(b));
+    const snapshot = fresh.get(b.id) ?? (isStale(b, version, saved.game) ? null : storedSnapshot(b));
     if (snapshot) builds.push({ id: b.id, ...withLabel(b.label), snapshot });
     else dropped.push({ id: b.id, ...withLabel(b.label), error: 'added or changed while the sample was being refreshed; retry' });
   }
@@ -447,7 +447,7 @@ export async function addSampleBuilds(
       failed.push({ index: b.index, ...withLabel(b.label), error: r.error.message });
       return;
     }
-    readOk.push({ id: b.id, ...withLabel(b.label), ...sourceOf(b.source), code: b.code, addedAt: now, snapshot: snapshotRecord(r.snapshot, version) });
+    readOk.push({ id: b.id, ...withLabel(b.label), ...sourceOf(b.source), code: b.code, addedAt: now, snapshot: snapshotRecord(r.snapshot, version, sampleGame) });
   });
   if (!readOk.length) return reply(count, []);
 
@@ -527,13 +527,13 @@ function findBuild(file: SampleFile, id: string): SampleBuild {
   return b;
 }
 
-function buildRow(b: SampleBuild, version: string | null): Record<string, unknown> {
+function buildRow(b: SampleBuild, version: string | null, game: Game): Record<string, unknown> {
   return {
     id: b.id,
     ...withLabel(b.label),
     ...summary(storedSnapshot(b)),
     addedAt: b.addedAt,
-    ...(isStale(b, version) ? { stale: true } : {}),
+    ...(isStale(b, version, game) ? { stale: true } : {}),
   };
 }
 
@@ -564,7 +564,7 @@ export async function listSamples(engineSource: SampleEngineSource, store: Sampl
   }
   const version = versionOf(lookup, file.game);
   if (args.build === undefined) {
-    return { sample: file.name, game: file.game, count: file.builds.length, updatedAt: file.updatedAt, builds: file.builds.map((b) => buildRow(b, version)) };
+    return { sample: file.name, game: file.game, count: file.builds.length, updatedAt: file.updatedAt, builds: file.builds.map((b) => buildRow(b, version, file.game)) };
   }
 
   const b = findBuild(file, args.build);
@@ -573,7 +573,7 @@ export async function listSamples(engineSource: SampleEngineSource, store: Sampl
   const out: Record<string, unknown> = {
     sample: file.name,
     game: file.game,
-    build: { ...buildRow(b, version), source: b.source, ...(b.url ? { url: b.url } : {}) },
+    build: { ...buildRow(b, version, file.game), source: b.source, ...(b.url ? { url: b.url } : {}) },
     items: items.map((i) => ({
       slot: i.slot,
       name: i.name ?? null,

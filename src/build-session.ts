@@ -2300,6 +2300,11 @@ export class BuildSession {
     if (block !== undefined) throw new UserError(`${tool} cannot run on this build: ${block}`);
   }
 
+  /** refuseUnreproducibleWhatIfsUnlocked under the session lock (community_gap_report checks it before it reads anything). */
+  async refuseUnreproducibleWhatIfs(tool: string): Promise<void> {
+    return this.withLock(() => this.refuseUnreproducibleWhatIfsUnlocked(tool));
+  }
+
   /** PoE2: why no what-if on the committed build can be reproduced (the charm limit), else undefined. */
   private async whatIfBlockUnlocked(): Promise<string | undefined> {
     if (this.game !== 'poe2') return undefined;

@@ -171,6 +171,15 @@ function gameCompat.whatIfBlock() return nil end
 -- The mod config Calcs.lua sums a "Spec:<X>Inc" output with (PoB: the tree's
 -- mods; PoB-PoE2 sums Spec:LifeInc over every source).
 function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
+-- compareSnapshot (compare_builds, samples): the letter of a socket without a
+-- colour (PoE2's rune sockets; PoE1 sockets all have one), and the fields an
+-- item or gem row adds (PoE2: an item's runes, a gem's stat set).
+gameCompat.socketLetter = "?"
+function gameCompat.snapshotItem(_item, _row) end
+function gameCompat.snapshotGem(_gem, _row) end
+-- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
+-- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
+function gameCompat.gapGearSockets(_useSecond) return nil end
 
 -- The name of an XML document's root element (after the declaration,
 -- comments and a doctype), matched exactly; nil when there is none.
@@ -6820,12 +6829,19 @@ do
 			local nodes = { }
 			for id, node in pairs(spec and spec.allocNodes or { }) do
 				local effectId = node.type == "Mastery" and spec.masterySelections and spec.masterySelections[id] or nil
+				-- PoE2: the weapon set a node is in (1 / 2; absent on the main
+				-- tree), an attribute node's chosen attribute, and passives an
+				-- item grants (PoB allocates them from the items). Never set on PoE1.
+				local mode = gameCompat.allocModeOf(spec, id, node)
 				nodes[#nodes + 1] = {
 					id = id,
 					name = node.dn,
 					type = node.type,
 					ascendancy = node.ascendancyName,
 					effect = effectId and masteryEffectText(spec, effectId) or nil,
+					weaponSet = mode ~= 0 and mode or nil,
+					attribute = gameCompat.attributeOf(node),
+					granted = gameCompat.isGrantedPassive(node) or nil,
 				}
 			end
 			table.sort(nodes, function(a, b) return a.id < b.id end)
@@ -6841,6 +6857,7 @@ do
 						end
 					end
 				end
+				add(item.runeModLines, "{rune}")
 				add(item.enchantModLines, "{enchant}")
 				add(item.scourgeModLines, "{scourge}")
 				add(item.implicitModLines, "{implicit}")
@@ -6850,7 +6867,7 @@ do
 			local function socketText(item)
 				local parts = { }
 				for i, socket in ipairs(item.sockets or { }) do
-					parts[#parts + 1] = tostring(socket.color or "?")
+					parts[#parts + 1] = tostring(socket.color or gameCompat.socketLetter)
 					local nextSocket = item.sockets[i + 1]
 					if nextSocket then parts[#parts + 1] = socket.group == nextSocket.group and "-" or " " end
 				end
@@ -6870,7 +6887,7 @@ do
 			local function addItem(slotName, itemId, flags)
 				local item = itemId and itemId ~= 0 and tab.items[itemId]
 				if not item then return end
-				items[#items + 1] = {
+				local row = {
 					text = itemText(item),
 					slot = slotName,
 					name = item.title or item.name,
@@ -6885,6 +6902,8 @@ do
 					flaskActive = flags.flaskActive,
 					mods = modLines(item),
 				}
+				gameCompat.snapshotItem(item, row)
+				items[#items + 1] = row
 			end
 			local useSecond = tab and tab.activeItemSet and tab.activeItemSet.useSecondWeaponSet
 			for _, slot in ipairs(tab and tab.orderedSlots or { }) do
@@ -6937,6 +6956,7 @@ do
 						enabled = gem.enabled ~= false,
 						support = (ge and ge.support) and true or false,
 					}
+					gameCompat.snapshotGem(gem, gems[j])
 				end
 				groups[i] = {
 					label = group.label ~= "" and group.label or nil,
@@ -6977,6 +6997,7 @@ do
 				end
 				table.sort(sockets, function(a, b) return a.id < b.id end)
 				result.sockets = sockets
+				result.gearSockets = gameCompat.gapGearSockets(useSecond)
 			end
 			return result
 		end,
