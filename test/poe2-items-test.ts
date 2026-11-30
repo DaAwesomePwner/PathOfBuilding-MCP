@@ -500,7 +500,7 @@ async function test5Mcp(): Promise<void> {
   for (const t of ['list_equipped_items', 'list_valid_slots', 'get_item_in_slot', 'swap_item', 'unequip_item', 'compare_items', 'set_flask_active']) {
     assert(TOOL_GAMES[t] === 'both', `${t} is tagged both`);
   }
-  for (const t of ['search_items', 'get_item_text', 'list_item_mods', 'build_item', 'generate_trade_search', 'suggest_upgrades', 'stat_weights']) {
+  for (const t of ['suggest_upgrades', 'stat_weights']) {
     assert(TOOL_GAMES[t] === 'poe1', `${t} stays poe1`);
   }
   const configDir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-poe2-items-'));
@@ -521,7 +521,7 @@ async function test5Mcp(): Promise<void> {
   try {
     const tools = (await client.listTools()).tools;
     const tagOf = (name: string) => tools.find((t) => t.name === name)?.description?.match(/^\[[^\]]+\]/)?.[0];
-    assert(tagOf('swap_item') === '[PoE1+PoE2]' && tagOf('set_flask_active') === '[PoE1+PoE2]' && tagOf('build_item') === '[PoE1 only]', 'tool tags');
+    assert(tagOf('swap_item') === '[PoE1+PoE2]' && tagOf('set_flask_active') === '[PoE1+PoE2]' && tagOf('suggest_upgrades') === '[PoE1 only]', 'tool tags');
 
     await call('load_build', { source: fixtureXml });
     const listed = await call('list_equipped_items');

@@ -5,7 +5,8 @@
  */
 import { z } from 'zod';
 import type { ToolRegistrar } from './tool-registry.js';
-import { isWickermanSlot, tradeQueryCommand, visceraRankArgs } from './trade-search-command.js';
+import { poe2TradeModsChecks } from './poe2-trade.js';
+import { isWickermanSlot, refusePoE2Options, tradeQueryCommand, visceraRankArgs } from './trade-search-command.js';
 import { buildTradeSearch, buildVisceraRanking } from './trade-search-response.js';
 import { FLASK_TYPE_TEXT, FLASK_TYPES, JEWEL_TYPE_TEXT, JEWEL_TYPES, tradeSearchSchema, UNIQUES, type TradeSearchArgs } from './trade-search-schema.js';
 import { UserError } from './validation.js';
@@ -29,16 +30,23 @@ export function registerTradeTools(tools: ToolRegistrar): void {
         'Wickerman slots (Head/Body/Arm/Leg, shown on 3.30 trees) hold Viscera parts, which have fixed implicits and no mods: there the result is no search but the Viscera parts that fit the slot, each measured in it and ranked by statWeights (candidates: name, score, stats, change, itemText; url null, as PoB\'s trade data has no Viscera category). ' +
         'A weapon slot of the weapon set the build does not use (e.g. "Weapon 1 Swap" while the first set is in use), or an abyssal socket on one, is refused: PoB ignores it, so every weight would be 0. ' +
         '`unique` searches for Watcher\'s Eye (aura mods, slot = an allocated tree socket not holding a cluster jewel), Pearl of Tsoatha (support gems, slot = a ring slot) or Megalomaniac (cluster notables weighed as passive nodes, slot optional) as PoB\'s "Other trades" rows do. ' +
+        'PoE2 (the generator of Path of Building Community (PoE2)): a pathofexile.com/trade2 link (realm poe2); charm slots weigh the mods of the charm there and ' +
+        'filter by its base type (baseType; the slot must hold a charm), Flask 1 / Flask 2 search life / mana flasks (an empty slot tries a blank ' +
+        'flask, testBase), jewels are "base" / "radius" / "any", includeRunes weighs rune and soul core mods on weapons and armour, sockets is ' +
+        'a minimum of rune sockets, unique searches Megalomaniac, Heart of the Well or Against the Darkness on a passive-tree socket; no ' +
+        'pseudo totals (single resistances are weighed on their own ids), no influences, links, scourge, eldritch or talisman options. ' +
+        'A search on a build with more active charms than charm slots, or one that would evaluate an inactive charm slot active past ' +
+        'the limit, is refused (its weights could not be reproduced). ' +
         'Read-only: the build is unchanged. Takes a few seconds (longer on heavy builds). No network access.',
       inputSchema: tradeSearchSchema,
     },
-    async (args, session) => {
-      if (isWickermanSlot(args.slot)) {
+    async (args, session, { game }) => {
+      if (isWickermanSlot(args.slot, game)) {
         const { slot, statWeights } = visceraRankArgs(args);
         return buildVisceraRanking(args, await session.rankViscera(slot, statWeights, VISCERA_RESULTS));
       }
-      const command = tradeQueryCommand(args);
-      return buildTradeSearch(args, await session.generateTradeQuery(command));
+      const command = tradeQueryCommand(args, game);
+      return buildTradeSearch(args, await session.generateTradeQuery(command), game);
     },
   );
 
@@ -57,7 +65,10 @@ export function registerTradeTools(tools: ToolRegistrar): void {
         'weight those instead) but are valid in requiredMods. ' +
         'With `unique`, lists the pool that unique\'s search weighs instead: Watcher\'s Eye its mods (plus corrupted jewel implicits and pseudo stats), ' +
         'Megalomaniac the cluster notables it can add ("1 Added Passive Skill is ..."), Pearl of Tsoatha its support filters (one per support gem ' +
-        'and skill-group slot, ids like "explicit.stat_4089743927|1|5", as its search returns them).',
+        'and skill-group slot, ids like "explicit.stat_4089743927|1|5", as its search returns them). ' +
+        'PoE2: no pseudo totals (pseudo ids are listed, never preferred, and are valid in requiredMods); weapons and armour also list ' +
+        'rune and soul core mods (type "Rune", weighed with includeRunes); `unique` lists the notables of Megalomaniac ("Allocates ...", type ' +
+        '"Enchant") or Heart of the Well / Against the Darkness mods.',
       inputSchema: {
         slot: z.string().min(1).optional().describe('Slot as for generate_trade_search: gear or flask slot ("Helmet", "Ring 1"), an abyssal socket the item in its slot has or an allocated passive-tree jewel socket ("Jewel 26725"). Required unless `unique` is given (then optional and checked as for that unique\'s search).'),
         query: z.string().trim().min(1).max(100).describe('Text to look for, e.g. "life" or "fire resistance".'),
@@ -67,8 +78,10 @@ export function registerTradeTools(tools: ToolRegistrar): void {
         unique: z.enum(UNIQUES).optional().describe('List the mod pool of this unique\'s weighted search (see generate_trade_search unique) instead of a slot\'s.'),
       },
     },
-    async ({ slot, query, limit, jewelType, flaskType, unique }, session) => {
+    async ({ slot, query, limit, jewelType, flaskType, unique }, session, { game }) => {
       if (slot === undefined && unique === undefined) throw new UserError('slot is required unless unique is given; see list_valid_slots');
+      if (game === 'poe2') poe2TradeModsChecks({ jewelType, flaskType, unique });
+      else refusePoE2Options({ jewelType, unique });
       const result = await session.searchTradeMods(slot, query, limit ?? 25, jewelType, flaskType, unique);
       return { ...(unique !== undefined ? { unique } : {}), slot: slot ?? null, query, ...result, returned: result.mods.length };
     },

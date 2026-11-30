@@ -40,15 +40,18 @@ export const influenceTradeId = (influence: string) => `pseudo.pseudo_has_${infl
 
 /**
  * How many weight filters fit next to the other filters: 36 filters in all (2 base filters, each option filter,
- * each distinct influence / required mod id).
+ * each distinct influence / required mod id). PoE2 (raw.maxFilters: the generator's own limit, 35): its unique
+ * searches exclude mirrored items only when asked to, as PoB-PoE2's FinishQuery counts them.
  */
-function weightFilterBudget(args: TradeSearchArgs): number {
-  // Unique searches always carry PoB's "not mirrored" filter.
-  const optionFilters = (args.includeMirrored === false || args.unique !== undefined ? 1 : 0) + (args.maxPrice ? 1 : 0) + (args.maxLevel ? 1 : 0)
+function weightFilterBudget(args: TradeSearchArgs, raw: TradeQueryRaw): number {
+  const max = raw.maxFilters ?? MAX_FILTERS;
+  // PoE1 unique searches always carry PoB's "not mirrored" filter.
+  const notMirrored = args.includeMirrored === false || (raw.maxFilters === undefined && args.unique !== undefined);
+  const optionFilters = (notMirrored ? 1 : 0) + (args.maxPrice ? 1 : 0) + (args.maxLevel ? 1 : 0)
     + (args.sockets ? 1 : 0) + (args.links ? 1 : 0);
   // Distinct "and" ids: a required pseudo_has_<influence>_influence also named in influences is emitted once.
   const andFilters = new Set([...(args.influences ?? []).map(influenceTradeId), ...(args.requiredMods ?? []).map((m) => m.tradeId)]).size;
-  return MAX_FILTERS - 2 - optionFilters - andFilters;
+  return max - 2 - optionFilters - andFilters;
 }
 
 /** Applies weight adjustments, the filter cap (pinning adjusted filters), the min override and required mods. */
@@ -74,9 +77,9 @@ export function applyWeightFilters(args: TradeSearchArgs, raw: TradeQueryRaw): W
   }
 
   const requiredMods = args.requiredMods ?? [];
-  const budget = weightFilterBudget(args);
+  const budget = weightFilterBudget(args, raw);
   if (pinned.length > budget) {
-    throw new UserError(`Too many weightAdjustments: ${pinned.length} filters are pinned but only ${budget} fit with the other filters (limit ${MAX_FILTERS}).`);
+    throw new UserError(`Too many weightAdjustments: ${pinned.length} filters are pinned but only ${budget} fit with the other filters (limit ${raw.maxFilters ?? MAX_FILTERS}).`);
   }
   const kept = [...pinned, ...unpinned.slice(0, budget - pinned.length)].sort((a, b) => b.weight - a.weight);
   const dropped = unpinned.slice(budget - pinned.length);

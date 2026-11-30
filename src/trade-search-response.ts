@@ -1,4 +1,5 @@
 /** generate_trade_search: the offline trade-site URL and the tool response. */
+import type { Game } from './game.js';
 import { validateLeague } from './trade-search-command.js';
 import { applyWeightFilters, round } from './trade-search-filters.js';
 import type { TradeQueryRaw, TradeSearchArgs, VisceraRanking } from './trade-search-schema.js';
@@ -13,23 +14,28 @@ function pobUrlEncode(text: string): string {
   return out;
 }
 
-/** TradeQuery.lua's browser URL: hostName .. "trade/search" [/realm] /league ?q=<query>. */
-export function tradeSearchUrl(league: string, realm: string, query: unknown): string {
+/**
+ * TradeQuery.lua's browser URL: hostName .. "trade/search" [/realm] /league ?q=<query>. PoE2 (PoB-PoE2's
+ * TradeQuery): hostName .. "trade2/search" /poe2 /league ?q=<query>, the poe2 realm.
+ */
+export function tradeSearchUrl(league: string, realm: string, query: unknown, game: Game = 'poe1'): string {
+  const path = game === 'poe2' ? 'trade2/search' : 'trade/search';
   const realmPart = realm === 'pc' ? '' : `/${realm}`;
-  return `https://www.pathofexile.com/trade/search${realmPart}/${pobUrlEncode(league)}?q=${pobUrlEncode(JSON.stringify(query))}`;
+  return `https://www.pathofexile.com/${path}${realmPart}/${pobUrlEncode(league)}?q=${pobUrlEncode(JSON.stringify(query))}`;
 }
 
 /** The generate_trade_search response: URL, final filters and what the cap dropped. */
-export function buildTradeSearch(args: TradeSearchArgs, raw: TradeQueryRaw): Record<string, unknown> {
+export function buildTradeSearch(args: TradeSearchArgs, raw: TradeQueryRaw, game: Game = 'poe1'): Record<string, unknown> {
   const league = validateLeague(args.league);
-  const realm = args.realm ?? 'pc';
+  const poe2 = game === 'poe2';
+  const realm = poe2 ? 'poe2' : args.realm ?? 'pc';
   const { query, texts, kept, dropped, budget, pobDefaultMin, minWeightedSum } = applyWeightFilters(args, raw);
   const requiredMods = args.requiredMods ?? [];
   const megalomaniac = args.unique === 'Megalomaniac';
-  /** A Megalomaniac filter's notable: "1 Added Passive Skill is <name>". */
-  const notable = (text: string) => /^1 Added Passive Skill is (.+)$/.exec(text)?.[1];
+  /** A Megalomaniac filter's notable: "1 Added Passive Skill is <name>" (PoE2: "Allocates <name>"). */
+  const notable = (text: string) => (poe2 ? /^Allocates (.+)$/ : /^1 Added Passive Skill is (.+)$/).exec(text)?.[1];
   return {
-    url: tradeSearchUrl(league, realm, query),
+    url: tradeSearchUrl(league, realm, query, game),
     league,
     realm,
     ...(args.unique !== undefined ? { unique: args.unique } : {}),
@@ -38,7 +44,11 @@ export function buildTradeSearch(args: TradeSearchArgs, raw: TradeQueryRaw): Rec
     currentItem: raw.currentItem,
     ...(raw.flaskType !== undefined ? { flaskType: raw.flaskType } : {}),
     ...(raw.testBase !== undefined ? { testBase: raw.testBase } : {}),
-    ...(raw.baseType !== undefined ? {
+    ...(raw.baseType !== undefined && raw.itemCategory === 'Charm' ? {
+      baseType: raw.baseType,
+      baseTypeNote: `The trade site has no charm category, so the search is filtered by the base type of the charm in the slot ` +
+        `(${raw.baseType}); its mods are weighed from Path of Building's charm mods.`,
+    } : raw.baseType !== undefined ? {
       baseType: raw.baseType,
       baseTypeNote: `Path of Building's trade data has no ${raw.itemCategory === 'Graft' ? 'graft' : 'tincture'} category, so the search ` +
         `is filtered by the base type of the item in the slot (${raw.baseType}) instead; its mods are weighed from Path of Building's ` +
@@ -53,7 +63,7 @@ export function buildTradeSearch(args: TradeSearchArgs, raw: TradeQueryRaw): Rec
     } : {}),
     ...(raw.evaluatedActive ? {
       evaluatedActive: true,
-      activeNote: 'The flask slot is inactive in the build (Path of Building would weigh every mod at 0 there), so the weights were ' +
+      activeNote: `The ${raw.flaskType === 'charm' ? 'charm' : 'flask'} slot is inactive in the build (Path of Building would weigh every mod at 0 there), so the weights were ` +
         'computed with it active; the build is unchanged. set_flask_active turns it on.',
     } : {}),
     statWeights: raw.statWeights,
@@ -75,7 +85,11 @@ export function buildTradeSearch(args: TradeSearchArgs, raw: TradeQueryRaw): Rec
       count: dropped.length,
       top: dropped.slice(0, 5).map((f) => ({ tradeId: f.tradeId, text: f.text, weight: round(f.weight) })),
     },
-    note: megalomaniac
+    note: megalomaniac && poe2
+      ? 'Megalomaniac: each filter is a notable it can allocate ("Allocates <notable>"), weight ~ stat-score gain of that notable ' +
+        'allocated on the build (score = sum of statWeights x relative stat change x 1000). Results are sorted by weighted sum, highest ' +
+        'first, and must reach minWeightedSum (PoB\'s default: half the worth of the jewel in slot, 0 without one).'
+      : megalomaniac
       ? 'Megalomaniac: each filter is a cluster notable it can add, weight ~ stat-score gain of that notable allocated on the build ' +
         '(score = sum of statWeights x relative stat change x 1000), plus, when slot holds a jewel, what that jewel is worth (Path of ' +
         'Building measures from the build without it, so every weight includes it). Results are sorted by weighted sum, highest first, ' +
