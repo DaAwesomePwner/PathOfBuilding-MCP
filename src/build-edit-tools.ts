@@ -18,9 +18,10 @@ import type {
 } from './build-session.js';
 import { type EvaluateChangesVariant, gemLevel, gemQuality, MAX_LABEL, MAX_VARIANT_GEMS, statSetArg, variantSchema } from './evaluate-changes.js';
 import type { ToolRegistrar } from './tool-registry.js';
+import type { Game } from './game.js';
 
 /** server.ts's swap_item result shape (`diff` by category, `keyDeltas`). */
-type SummarizeStatDiff = (result: StatDiffResult) => unknown;
+type SummarizeStatDiff = (result: StatDiffResult, game?: Game) => unknown;
 
 /** The slots a socket group can be socketed in (PoB's "Socketed in" list). */
 const GROUP_SLOTS = [
@@ -157,7 +158,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     },
     async ({ variant }, session) => {
       const { label, ...rest } = variant;
-      return applyResponse(await session.applyChanges(rest), label, summarize);
+      return applyResponse(await session.applyChanges(rest), label, (r) => summarize(r, session.game));
     },
   );
 
@@ -198,7 +199,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     async (args, session) => {
       const result = await session.createSocketGroup(args);
       const group = result.details.group as { index?: number; gems?: unknown } | undefined;
-      return skillEditResponse('created', { group: result.details.index, gems: group?.gems ?? [] }, result, summarize);
+      return skillEditResponse('created', { group: result.details.index, gems: group?.gems ?? [] }, result, (r) => summarize(r, session.game));
     },
   );
 
@@ -215,7 +216,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     },
     async ({ group }, session) => {
       const result = await session.deleteSocketGroup(group);
-      return skillEditResponse('deleted', { deleted: result.details.deleted, mainGroup: result.details.mainSocketGroup }, result, summarize);
+      return skillEditResponse('deleted', { deleted: result.details.deleted, mainGroup: result.details.mainSocketGroup }, result, (r) => summarize(r, session.game));
     },
   );
 
@@ -242,7 +243,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
           ...(result.details.statSet !== undefined ? { statSet: result.details.statSet } : {}),
         },
         result,
-        summarize,
+        (r) => summarize(r, session.game),
       );
     },
   );
@@ -258,7 +259,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
         level: z.number().int().min(1).max(100).describe('Character level, 1-100.'),
       },
     },
-    async ({ level }, session) => levelResponse(await session.setCharacterLevel(level), summarize),
+    async ({ level }, session) => levelResponse(await session.setCharacterLevel(level), (r) => summarize(r, session.game)),
   );
 
   tools.engine<{ slot: string; active: boolean }>(
@@ -276,7 +277,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
         active: z.boolean().describe('true to turn the flask, tincture or charm in the slot on, false to turn it off.'),
       },
     },
-    async ({ slot, active }, session) => flaskResponse(await session.setFlaskActive(slot, active), summarize),
+    async ({ slot, active }, session) => flaskResponse(await session.setFlaskActive(slot, active), (r) => summarize(r, session.game)),
   );
 
   tools.engine<{ ascendancy?: string; secondaryAscendancy?: string; className?: string; allowTreeReset?: boolean }>(
@@ -294,6 +295,6 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
         allowTreeReset: z.boolean().optional().describe('Allow a class change that removes the passive tree (default false).'),
       },
     },
-    async (args, session) => ascendancyResponse(await session.setAscendancy(args), summarize),
+    async (args, session) => ascendancyResponse(await session.setAscendancy(args), (r) => summarize(r, session.game)),
   );
 }
