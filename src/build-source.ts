@@ -5,7 +5,8 @@
  */
 import { Buffer } from 'buffer';
 import { deflateRawSync, inflateRawSync, inflateSync } from 'zlib';
-import { detectBuildSourceKind, parseBuildURL, UserError } from './validation.js';
+import { Game, GAME_INFO, gameOfBuildXML } from './game.js';
+import { detectBuildSourceKind, parseBuildURL, UserError, validateBuildSource } from './validation.js';
 
 /** Total time allowed for one build download, headers and body. */
 export const BUILD_FETCH_TIMEOUT_MS = 15_000;
@@ -63,6 +64,7 @@ export function decodeBuildCode(code: string): string {
   }
 
   const xml = inflated.toString('utf-8');
+  // Either game's root (PathOfBuilding / PathOfBuilding2); the engine checks the exact root.
   if (!xml.includes('<PathOfBuilding')) {
     throw new UserError('Invalid build code — it decodes, but not to a Path of Building build.');
   }
@@ -180,4 +182,29 @@ export async function resolveBuildSource(source: string, options: FetchBuildOpti
     default:
       return decodeBuildCode(trimmed);
   }
+}
+
+/**
+ * load_build's routing (the registrar's `route`, before any gate or lock):
+ * validate, download / decode the source, and take the game from the build's
+ * root element (exact name: `PathOfBuilding` = PoE1, `PathOfBuilding2` =
+ * PoE2). A `game` argument that disagrees is refused. The handler gets the
+ * decoded XML, so a link is downloaded once. A root of neither game is left
+ * to the engine of the usual game (explicit, active, PoE1), which refuses it.
+ */
+export async function routeLoadBuild(
+  args: { source: string },
+  explicit: Game | undefined,
+): Promise<{ game?: Game; args: { source: string } }> {
+  const cleaned = validateBuildSource(args.source);
+  const xml = await resolveBuildSource(cleaned);
+  const game = gameOfBuildXML(xml) ?? undefined;
+  if (game && explicit && game !== explicit) {
+    throw new UserError(
+      `This is a ${GAME_INFO[game].label} build (root element <${GAME_INFO[game].root}>), but game: '${explicit}' was passed — ` +
+        `leave game out or pass game: '${game}' to load it into the ${GAME_INFO[game].short} engine.`,
+    );
+  }
+  // The decoded XML goes on as raw XML; anything not recognisable as XML keeps its original source.
+  return { game, args: { source: detectBuildSourceKind(xml) === 'xml' ? xml : cleaned } };
 }

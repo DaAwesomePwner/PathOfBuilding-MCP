@@ -2,7 +2,7 @@
 
 ## "Path of Building is not configured yet" (PoB not found)
 
-The server could not find your Path of Building install. It **keeps running** anyway: `configure_pob_path`, `get_engine_info` and `list_scenarios` work, and every other tool returns this error. The message lists every location that was probed (env var, saved config, `%APPDATA%`, the installer's registry key, …).
+The server could not find your Path of Building install (this message is the PoE1 engine's; for Path of Exile 2 see the next section). It **keeps running** anyway: `configure_pob_path`, `get_engine_info`, `reload_engine`, `list_scenarios`, `list_samples` and `remove_sample_builds` work without an engine, and every other tool returns this error. The message lists every location that was probed (env var, saved config, `%APPDATA%`, the installer's registry key, …).
 
 **Fix (no restart needed):** tell the assistant where PoB is installed. It calls `configure_pob_path({ pobPath })`, which validates the folder, starts the engine, reports the PoB version and saves the path to the config file:
 
@@ -27,9 +27,59 @@ If neither exists, your install is incomplete. Re-run the Path of Building Commu
 
 A source clone is run read-only (the server switches PoB's dev-mode autosave off). The default branch can use Lua syntax only PoB's patched LuaJIT parses (e.g. `count += 1`); the bridge rewrites it on load (`lua/compound-assign.lua`), but a release tag (`git clone --branch v2.69.0 --depth 1 <repo>`) is the safest choice. To check a clone, run `POB_SOURCE_PATH=<clone> npm run test:source-clone`.
 
-## "… is Path of Building for Path of Exile 2"
+## "Path of Building for Path of Exile 2 is not configured yet, so this tool cannot run on the PoE2 engine"
 
-Only the Path of Exile 1 edition is supported. The PoE2 edition installs to a sibling folder, `Path of Building Community (PoE2)`, and is detected from its contents (its `manifest.xml` updates from the `PathOfBuilding-PoE2` repository, it ships `Path of Building-PoE2.exe`, and `GameVersions.lua` targets `0_x` trees). Point the server at the folder **without** "(PoE2)".
+The call ran on the PoE2 engine (it was given `game: 'poe2'`, or the active game is PoE2) and the server found no Path of Building Community (PoE2) install. Each game is configured on its own; the PoE1 engine is not affected. The message lists what was probed (`POB2_PATH`, the saved config's PoE2 entry, `%APPDATA%\Path of Building Community (PoE2)`, its uninstall registry key, `%LOCALAPPDATA%\Programs\...`, or the macOS / Linux equivalents).
+
+**Fix:** tell the assistant where PoB-PoE2 is installed; it calls `configure_pob_path({ pobPath, game: 'poe2' })` (`game` can be left out: it is taken from the folder), which saves it as the PoE2 entry of `config.json` and keeps the PoE1 entry. Or set `POB2_PATH` in the server's `env` block. A set but invalid `POB2_PATH` skips PoE2 auto-detect, as `POB_PATH` does for PoE1. LuaJIT is shared: the same `LUAJIT_PATH`, or each game's saved `luajitPath`.
+
+If you meant a PoE1 build, the message says so when PoE1 is configured (*"if the user means a PoE1 build, pass game: 'poe1'"*): the call ran on PoE2 because of an earlier PoE2 load or an explicit `game`. Pass `game: 'poe1'`, or load the PoE1 build again.
+
+## "… is Path of Building for Path of Exile 2 (…), not Path of Exile 1" (or the reverse)
+
+The folder is the other game's edition. The PoE2 edition installs to a sibling folder, `Path of Building Community (PoE2)`, and is detected from its contents (its `manifest.xml` updates from the `PathOfBuilding-PoE2` repository, it ships `Path of Building-PoE2.exe`, and `GameVersions.lua` targets `0_x` trees). An install is only ever used for its own game.
+
+**Fix:** set the env var of that folder's game (`POB2_PATH` for the PoE2 edition, `POB_PATH` for Path of Building Community), or call `configure_pob_path` with the matching `game` (or without `game`: it is taken from the folder). While `POB_PATH` points at the PoE2 edition (or `POB2_PATH` at the PoE1 one), that game's auto-detect is skipped and the error repeats on every server start until the variable is fixed or removed.
+
+## "This is a Path of Exile 2 build … but game: 'poe1' was passed" / "… load it with game: 'poe2'" / "compare_builds compares builds of the same game"
+
+A build's game is its XML root element: `<PathOfBuilding>` is Path of Exile 1, `<PathOfBuilding2>` is Path of Exile 2 (build codes and pobb.in / pastebin links are decoded first).
+
+- `load_build` picks the engine from the build; a `game` argument that disagrees is refused. Leave `game` out.
+- *"This is a Path of Exile 2 build (root element <PathOfBuilding2>); load it with game: 'poe2'"* comes from the engine itself, for an XML that reached the other game's engine; leave `game` out of `load_build`.
+- `compare_builds` compares builds of the loaded build's game only (`source` and `against`). Load a build of the other game first, or pass `game` to compare against that game's loaded build.
+- Community samples hold builds of one game: a build of the other game is listed under `failed` by `add_sample_builds`, an explicit `game` that does not match an existing sample is refused (use another sample name), and `community_gap_report` refuses a sample of the other game. `list_samples` shows each sample's `game`.
+
+## "`<tool>` is PoE2 only; the active build is PoE1" / "… is PoE1 only (Path of Exile 2 has none); leave it out" / "… is PoE2 only …"
+
+Every tool description starts with `[PoE1+PoE2]`, `[PoE1 only]` or `[PoE2 only]`, and arguments of one game only say so in theirs. A call runs on one game: its `game` argument, else the active game (the game of the last successful `load_build` / `new_build` / `reset_build`, or of the last build-changing call given an explicit `game`), else PoE1.
+
+- A tool the call's game does not support (`set_attribute_nodes` on PoE1) is refused with the `game` to pass.
+- PoE1-only arguments on PoE2: `masteries`, `includeMasteries`, `secondaryAscendancy` (PoE2 has no bloodlines), `includeAwakened: true`, item `influences`, `includeCrafted` / `crafted` (PoB-PoE2 has no crafting bench), and in trade searches `influences`, `links`, `includeScourge: true`, `includeTalisman: true`, `includeEldritch` "keep…", `flaskType` (on PoE2 the slot decides: `Flask 1` holds life flasks, `Flask 2` mana flasks), `jewelType: "abyss"`, realms other than `pc`, PoE1-only currencies and the uniques Watcher's Eye and Pearl of Tsoatha.
+- PoE2-only arguments on PoE1: `weaponSet`, `attribute` / `attributes`, `statSet`, `build_item` `sockets` / `runes`, `includeRunes`, `jewelType: "radius"`, PoE2-only currencies and the uniques Heart of the Well and Against the Darkness.
+
+**Fix:** pass `game` for the build you mean, or drop the argument. Each game keeps its own loaded build and undo history, so `game: 'poe1'` on a read reaches the PoE1 build without changing the active game.
+
+## "… charms are active but the build has N charm slot(s) …" (Path of Exile 2)
+
+Path of Building Community (PoE2) counts at most as many active charms as the build has charm slots (the belt's Charm Slots and other charm slot modifiers), and when more are active it is not defined which ones count: it can change between two evaluations of the same build. So the server refuses results it could not reproduce:
+
+- *"After this change N charms are active but the build has M charm slots … so the result would not be reproducible"*: a what-if (`evaluate_changes`, `compare_items`, a charm slot turned on with `flasks` or `activate`, a belt with fewer charm slots) would end over the limit. Turn a charm off in the same variant (`flasks: [{ slot, active: false }]`), or first with `set_flask_active`, or try a belt with more charm slots.
+- *"`<tool>` cannot run on this build: N charms are active … so no what-if on this build can be reproduced"*: the build itself is over the limit, so tools that run many what-ifs and cannot change charms (`simulate_passive_change`, `find_best_next_nodes`, `find_worst_allocated_nodes`, `plan_passive_points`, `plan_respec`, `evaluate_keystone`, `compare_supports`, `find_optimal_links`, `suggest_upgrades`, trade searches) are refused up front. Turn a charm off with `set_flask_active` or equip a belt with more charm slots.
+- Committed changes are not refused: `swap_item`, `unequip_item`, `set_flask_active`, `apply_changes`, `set_config` and the tree edits keep the change and add a `note` (*"… so its numbers may change when the build is reloaded"*).
+- A trade search that would evaluate an inactive charm slot active past the limit is refused the same way.
+
+## Path of Exile 2 trade searches: "… fail with the default weights" / Belt notes
+
+- Flask and charm searches: their mods move none of the stats Path of Building weighs, so with the default `statWeights` every weight is 0 and the search fails. Pass `weightAdjustments` with the trade ids you want (from `search_trade_mods`). `suggest_upgrades` gives flask and charm slots a `modsError` for the same reason.
+- A charm search needs a charm in the slot: PoB-PoE2's trade data has no charm category, so the search weighs PoB's charm mods and is filtered by the charm's base type (`baseType`).
+- Belt searches keep the committed belt's charm slots on every tested item and do not weigh Charm Slot mods (a `note` says so); to require charm slots, add the "Charm Slot" stat to `requiredMods`.
+- PoB-PoE2 maps some slots to categories its own mod data does not use (life / mana flasks, flails, bucklers); the server corrects them for the call without changing PoB's files. The buckler category (`armour.buckler`) has not been checked against the live trade site.
+- There are no pseudo totals on PoE2: single resistances and attributes are weighed on their own ids. A search has at most 35 filters (PoB-PoE2's own limit; PoE1: 36), which caps how many `weightAdjustments` fit.
+
+## "The Lua bridge reports Path of Exile N but this engine is for Path of Exile M"
+
+The install check before the engine started (the folder's markers) and the bridge's own detection (the root element of PoB's own save) disagree; with a clean install of either edition this does not happen. The engine is killed and it counts as a failed start (one of the three strikes). Check that the folder is a clean install of one edition (re-run its installer), then call `configure_pob_path` again.
 
 ## LuaJIT not found
 
@@ -144,7 +194,7 @@ An item already in a hidden slot is still listed by `list_equipped_items` (with 
 
 ## "Flask … is not active, so Path of Building does not apply the flask or tincture there" / "Flask … is empty" / "… is not a flask slot"
 
-**Cause:** Path of Building applies a flask or tincture only while its slot's "Activate this flask" box is ticked (`list_equipped_items` / `list_valid_slots` show `active` on `Flask 1`-`Flask 5`). An item what-if into an inactive flask slot would show next to no difference, so `compare_items`, `evaluate_changes` (and the other probe tools) and `apply_changes` refuse it. Only a flask slot holding a flask or tincture can be turned on or off (PoB disables the box on an empty slot), and only `Flask 1`-`Flask 5` are flask slots.
+**Cause:** Path of Building applies a flask or tincture only while its slot's "Activate this flask" box is ticked (`list_equipped_items` / `list_valid_slots` show `active` on `Flask 1`-`Flask 5`). An item what-if into an inactive flask slot would show next to no difference, so `compare_items`, `evaluate_changes` (and the other probe tools) and `apply_changes` refuse it. Only a flask slot holding a flask or tincture can be turned on or off (PoB disables the box on an empty slot), and only `Flask 1`-`Flask 5` are flask slots. On Path of Exile 2 the same rules cover `Flask 1` (Life), `Flask 2` (Mana) and the charm slots `Charm 1`-`Charm 3` ("Activate this charm"; the refusals say "flask or charm slot").
 
 **Fix:** turn the slot on with `set_flask_active({ slot, active: true })` (undoable), or evaluate it on without committing: `compare_items` with `activate: true`, or `flasks: [{ slot, active: true }]` in the same `evaluate_changes` / `apply_changes` variant. Equip a flask first (`swap_item`, or the same variant's `items`) before toggling an empty slot. `swap_item` itself still equips into an inactive slot and says so in its `note`. The `flasks` alias of `toggle_buffs` / `set_config` / scenarios is a different thing: it sets the "while using a flask" condition (`conditionUsingFlask`), not a slot's active state.
 
@@ -201,7 +251,7 @@ A mastery is always allocated together with the effect chosen on it, so it canno
 
 ## "Nothing to undo"
 
-The undo stack is empty. Either nothing has been mutated yet, or a previous `reset_build` (or `load_build`, `reload_engine`, an engine restart) cleared the stack. Only the committed edits (`swap_item`, `unequip_item`, `set_config`, `allocate_nodes`, `deallocate_nodes`, `apply_changes`, `create_socket_group`, `delete_socket_group`, `set_main_skill`, `set_character_level`, `set_ascendancy`, `set_flask_active`, `convert_tree_to_latest`) push an entry, and only when the change succeeded (a `new_build` clears the stack, like `load_build`); the what-if tools (`evaluate_changes`, `simulate_*`, `compare_*`, `find_*`, `swap_gem`, ...) never do.
+The undo stack is empty. Each game's build has its own stack: check that the call ran on the game you changed (`game`, or the active game). Either nothing has been mutated yet, or a previous `reset_build` (or `load_build`, `reload_engine`, an engine restart) cleared the stack. Only the committed edits (`swap_item`, `unequip_item`, `set_config`, `allocate_nodes`, `deallocate_nodes`, `apply_changes`, `create_socket_group`, `delete_socket_group`, `set_main_skill`, `set_character_level`, `set_ascendancy`, `set_flask_active`, `set_attribute_nodes`, `convert_tree_to_latest`) push an entry, and only when the change succeeded (a `new_build` clears the stack, like `load_build`); the what-if tools (`evaluate_changes`, `simulate_*`, `compare_*`, `find_*`, `swap_gem`, ...) never do.
 
 ## "The Path of Building engine was restarted … Retry the call"
 

@@ -95,6 +95,17 @@ async function main(): Promise<void> {
     const baseline = await getKeyStats(client);
     log(`Baseline: Life=${baseline.Life}, DPS=${baseline.CombinedDPS}, EHP=${baseline.TotalEHP}`);
 
+    // Test 0: the default get_stats reply carries the resources category on PoE1 too (no Spirit keys there).
+    log('Test 0: get_stats resources (PoE1)');
+    const allStats = JSON.parse(extractText(await call(client, 'get_stats'))) as Record<string, Record<string, number>>;
+    assert(
+      JSON.stringify(Object.keys(allStats)) === JSON.stringify(['offense', 'defense', 'sustain', 'charges', 'attributes', 'movement', 'resources']),
+      `default categories: ${Object.keys(allStats)}`,
+    );
+    assert(typeof allStats.resources.LifeUnreserved === 'number' && allStats.resources.LifeUnreserved > 0, `resources: ${JSON.stringify(allStats.resources)}`);
+    assert(!Object.keys(allStats.resources).some((k) => k.startsWith('Spirit')), 'no Spirit keys on PoE1');
+    log(`PASS: resources ${JSON.stringify(allStats.resources)}`);
+
     // Test 1: diagnose_build (default = all)
     log('Test 1: diagnose_build (no focus)');
     const diagReply = (await call(client, 'diagnose_build')) as { content: ToolTextContent[] };

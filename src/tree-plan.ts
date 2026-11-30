@@ -23,6 +23,11 @@
 // (MAX_PLAN_FALLBACKS); a time budget (PLAN_TIME_BUDGET_MS, checked between
 // probe chunks too) stops the search, and the best plan already applied is
 // returned. Both are reported. Callers hold the session lock.
+// PoE2: `weaponSet` plans in weapon set 1 or 2 (every step allocated there,
+// its budget the weapon set's points) and `attribute` sets the paths'
+// attribute nodes; an attribute node itself is a candidate once per
+// attribute (Strength, Dexterity, Intelligence) unless `attribute` is given,
+// and the plan's arguments carry the choices (`attributes`).
 
 import { z } from 'zod';
 import {
@@ -35,9 +40,19 @@ import {
   type EvaluateObjective,
 } from './evaluate-changes.js';
 import type { Stats } from './lua-bridge.js';
-import { MAX_PROBE_VARIANTS, type ProbeRequest, type ProbeResponse, type ProbeVariant, type ProbeVariantResult } from './probe.js';
+import { attributeSchema, weaponSetSchema } from './poe2-tree.js';
+import {
+  CHARM_LIMIT_REFUSAL_NOTE,
+  MAX_PROBE_VARIANTS,
+  type AttributeChoice,
+  type AttributeKey,
+  type ProbeRequest,
+  type ProbeResponse,
+  type ProbeVariant,
+  type ProbeVariantResult,
+} from './probe.js';
 import type { ToolRegistrar } from './tool-registry.js';
-import { MAX_SEARCH_FALLBACKS } from './tree-search.js';
+import { ATTRIBUTE_KEYS, MAX_SEARCH_FALLBACKS, searchTreeFields, type SearchTreeOptions } from './tree-search.js';
 import { toNumber } from './stat-values.js';
 import { UserError } from './validation.js';
 
@@ -58,7 +73,7 @@ export interface PlanDeps {
   resetTree(): Promise<void>;
 }
 
-export interface PlanPointsOptions {
+export interface PlanPointsOptions extends SearchTreeOptions {
   points: number;
   optimizeFor?: string;
   objective?: EvaluateObjective;
@@ -86,6 +101,8 @@ interface Candidate {
   points: number;
   fallback?: string;
   mastery?: { effect: number; stats: string };
+  /** PoE2: an attribute node, allocated with this attribute. */
+  attribute?: AttributeKey;
 }
 
 interface AddedNode {
@@ -95,10 +112,20 @@ interface AddedNode {
   pointCost: 'passive' | 'ascendancy' | 'none';
 }
 
+/** The plan's PoE2 tree arguments: the weapon set, the paths' attribute, the attribute nodes chosen. */
+function planTreeArgs(opts: SearchTreeOptions, attributes: AttributeChoice[]): Record<string, unknown> {
+  return { ...searchTreeFields(opts), ...(attributes.length > 0 ? { attributes } : {}) };
+}
+
+const ATTRIBUTE_ORDER: Record<string, number> = { str: 1, dex: 2, int: 3 };
+const attributeOrder = (c: Candidate): number => (c.attribute ? ATTRIBUTE_ORDER[c.attribute] : 0);
+
 export interface PlanStep {
   step: number;
   node: { id: number; name: string; type: string };
   mastery?: { effect: number; stats: string };
+  /** PoE2: the attribute an attribute node was allocated with. */
+  attribute?: AttributeKey;
   /** The nodes the step allocated, in the order they joined the tree (the node last). */
   path: NodeRef[];
   points: number;
@@ -129,8 +156,9 @@ export interface PlanPointsResult {
   violates?: string[];
   /** Every node the plan allocates, in the order they join the tree (masteries included). */
   nodeIds: number[];
-  applyChanges: { allocate: number[]; masteries?: Array<{ node: number; effect: number }> };
-  allocateNodes: { nodes: number[]; masteries?: Array<{ node: number; effect: number }> };
+  /** PoE2: also `weaponSet`, `attribute` and `attributes` (the attribute nodes the steps chose). */
+  applyChanges: { allocate: number[]; masteries?: Array<{ node: number; effect: number }> } & Record<string, unknown>;
+  allocateNodes: { nodes: number[]; masteries?: Array<{ node: number; effect: number }> } & Record<string, unknown>;
   stoppedEarly?: string;
   evaluated: number;
   skippedSlow?: number;
@@ -169,6 +197,8 @@ interface State {
   stats?: Stats;
   ids: number[];
   masteries: Array<{ node: number; effect: number }>;
+  /** PoE2: the attribute nodes the steps chose, as allocate_nodes `attributes`. */
+  attributes: AttributeChoice[];
   points: number;
   steps: PlanStep[];
   /** Ranking estimate before materializing: the calculator's prediction. */
@@ -238,8 +268,17 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
   for (const c of constraints) {
     if (typeof startStats[c.stat] !== 'number') warnings.push(`constraint stat ${c.stat} is not a number for this build (an unknown key?); every step breaks it`);
   }
-  const summary = (await deps.send<{ summary?: { totalPoints?: number; maxNormalPoints?: number } }>({ cmd: 'getPassiveTreeSummary' })).summary ?? {};
-  const remainingBefore = toNumber(summary.maxNormalPoints) - toNumber(summary.totalPoints);
+  const summary = (
+    await deps.send<{
+      summary?: { totalPoints?: number; maxNormalPoints?: number; weaponSets?: { set1Points?: number; set2Points?: number; maxPoints?: number } };
+    }>({ cmd: 'getPassiveTreeSummary' })
+  ).summary ?? {};
+  // A weapon-set plan (PoE2) spends that weapon set's points.
+  const sets = summary.weaponSets;
+  const remainingBefore = opts.weaponSet !== undefined && sets
+    ? toNumber(sets.maxPoints) - toNumber(opts.weaponSet === 1 ? sets.set1Points : sets.set2Points)
+    : toNumber(summary.maxNormalPoints) - toNumber(summary.totalPoints);
+  const treeFields = searchTreeFields(opts);
   if (opts.points > remainingBefore) warnings.push(`the build has ${remainingBefore} unspent passive points; the plan may spend up to ${opts.points}`);
 
   const value = (s: Stats): number => (scorer ? scorer.score(s).score : toNumber(s[optimizeFor!]));
@@ -255,14 +294,19 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
   const names = new Map<number, string>();
 
   // The tree's current state (the root is what the scope started with).
-  const root: State = { key: '', ids: [], masteries: [], points: 0, steps: [], predicted: startValue, stats: startStats };
+  const root: State = { key: '', ids: [], masteries: [], attributes: [], points: 0, steps: [], predicted: startValue, stats: startStats };
   let applied: State = root;
 
-  const allocate = async (ids: number[], masteries: Array<{ node: number; effect: number }>): Promise<AddedNode[]> => {
+  const allocate = async (
+    ids: number[],
+    masteries: Array<{ node: number; effect: number }>,
+    attributes: AttributeChoice[],
+  ): Promise<AddedNode[]> => {
     const res = await deps.send<{ added?: unknown }>({
       cmd: 'allocNodes',
       nodeIds: ids,
       ...(masteries.length > 0 ? { masteries } : {}),
+      ...planTreeArgs(opts, attributes),
     });
     return array<AddedNode>(res.added);
   };
@@ -274,13 +318,14 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
     const parent = s.parent!;
     const candIds = cand.mastery ? [] : [cand.id];
     const candMastery = cand.mastery ? [{ node: cand.id, effect: cand.mastery.effect }] : [];
+    const candAttribute = cand.attribute ? [{ node: cand.id, attribute: cand.attribute }] : [];
     let added: AddedNode[];
     if (applied === parent) {
-      added = await allocate(candIds, candMastery);
+      added = await allocate(candIds, candMastery, candAttribute);
     } else {
       await deps.resetTree();
       applied = root;
-      const all = await allocate([...parent.ids, ...candIds], [...parent.masteries, ...candMastery]);
+      const all = await allocate([...parent.ids, ...candIds], [...parent.masteries, ...candMastery], [...parent.attributes, ...candAttribute]);
       const before = new Set(parent.ids);
       added = all.filter((n) => !before.has(n.id));
     }
@@ -288,6 +333,7 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
     for (const n of added) names.set(n.id, n.name ?? '');
     s.ids = [...parent.ids, ...added.map((n) => n.id)];
     s.masteries = [...parent.masteries, ...candMastery];
+    s.attributes = [...parent.attributes, ...candAttribute];
     const points = added.filter((n) => n.pointCost === 'passive').length;
     s.points = parent.points + points;
     s.stats = await readBase();
@@ -299,6 +345,7 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
         step: parent.steps.length + 1,
         node: { id: cand.id, name: cand.name, type: cand.type },
         ...(cand.mastery ? { mastery: cand.mastery } : {}),
+        ...(cand.attribute ? { attribute: cand.attribute } : {}),
         path: added.map((n) => ({ id: n.id, name: n.name ?? '' })),
         points,
         pointsUsed: s.points,
@@ -317,15 +364,20 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
       candidates: 'allocate',
       maxPoints,
       ...(opts.includeMasteries ? { includeMasteries: true } : {}),
+      ...treeFields,
     });
     for (const n of array<NodeRef>(res.names)) names.set(n.id, n.name);
     const isExcluded = (ids: number[]): boolean =>
       ids.some((id) => excludedIds.has(id) || excludedNames.has((names.get(id) ?? '').toLowerCase()));
     const out: Candidate[] = [];
-    for (const c of array<Candidate>(res.nodes)) {
+    for (const c of array<Candidate & { isAttribute?: boolean }>(res.nodes)) {
       const nodes = array<number>(c.nodes);
       if (c.type === 'Socket' || isExcluded(nodes)) continue;
-      out.push({ id: c.id, name: c.name, type: c.type, nodes, points: c.points });
+      // PoE2: an attribute node once per attribute, unless `attribute` sets it.
+      const tries: Array<AttributeKey | undefined> = c.isAttribute ? (opts.attribute !== undefined ? [opts.attribute] : [...ATTRIBUTE_KEYS]) : [undefined];
+      for (const attribute of tries) {
+        out.push({ id: c.id, name: c.name, type: c.type, nodes, points: c.points, ...(attribute ? { attribute } : {}) });
+      }
     }
     for (const m of array<Candidate & { effects: unknown }>(res.masteries)) {
       const nodes = array<number>(m.nodes);
@@ -337,7 +389,10 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
     return out;
   };
 
-  const variantOf = (c: Candidate): ProbeVariant => (c.mastery ? { masteries: [{ node: c.id, effect: c.mastery.effect }] } : { allocate: [c.id] });
+  const variantOf = (c: Candidate): ProbeVariant => {
+    if (c.mastery) return { masteries: [{ node: c.id, effect: c.mastery.effect }] };
+    return { allocate: [c.id], ...treeFields, ...(c.attribute ? { attributes: [{ node: c.id, attribute: c.attribute }] } : {}) };
+  };
 
   /**
    * Every candidate from the state on the tree, ranked (improving ones only).
@@ -414,7 +469,8 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
         b.gain - a.gain ||
         a.points - b.points ||
         a.cand.id - b.cand.id ||
-        (a.cand.mastery?.effect ?? 0) - (b.cand.mastery?.effect ?? 0),
+        (a.cand.mastery?.effect ?? 0) - (b.cand.mastery?.effect ?? 0) ||
+        attributeOrder(a.cand) - attributeOrder(b.cand),
     );
     return ranked;
   };
@@ -422,7 +478,8 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
   const stateKey = (parent: State, c: Candidate): string => {
     const ids = new Set([...parent.ids, ...c.nodes]);
     const ms = [...parent.masteries.map((m) => `${m.node}:${m.effect}`), ...(c.mastery ? [`${c.id}:${c.mastery.effect}`] : [])];
-    return [...[...ids].sort((a, b) => a - b), '|', ...ms.sort()].join(',');
+    const as = [...parent.attributes.map((a) => `${a.node}:${a.attribute}`), ...(c.attribute ? [`${c.id}:${c.attribute}`] : [])];
+    return [...[...ids].sort((a, b) => a - b), '|', ...ms.sort(), ...(as.length > 0 ? ['|', ...as.sort()] : [])].join(',');
   };
 
   let beams: State[] = [root];
@@ -452,7 +509,10 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
         }
         for (const r of usable.slice(0, beamWidth)) {
           const predicted = value(r.result.stats);
-          children.push({ key: stateKey(s, r.cand), parent: s, cand: r.cand, ids: s.ids, masteries: s.masteries, points: s.points + r.points, steps: s.steps, predicted });
+          children.push({
+            key: stateKey(s, r.cand), parent: s, cand: r.cand, ids: s.ids, masteries: s.masteries, attributes: s.attributes,
+            points: s.points + r.points, steps: s.steps, predicted,
+          });
         }
       }
     } catch (e) {
@@ -516,8 +576,8 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
     delta,
     ...(finalBroken.length > 0 ? { violates: finalBroken } : {}),
     nodeIds: best.ids,
-    applyChanges: { allocate: allocateIds, ...masteries },
-    allocateNodes: { nodes: allocateIds, ...masteries },
+    applyChanges: { allocate: allocateIds, ...masteries, ...planTreeArgs(opts, best.attributes) },
+    allocateNodes: { nodes: allocateIds, ...masteries, ...planTreeArgs(opts, best.attributes) },
     ...(best.done && best.done !== 'time budget' ? { stoppedEarly: best.done } : {}),
     evaluated,
     ...(skippedSlow > 0 ? { skippedSlow } : {}),
@@ -672,7 +732,8 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
         '`constraints` (as evaluate_changes) are kept by every step when possible (`violates` lists any broken); `beamWidth` 2-3 keeps several partial plans (slower, sometimes better than greedy); `includeMasteries` also considers each free effect of reachable masteries; `excludeNodes` (ids or names) are never allocated, nor paths through them. Jewel sockets, ascendancy nodes and class starts are skipped. ' +
         `Nodes needing a full recalculation are capped (\`skippedSlow\`), and the search stops after ${PLAN_TIME_BUDGET_MS / 1000} s with the steps applied by then (\`truncated\`); \`stoppedEarly\` says why fewer points were used, \`pointsRemaining\` the unspent points before and after, \`warnings\` anything doubtful (a constraint stat that is not a number, more points than the build has left). ` +
         `The call holds the engine for its whole duration (about 1 s per step greedy, up to ${PLAN_TIME_BUDGET_MS / 1000} s): other tool calls wait for it. ` +
-        'An unknown `optimizeFor`, an objective with no usable weighted stat, or an unknown `excludeNodes` entry is refused.',
+        'An unknown `optimizeFor`, an objective with no usable weighted stat, or an unknown `excludeNodes` entry is refused.' +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
       inputSchema: {
         points: z.number().int().min(1).max(MAX_PLAN_POINTS).describe('Passive points to spend.'),
         optimizeFor: z.string().min(1).optional().describe('Stat key to maximize (default "CombinedDPS"); not with `objective`.'),
@@ -686,8 +747,14 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
           .optional()
           .describe(`Largest path cost of one step in points (default ${DEFAULT_PLAN_PATH_COST}): a notable that far away is reachable in one step.`),
         beamWidth: z.number().int().min(1).max(MAX_BEAM_WIDTH).optional().describe('1 (default): greedy; 2-3: keep that many partial plans (that many times slower).'),
-        includeMasteries: z.boolean().optional().describe('Also consider allocating reachable masteries with each effect no other mastery has (default false).'),
+        includeMasteries: z.boolean().optional().describe('[PoE1 only] Also consider allocating reachable masteries with each effect no other mastery has (default false).'),
         excludeNodes: z.array(nodeRef).max(100).optional().describe('Node ids or names (every node of that name) never to allocate.'),
+        weaponSet: weaponSetSchema
+          .optional()
+          .describe("[PoE2 only] Plan in weapon set 1 or 2: every step is allocated there (its budget is that weapon set's points; keystones and jewel sockets are skipped). Omitted: the main tree."),
+        attribute: attributeSchema
+          .optional()
+          .describe("[PoE2 only] The attribute every attribute node of the plan gets. Omitted: path attribute nodes get Path of Building's default (Strength) and an attribute node as a step is tried as each attribute."),
       },
     },
     (args, session) => session.planPassivePoints(args),
@@ -700,7 +767,9 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
         'Plan a respec from the current passive tree to a target node set: `target` (ids or names; a name must be unique) is what should be allocated afterwards. Allocated nodes not in the target are removed (with PoB\'s dependents) unless they are class starts, ascendancy nodes (with `keepAscendancy`, default true) or needed to connect kept nodes; unallocated target nodes are then allocated with PoB\'s shortest paths, nearest first. ' +
         "The change is applied to a temporary copy of the tree and recalculated by Path of Building, then the tree is restored exactly: NOTHING IS APPLIED and nothing is pushed to undo. " +
         'Returns `removed` / `added` (net; counts in `removedCount` / `addedCount`), `points` (before, after, net, refunded, spent, max, remaining, ascendancy), `before` / `after` / `delta` of the key stats, and ready-to-use arguments: `applyChanges` (one undoable apply_changes variant: `deallocate` then `allocate`, in order), or `deallocateNodes` then `allocateNodes`. A target equal to the current tree gives `unchanged: true`. ' +
-        'Refused (nothing computed) when a target node is unknown, a name several nodes share, no path reaches it (another class\'s ascendancy), an unallocated mastery (allocate it afterwards with allocate_nodes `masteries`), or two options of one choice.',
+        'Refused (nothing computed) when a target node is unknown, a name several nodes share, no path reaches it (another class\'s ascendancy), an unallocated mastery (allocate it afterwards with allocate_nodes `masteries`), or two options of one choice. ' +
+        "PoE2: nodes kept stay in their weapon set, while new nodes go on the main tree and new attribute nodes get Path of Building's default, Strength (switch them afterwards with set_attribute_nodes)." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
       inputSchema: {
         target: z.array(nodeRef).min(1).max(MAX_RESPEC_TARGET).describe('Node ids or unique names that should be allocated after the respec (allocated masteries keep their effect).'),
         keepAscendancy: z.boolean().optional().describe('Keep every allocated ascendancy node (default true); false removes those not in `target`.'),

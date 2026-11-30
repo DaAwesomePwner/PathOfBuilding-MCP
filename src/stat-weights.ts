@@ -10,6 +10,7 @@
 
 import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
+import type { Game } from './game.js';
 import { roundStat } from './evaluate-changes.js';
 import type { Stats } from './lua-bridge.js';
 import type { ToolRegistrar } from './tool-registry.js';
@@ -66,6 +67,71 @@ export const DEFAULT_STAT_WEIGHT_MODS = [
   '+30 to Dexterity',
   '+30 to Intelligence',
 ];
+
+/**
+ * The Path of Exile 2 pack, in PoB-PoE2's wording (every line parses on its
+ * engine: poe2-upgrades-test): no spell suppression, generic gem levels, damage
+ * over time multiplier or "of Enemy" penetration; critical hits are Critical
+ * Hit Chance / Critical Damage Bonus; skill levels per skill kind, Spirit,
+ * deflection, block, recoup, stun threshold and extra damage added.
+ */
+export const POE2_DEFAULT_STAT_WEIGHT_MODS = [
+  // Life, mana, energy shield, spirit
+  '+50 to maximum Life',
+  '10% increased maximum Life',
+  '+50 to maximum Energy Shield',
+  '10% increased maximum Energy Shield',
+  '+50 to maximum Mana',
+  '+30 to Spirit',
+  // Resistances and mitigation
+  '+10% to all Elemental Resistances',
+  '+1% to all Maximum Elemental Resistances',
+  '+20% to Chaos Resistance',
+  '+500 to Armour',
+  '+500 to Evasion Rating',
+  '+100 to Deflection Rating',
+  '+5% to Block chance',
+  '+100 to Stun Threshold',
+  // Sustain
+  'Regenerate 1% of Life per second',
+  '10% of Damage taken Recouped as Life',
+  '+1 to Maximum Endurance Charges',
+  // Damage
+  '10% increased Damage',
+  '10% increased Spell Damage',
+  '10% increased Attack Damage',
+  '10% increased Elemental Damage',
+  '10% increased Physical Damage',
+  '10% increased Fire Damage',
+  '10% increased Cold Damage',
+  '10% increased Lightning Damage',
+  '10% increased Chaos Damage',
+  'Gain 10% of Damage as Extra Fire Damage',
+  'Damage Penetrates 5% Elemental Resistances',
+  'Minions deal 10% increased Damage',
+  // Critical hits, speed, charges, skill levels
+  '+1% to Critical Hit Chance',
+  '30% increased Critical Hit Chance',
+  '20% increased Critical Damage Bonus',
+  '10% increased Attack Speed',
+  '10% increased Cast Speed',
+  '+1 to Maximum Power Charges',
+  '+1 to Maximum Frenzy Charges',
+  '+1 to Level of all Spell Skills',
+  '+1 to Level of all Melee Skills',
+  '+1 to Level of all Projectile Skills',
+  '+1 to Level of all Minion Skills',
+  // Attributes
+  '+30 to Strength',
+  '+30 to Dexterity',
+  '+30 to Intelligence',
+];
+
+/** Each game's default pack. */
+export const DEFAULT_STAT_WEIGHT_MODS_BY_GAME: Record<Game, readonly string[]> = {
+  poe1: DEFAULT_STAT_WEIGHT_MODS,
+  poe2: POE2_DEFAULT_STAT_WEIGHT_MODS,
+};
 
 export const DEFAULT_STAT_WEIGHT_STATS = ['CombinedDPS', 'TotalEHP', 'Life', 'EnergyShield', 'Mana'];
 export const MAX_STAT_WEIGHT_MODS = 200;
@@ -130,8 +196,8 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
  * Evaluate every line on its own (one probe call, ~5 ms a line) and rank them
  * by the rankBy stat's change. Values are not rounded (the tool rounds them).
  */
-export async function computeStatWeights(session: BuildSession, input: StatWeightsInput): Promise<StatWeightsResult> {
-  const lines = cleanLines(input.mods && input.mods.length > 0 ? input.mods : DEFAULT_STAT_WEIGHT_MODS);
+export async function computeStatWeights(session: BuildSession, input: StatWeightsInput, game: Game = 'poe1'): Promise<StatWeightsResult> {
+  const lines = cleanLines(input.mods && input.mods.length > 0 ? input.mods : [...DEFAULT_STAT_WEIGHT_MODS_BY_GAME[game]]);
   const rankBy = input.rankBy ?? 'CombinedDPS';
   const requested = [...new Set(input.stats && input.stats.length > 0 ? input.stats : DEFAULT_STAT_WEIGHT_STATS)];
   if (!requested.includes(rankBy)) requested.unshift(rankBy);
@@ -247,17 +313,18 @@ export function registerStatWeights(tools: ToolRegistrar): void {
       description:
         'What each mod line is worth to this build, from Path of Building\'s own calculator: every line is added on its own as a custom modifier ' +
         '(PoB\'s "Custom modifiers" box; existing custom modifiers are kept) and the change of each requested stat is measured. ' +
-        `Default lines: a generic pack of ${DEFAULT_STAT_WEIGHT_MODS.length} single-roll offence/defence/sustain mods (life, ES, resistances, damage types, crit, speed, charges, gem levels, attributes). ` +
+        `Default lines: a generic pack of ${DEFAULT_STAT_WEIGHT_MODS.length} single-roll offence/defence/sustain mods (life, ES, resistances, damage types, crit, speed, charges, gem levels, attributes); ` +
+        `Path of Exile 2: its own pack of ${POE2_DEFAULT_STAT_WEIGHT_MODS.length} in PoB-PoE2's wording (Spirit, deflection, block, stun threshold, recoup, extra damage, critical hit chance / damage bonus, skill levels per skill kind; no suppression). ` +
         'Returns `weights` ranked by the rankBy stat\'s change (delta = absolute change, pct = % of base), and `unparsed`: lines PoB\'s mod parser cannot use ' +
         '(reported instead of shown as worth zero). Lines are global modifiers (local weapon/armour mods count as global). Read-only; about 5 ms a line.',
       inputSchema: {
         mods: z.array(z.string().min(1).max(MAX_MOD_LINE_LENGTH)).max(MAX_STAT_WEIGHT_MODS).optional()
-          .describe('Item-style mod lines, one modifier each, e.g. "+50 to maximum Life", "10% increased Cold Damage", "+1% to Critical Strike Chance". Default: the generic pack.'),
+          .describe('Item-style mod lines, one modifier each, e.g. "+50 to maximum Life", "10% increased Cold Damage", "+1% to Critical Strike Chance" (PoE2: "+1% to Critical Hit Chance"). Default: the generic pack of the game of the build.'),
         stats: z.array(z.string().min(1).max(64)).max(MAX_STAT_WEIGHT_STATS).optional()
           .describe(`PoB stat names to measure (default ${DEFAULT_STAT_WEIGHT_STATS.join(', ')}).`),
         rankBy: z.string().min(1).max(64).optional().describe('Stat to rank by (default CombinedDPS); added to stats when missing.'),
       },
     },
-    async (args, session) => compactStatWeights(await computeStatWeights(session, args)),
+    async (args, session, { game }) => compactStatWeights(await computeStatWeights(session, args, game)),
   );
 }

@@ -3,7 +3,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { TOOL_ANNOTATIONS } from '../src/tool-registry.js';
+import { TOOL_GAME_TAGS } from '../src/game.js';
+import { BUILD_CHANGING_TOOLS, NOT_BUILD_CHANGING, TOOL_ANNOTATIONS, TOOL_GAMES } from '../src/tool-registry.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -183,6 +184,41 @@ async function main(): Promise<void> {
       'undo_last_change should be destructive');
     log(`PASS: ${names.length} tools annotated`);
 
+    log('Test 8b: game tags and the game argument');
+    assert(
+      JSON.stringify(names) === JSON.stringify(Object.keys(TOOL_GAMES).sort()),
+      `registered tools and TOOL_GAMES differ: ${names.filter((n) => !(n in TOOL_GAMES))} / ${Object.keys(TOOL_GAMES).filter((n) => !names.includes(n))}`,
+    );
+    // Tools without an engine (and without a game argument of their own).
+    // list_samples and list_scenarios are plain tools whose own optional `game` filters the list.
+    const noGameArg = new Set(['remove_sample_builds']);
+    for (const t of tools.tools) {
+      const tag = TOOL_GAME_TAGS[TOOL_GAMES[t.name]];
+      assert(t.description?.startsWith(`${tag} `), `${t.name}: description does not start with ${tag}`);
+      const game = (t.inputSchema.properties as Record<string, { enum?: string[] }> | undefined)?.game;
+      if (noGameArg.has(t.name)) assert(game === undefined, `${t.name}: unexpected game argument`);
+      else {
+        assert(JSON.stringify(game?.enum) === JSON.stringify(['poe1', 'poe2']), `${t.name}: missing the game argument`);
+        assert(!(t.inputSchema.required ?? []).includes('game'), `${t.name}: game must be optional`);
+      }
+    }
+    // Every tool runs on both games except set_attribute_nodes (PoE2's attribute nodes).
+    const notBoth = names.filter((n) => TOOL_GAMES[n] !== 'both');
+    assert(JSON.stringify(notBoth) === JSON.stringify(['set_attribute_nodes']) && TOOL_GAMES.set_attribute_nodes === 'poe2',
+      `tools not tagged both: ${notBoth.map((n) => `${n}=${TOOL_GAMES[n]}`).join(', ')}`);
+    log(`PASS: ${names.length} tools tagged`);
+
+    log('Test 8c: every tool that may write is classified as build-changing or not');
+    for (const name of names) {
+      const changes = BUILD_CHANGING_TOOLS.has(name);
+      const other = NOT_BUILD_CHANGING.has(name);
+      if (annotated.get(name)?.readOnlyHint === true) assert(!changes && !other, `${name} is read-only but classified as writing`);
+      else assert(changes !== other, `${name}: list it in exactly one of BUILD_CHANGING_TOOLS / NOT_BUILD_CHANGING`);
+    }
+    for (const n of [...BUILD_CHANGING_TOOLS, ...NOT_BUILD_CHANGING]) assert(names.includes(n), `${n} is classified but not registered`);
+    for (const n of ['add_sample_builds', 'snapshot_and_compare']) assert(!BUILD_CHANGING_TOOLS.has(n), `${n} does not change the build`);
+    log(`PASS: ${BUILD_CHANGING_TOOLS.size} build-changing tools`);
+
     log('Test 9: compact JSON output');
     const statsText = extractText(await client.callTool({ name: 'get_stats', arguments: {} }));
     assert(!statsText.includes('\n') && statsText === JSON.stringify(JSON.parse(statsText)), 'get_stats output is not compact JSON');
@@ -359,6 +395,37 @@ async function main(): Promise<void> {
     await refused('get_passive_tree', { masteries: Array.from({ length: 21 }, () => 2841) }, 'get_passive_tree with 21 masteries');
     assert((await text('export_build', { format: 'xml' })) === mBefore, 'refusals changed the build');
     log('PASS: masteries and mainSkill');
+
+    log('Test 16: PoE2-only tree and stat set arguments on a PoE1 build');
+    const poe2Only = async (name: string, args: Record<string, unknown>, pattern: RegExp): Promise<void> => {
+      const r = (await client.callTool({ name, arguments: args })) as { isError?: boolean; content?: ToolTextContent[] };
+      const msg = r.content?.[0]?.text ?? '';
+      assert(r.isError === true && pattern.test(msg) && !/Internal error/.test(msg), `${name} ${JSON.stringify(args)}: ${msg}`);
+    };
+    await poe2Only('allocate_nodes', { nodes: [2841], weaponSet: 1 }, /PoE2 only/);
+    const evalRes = JSON.parse(await text('evaluate_changes', { variants: [{ allocate: [], attribute: 'dex' }] })) as { results: Array<{ error?: string }> };
+    assert(/PoE2 only/.test(evalRes.results[0].error ?? ''), `evaluate_changes attribute on PoE1: ${JSON.stringify(evalRes.results)}`);
+    await poe2Only('find_best_next_nodes', { weaponSet: 2 }, /PoE2 only/);
+    await poe2Only('simulate_passive_change', { weaponSet: 1 }, /PoE2 only/);
+    await poe2Only('set_attribute_nodes', { nodes: [{ node: 2841, attribute: 'str' }] }, /set_attribute_nodes is PoE2 only/);
+    // Stat sets (PoE2 skills).
+    await poe2Only('set_main_skill', { group: 1, statSet: 1 }, /statSet is PoE2 only/);
+    await poe2Only('create_socket_group', { gems: [{ name: 'Vortex', statSet: 1 }] }, /statSet is PoE2 only/);
+    const statSetRes = JSON.parse(await text('evaluate_changes', { variants: [{ mainSkill: { group: 1, statSet: 'x' } }] })) as { results: Array<{ error?: string }> };
+    assert(/statSet is PoE2 only/.test(statSetRes.results[0].error ?? ''), `evaluate_changes mainSkill.statSet on PoE1: ${JSON.stringify(statSetRes.results)}`);
+    // list_available_supports `activeSkill` on PoE1: PoB's own support check (find_optimal_links' pool).
+    type SupportList = { count: number; supports: Array<{ name: string; isSupport: boolean }> };
+    const allSupports = JSON.parse(await text('list_available_supports', {})) as SupportList;
+    const forVortex = JSON.parse(await text('list_available_supports', { activeSkill: 'Vortex' })) as SupportList;
+    const forCleave = JSON.parse(await text('list_available_supports', { activeSkill: 'Cleave' })) as SupportList;
+    const supportNames = (l: SupportList) => new Set(l.supports.map((s) => s.name));
+    assert(forVortex.count > 0 && forVortex.count < allSupports.count && forVortex.supports.every((s) => s.isSupport && supportNames(allSupports).has(s.name)), `activeSkill Vortex: ${forVortex.count} of ${allSupports.count}`);
+    assert(supportNames(forVortex).has('Controlled Destruction') && !supportNames(forVortex).has('Melee Physical Damage'), 'Vortex takes spell supports, not melee ones');
+    assert(supportNames(forCleave).has('Melee Physical Damage') && !supportNames(forCleave).has('Spell Echo'), 'Cleave takes melee supports, not Spell Echo');
+    const notActive = (await client.callTool({ name: 'list_available_supports', arguments: { activeSkill: 'Spell Echo' } })) as { isError?: boolean; content?: ToolTextContent[] };
+    assert(notActive.isError === true && /is not an active skill gem/.test(notActive.content?.[0]?.text ?? ''), `a support as activeSkill: ${notActive.content?.[0]?.text}`);
+    assert((await text('export_build', { format: 'xml' })) === mBefore, 'PoE2-only refusals changed the build');
+    log('PASS: PoE2-only arguments refused');
   } finally {
     try {
       await client.close();

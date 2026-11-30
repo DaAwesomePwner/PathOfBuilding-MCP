@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:
 import path from 'node:path';
 import { z } from 'zod';
 import { configDir } from './config-store.js';
+import { type Game, GAME_INFO } from './game.js';
 import { UserError } from './validation.js';
 
 /**
@@ -12,8 +13,18 @@ import { UserError } from './validation.js';
  * become file names only through `sampleSlug`.
  */
 
-/** Bumped when the bridge's `compareSnapshot` output changes; older snapshots are stale. */
+/** Bumped when the bridge's `compareSnapshot` output changes; older snapshots are stale. (PoE1's: see sampleSnapshotFormat.) */
 export const SAMPLE_SNAPSHOT_FORMAT = 1;
+/**
+ * The snapshot format of each game's samples. PoE2 snapshots gained weapon
+ * sets, attribute choices, granted passives, runes and stat sets (format 2);
+ * PoE1 snapshots did not change, so PoE1 samples are not re-read.
+ */
+export const SAMPLE_SNAPSHOT_FORMATS: Readonly<Record<Game, number>> = { poe1: SAMPLE_SNAPSHOT_FORMAT, poe2: 2 };
+
+export function sampleSnapshotFormat(game: Game): number {
+  return SAMPLE_SNAPSHOT_FORMATS[game];
+}
 export const MAX_SAMPLE_BUILDS = 50;
 export const MAX_SAMPLES = 100;
 export const MAX_SAMPLE_FILE_BYTES = 8 * 1024 * 1024;
@@ -36,8 +47,15 @@ export interface SampleBuild {
   snapshot?: { pobVersion: string; format: number; data: unknown };
 }
 
+/**
+ * A sample as the store hands it out and writes it. Files are v2: a v1 file
+ * (no `game`, written before PoE2 support) reads as PoE1 and is written back
+ * as v2 only when the sample is next saved.
+ */
 export interface SampleFile {
-  version: 1;
+  version: 2;
+  /** Every build of the sample is a build of this game; fixed when the sample is created. */
+  game: Game;
   name: string;
   createdAt: string;
   updatedAt: string;
@@ -56,13 +74,18 @@ const buildSchema = z.object({
   addedAt: z.string(),
   snapshot: z.object({ pobVersion: z.string(), format: z.number(), data: z.unknown() }).optional(),
 });
-const fileSchema = z.object({
-  version: z.literal(1),
+const fileFields = {
   name: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
   builds: z.array(buildSchema).max(MAX_SAMPLE_BUILDS, `more than ${MAX_SAMPLE_BUILDS} builds`),
-});
+};
+const fileSchemaV1 = z.object({ version: z.literal(1), ...fileFields });
+const fileSchemaV2 = z.object({ version: z.literal(2), game: z.enum(['poe1', 'poe2']), ...fileFields });
+/** What the store writes. */
+const writeSchema = fileSchemaV2;
+/** What it reads: v1 (a PoE1 sample) or v2, both handed out as v2. */
+const fileSchema = z.union([fileSchemaV2, fileSchemaV1.transform((f) => ({ ...f, version: 2 as const, game: 'poe1' as const }))]);
 
 const NAME_RE = /^[A-Za-z0-9 \-_.'()+]+$/;
 /** Windows opens these as devices whatever the extension, so a file named after one is unusable. */
@@ -91,6 +114,8 @@ export function buildIdFor(xml: string): string {
 
 export interface SampleListEntry {
   name: string;
+  /** Absent when the file could not be read (`error`). */
+  game?: Game;
   count: number;
   updatedAt: string;
   file: string;
@@ -259,7 +284,7 @@ export class SampleStore {
         const file = this.fileFor(slug);
         try {
           const data = await this.readFile(file, slug);
-          if (data) out.push({ name: data.name, count: data.builds.length, updatedAt: data.updatedAt, file, summary: summarize(data) });
+          if (data) out.push({ name: data.name, game: data.game, count: data.builds.length, updatedAt: data.updatedAt, file, summary: summarize(data) });
         } catch (e) {
           out.push({ name: slug, count: 0, updatedAt: '', file, error: (e as Error).message });
         }
@@ -309,6 +334,9 @@ export class SampleStore {
         return result;
       }
       if (next.name !== name.trim()) throw new Error(`sample-store: update() must keep the sample name "${name.trim()}"`);
+      if (data && next.game !== data.game) {
+        throw new Error(`sample-store: update() must keep the sample's game (${GAME_INFO[data.game].short}, got ${GAME_INFO[next.game].short})`);
+      }
       if (!data) await this.checkSampleCount();
       if (next.builds.length > MAX_SAMPLE_BUILDS) {
         throw new UserError(`A sample holds at most ${MAX_SAMPLE_BUILDS} builds; it would have ${next.builds.length}.`);
@@ -319,7 +347,7 @@ export class SampleStore {
         builds: next.builds.map((b) => (b.label !== undefined && b.label.length > MAX_SAMPLE_LABEL ? { ...b, label: b.label.slice(0, MAX_SAMPLE_LABEL) } : b)),
       };
       // The same schema as a read: a file this store would later refuse never reaches the disk.
-      const check = fileSchema.safeParse(toWrite);
+      const check = writeSchema.safeParse(toWrite);
       if (!check.success) throw new Error(`sample-store: refusing to write an invalid sample: ${check.error.issues[0]?.message}`);
       if (new Set(toWrite.builds.map((b) => b.id)).size !== toWrite.builds.length) {
         throw new Error('sample-store: duplicate build ids');
@@ -333,8 +361,8 @@ export class SampleStore {
     });
   }
 
-  /** The one way to remove a sample file, including one that fails validation. */
-  delete(name: string): Promise<void> {
+  /** The one way to remove a sample file, including one that fails validation. Returns the sample's game (undefined for a file that did not validate). */
+  delete(name: string): Promise<Game | undefined> {
     return this.run(async () => {
       const slug = sampleSlug(name);
       const file = this.fileFor(slug);
@@ -345,6 +373,7 @@ export class SampleStore {
           throw new UserError(`A sample named "${data.name}" already exists and maps to the same file as "${name.trim()}"; use that name.`);
         }
         await unlink(file);
+        return data?.game;
       } catch (e) {
         if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') throw await this.missing(name);
         throw e;

@@ -34,8 +34,12 @@ export type ProbeGemChange =
   | { op: 'set'; group: number; index: number; name?: string; level?: number; quality?: number; enabled?: boolean }
   /** Remove gem `index` from group `group`. */
   | { op: 'remove'; group: number; index: number }
-  /** Add a gem to group `group` (at `position`, default the end; level defaults to 20, quality to 0). */
-  | { op: 'add'; group: number; name: string; level?: number; quality?: number; enabled?: boolean; position?: number }
+  /**
+   * Add a gem to group `group` (at `position`, default the end; level defaults to 20 on PoE1 and the
+   * gem's natural maximum on PoE2, quality to 0). `statSet` (PoE2): an active gem's stat set, a 1-based
+   * index or a label.
+   */
+  | { op: 'add'; group: number; name: string; level?: number; quality?: number; enabled?: boolean; position?: number; statSet?: number | string }
   /** Remove every gem from group `group` (adds after it build a new gem list, as replaceSocketGroup does). */
   | { op: 'clear'; group: number };
 
@@ -62,19 +66,55 @@ export interface ProbeMasteryChoice {
   effect: number | string;
 }
 
+/** A PoE2 attribute node choice: Strength, Dexterity or Intelligence. */
+export type AttributeKey = 'str' | 'dex' | 'int';
+
+/** An attribute node ("+5 to any Attribute", PoE2) and the attribute to choose on it. */
+export interface AttributeChoice {
+  node: number;
+  attribute: AttributeKey;
+}
+
+/**
+ * PoE2 passive-tree allocation options (lua/poe2/tree.lua); refused on PoE1.
+ * `weaponSet`: the allocations go in weapon set 1 or 2 (PoB's allocation
+ * mode; keystones, jewel sockets and ascendancy nodes are refused there);
+ * omitted = the main tree. `attribute`: the attribute every attribute node the
+ * allocations add gets (default PoB's: Strength); `attributes`: per node
+ * (nodes on the allocated paths; in probe / apply_changes variants also
+ * allocated attribute nodes to switch).
+ */
+export interface TreeAllocOptions {
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+  attributes?: AttributeChoice[];
+}
+
+/** The given tree options only (an empty object when none is given). */
+export function treeOptionsOf(args: TreeAllocOptions): TreeAllocOptions {
+  return {
+    ...(args.weaponSet !== undefined ? { weaponSet: args.weaponSet } : {}),
+    ...(args.attribute !== undefined ? { attribute: args.attribute } : {}),
+    ...(args.attributes !== undefined && args.attributes.length > 0 ? { attributes: args.attributes } : {}),
+  };
+}
+
 /** The main skill to evaluate the variant with (as set_main_skill sets it); 1-based. */
 export interface ProbeMainSkill {
   group: number;
   activeSkill?: number;
+  /** PoE2: the stat set that active skill uses, a 1-based index or a label (as set_main_skill's statSet). */
+  statSet?: number | string;
 }
 
 /**
  * One what-if variant of the committed build. Changes combine; they apply in
  * this order: config, gems (in list order; indices refer to the group as it
  * is when that change applies), items, passive nodes (deallocations, then
- * allocations and masteries), then the main skill.
+ * allocations and masteries), then the main skill. PoE2: `weaponSet`,
+ * `attribute`, `attributes` (TreeAllocOptions) apply to the allocations.
  */
-export interface ProbeVariant {
+export interface ProbeVariant extends TreeAllocOptions {
   /** Node ids to allocate, each together with its path from the allocated tree. Masteries go in `masteries`. */
   allocate?: number[];
   /** Allocated node ids to remove, each together with every node that depends on it. */
@@ -119,6 +159,8 @@ export interface ProbeVariantResult {
   /** Passive points the added / removed nodes use (ascendancy and class-start nodes are not counted). */
   pointsAdded?: number;
   pointsRemoved?: number;
+  /** PoE2: `set` changes (by 1-based position in `gems`) whose kept level the new gem lacks, evaluated at its natural maximum. */
+  levelChanged?: Array<{ change: number; from: number; to: number }>;
   /** The variant needed a full recalculation (applied, recalculated and restored); why. */
   fallback?: boolean;
   fallbackReason?: string;
@@ -132,6 +174,13 @@ export interface ProbeResponse {
   base: Stats;
   results: ProbeVariantResult[];
 }
+
+/**
+ * The sentence the tools that search many what-ifs (and cannot change the charm state) carry in their
+ * descriptions: on PoE2 they are refused up front while the build is over the charm limit (lua/poe2/items.lua).
+ */
+export const CHARM_LIMIT_REFUSAL_NOTE =
+  'Path of Exile 2: refused up front while more charms are active than the build has charm slots (no what-if could be reproduced then); turn a charm off with set_flask_active first.';
 
 export const MAX_PROBE_VARIANTS = 500;
 /** Variants that need a full recalculation each take ~0.3-0.5 s. */

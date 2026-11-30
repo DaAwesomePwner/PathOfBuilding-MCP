@@ -19,8 +19,32 @@
 //      swap improves it or MAX_COMBINATIONS are evaluated.
 // The build never changes; nothing is pushed to the undo stack or the journal.
 // Callers hold the session lock.
+//
+// Path of Exile 2 (`game: 'poe2'`, src/poe2-skills.ts): "links" are the support
+// gems socketed in the skill gem. Supports go in at their one level and quality
+// 0. The active skill gem of the main group is kept as it is (every other gem
+// removed, then the supports added after it), so its level, quality, stat sets
+// and corruption stay and the evaluated group and the baseline agree; when
+// removing the other gems and adding the supports would take more gem changes
+// than the probe takes in one variant, the group is rebuilt (clear, add) with
+// the active gem at its level, quality and stat set, its corruption left out,
+// and the result says so in `note`; a disabled one is added again, enabled,
+// at its level, quality and stat set (corruption left out), with a `note`;
+// without it in the main group it is added at its natural maximum capped at
+// 20, quality 0, stat set 1. Path of Building applies one support of a family per
+// group, so locked supports must not share a family, pool supports sharing a
+// family with a locked one are left out, the pool keeps the best single of
+// each family, and no combination holds two of one. After the combination
+// search, each member of the best combination is also tried as the other
+// members of its family (the FAMILY_ALTERNATES best singles of it, e.g.
+// another tier), alternating with the pool swaps until neither improves it or
+// MAX_COMBINATIONS are evaluated. A meta gem is refused as the active skill.
+// Lineage supports the best group shares with another socket group are flagged
+// (`lineageConflict`: Path of Building allows one of each across the build).
 
 import type { GemDataInfo, SkillGroupInfo } from './build-session.js';
+import type { Game } from './game.js';
+import { sharesFamily } from './poe2-skills.js';
 import { MAX_PROBE_VARIANTS, type ProbeGemChange, type ProbeRequest, type ProbeResponse } from './probe.js';
 import { toNumber } from './stat-values.js';
 import { UserError } from './validation.js';
@@ -34,6 +58,10 @@ export const MAX_COMBINATIONS = 550;
 /** Gems are added at their natural maximum level, at most this. */
 const MAX_GEM_LEVEL = 20;
 const GEM_QUALITY = 20;
+/** PoE2: other members of a family each best-combination member is tried as (best singles first). */
+export const FAMILY_ALTERNATES = 3;
+/** The probe takes at most this many gem changes per variant (lua/probe.lua MAX_GEM_CHANGES). */
+const MAX_GEM_CHANGES = 20;
 const STAT = 'CombinedDPS';
 
 export interface LinkSearchDeps {
@@ -51,6 +79,8 @@ export interface LinkSearchOptions {
   topN?: number;
   /** Best combinations listed in topAlternatives (default 5). */
   topAlternatives?: number;
+  /** The engine's game (default poe1); PoE2 applies the rules in the header. */
+  game?: Game;
 }
 
 export interface OptimalLinksResult {
@@ -66,7 +96,11 @@ export interface OptimalLinksResult {
   /** The main socket group the combinations replace (1-based) and its gems now. */
   mainGroup: { index: number; gems: string[] };
   /** The main group as evaluated for bestDPS: the active skill, the locked supports, bestCombination, with levels. */
-  bestGroup: Array<{ name: string; level: number; quality: number }>;
+  bestGroup: Array<{ name: string; level: number; quality: number; statSet?: number; corruptLevel?: number }>;
+  /** PoE2: the main group was rebuilt instead of keeping its active gem as it is (see the header). */
+  note?: string;
+  /** PoE2: lineage supports of bestGroup also socketed in another enabled group (Path of Building allows one of each). */
+  lineageConflict?: Array<{ name: string; groups: number[] }>;
   /** The pool: the best single supports (active skill + locked supports + that one), best first. */
   singleSupportDPS: Array<{ name: string; dps: number }>;
   topAlternatives: Array<{ combo: string[]; dps: number }>;
@@ -77,6 +111,8 @@ export interface OptimalLinksResult {
     poolSize: number;
     exhaustiveOver: number;
     combinationsEvaluated: number;
+    /** PoE2: combinations evaluated with a member replaced by another member of its family. */
+    familySwapsEvaluated?: number;
     /** Supports the engine refused, or whose compatibility check failed (each with its error); they are left out of the search. */
     skipped?: Array<{ name: string; error: string }>;
   };
@@ -117,20 +153,32 @@ async function gemByName(deps: LinkSearchDeps, name: string, what: string): Prom
 
 export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOptions): Promise<OptimalLinksResult> {
   if (opts.supportSlots < 0) throw new UserError('availableSlots must be >= 1');
+  const poe2 = opts.game === 'poe2';
   const active = await gemByName(deps, opts.activeSkill, 'Active skill');
   if (active.isSupport) throw new UserError(`"${opts.activeSkill}" is a support gem, not an active skill`);
+  if (poe2 && active.isMeta) {
+    throw new UserError(
+      `"${active.name}" is a meta gem: the skills socketed in it are not supported through it the way a skill gem's supports are; name the skill gem whose supports to choose`,
+    );
+  }
   const levelOf = new Map<string, number>([[active.name, Math.min(MAX_GEM_LEVEL, active.naturalMaxLevel ?? MAX_GEM_LEVEL)]]);
+  const lockedGems: GemDataInfo[] = [];
   const locked: string[] = [];
   for (const name of opts.constraints) {
     const gem = await gemByName(deps, name, 'Locked support');
     if (gem.name === active.name) throw new UserError(`Locked support "${name}" is the active skill itself`);
     if (!gem.isSupport) throw new UserError(`Locked support "${name}" (${gem.name}) is an active skill gem, not a support`);
     if (locked.includes(gem.name)) throw new UserError(`Locked support "${name}" (${gem.name}) is listed more than once`);
+    const mate = poe2 ? lockedGems.find((other) => sharesFamily(other, gem)) : undefined;
+    if (mate) {
+      throw new UserError(
+        `Locked supports "${mate.name}" and "${gem.name}" are of the same support family: Path of Building applies only one of them in a group`,
+      );
+    }
     locked.push(gem.name);
+    lockedGems.push(gem);
     levelOf.set(gem.name, Math.min(MAX_GEM_LEVEL, gem.naturalMaxLevel ?? MAX_GEM_LEVEL));
   }
-  const gemSpec = (name: string): { name: string; level: number; quality: number } =>
-    ({ name, level: levelOf.get(name) ?? MAX_GEM_LEVEL, quality: GEM_QUALITY });
 
   const groups = (await deps.send<{ groups: SkillGroupInfo[] }>({ cmd: 'getSocketGroups' })).groups ?? [];
   let mainIndex = groups.findIndex((g) => g.isMainGroup);
@@ -142,12 +190,46 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   }
   const group = mainIndex + 1;
 
-  const variant = (supports: string[]): { gems: ProbeGemChange[] } => ({
-    gems: [
-      { op: 'clear', group },
-      ...[active.name, ...locked, ...supports].map((name): ProbeGemChange => ({ op: 'add', group, ...gemSpec(name) })),
-    ],
-  });
+  // PoE2: the active skill gem of the main group, kept as it is (see the header); a disabled one (`source`)
+  // lends its level, quality and stat set to the gem added in its place.
+  const source = poe2 ? (main.gems.find((g) => !g.isSupport && g.enabled && g.name === active.name) ?? main.gems.find((g) => !g.isSupport && g.name === active.name)) : undefined;
+  const current = source?.enabled ? source : undefined;
+  const removals: ProbeGemChange[] = current
+    ? main.gems.filter((g) => g.index !== current.index).map((g) => g.index).sort((a, b) => b - a).map((index) => ({ op: 'remove', group, index }))
+    : [];
+  // supportSlots counts the locked supports: the adds are at most supportSlots.
+  const keep = current !== undefined && removals.length + opts.supportSlots <= MAX_GEM_CHANGES ? current : undefined;
+  if (source?.level !== undefined) levelOf.set(active.name, source.level);
+  const corruptionLost = (g: { corruptLevel?: number }): string =>
+    g.corruptLevel ? ` but not its corruption level (${g.corruptLevel > 0 ? '+' : ''}${g.corruptLevel}), so the numbers can differ from the group as it is` : '';
+  let rebuiltNote: string | undefined;
+  if (current !== undefined && keep === undefined) {
+    rebuiltNote = `The main group has ${main.gems.length} gems, more than one evaluation can remove, so it was rebuilt: ${active.name} keeps its level, quality and stat set${corruptionLost(current)}`;
+  } else if (source !== undefined && current === undefined) {
+    rebuiltNote = `${active.name} is disabled in the main group, so it was evaluated enabled: the group was rebuilt with ${active.name} at its level, quality and stat set${corruptionLost(source)}; the baseline is the build as it is (the gem disabled)`;
+  }
+  const noteField = rebuiltNote ? { note: rebuiltNote } : {};
+  const gemSpec = (name: string): { name: string; level: number; quality: number; statSet?: number; corruptLevel?: number } => {
+    const level = levelOf.get(name) ?? MAX_GEM_LEVEL;
+    if (!poe2) return { name, level, quality: GEM_QUALITY };
+    if (name !== active.name || !source) return { name, level, quality: 0 };
+    return {
+      name,
+      level,
+      quality: source.quality ?? 0,
+      ...(source.statSet !== undefined ? { statSet: source.statSet } : {}),
+      ...(keep?.corruptLevel !== undefined ? { corruptLevel: keep.corruptLevel } : {}),
+    };
+  };
+  const addOf = (name: string): ProbeGemChange => {
+    const { corruptLevel: _corruptLevel, ...spec } = gemSpec(name);
+    return { op: 'add', group, ...spec };
+  };
+
+  const variant = (supports: string[]): { gems: ProbeGemChange[] } =>
+    keep
+      ? { gems: [...removals, ...[...locked, ...supports].map(addOf)] }
+      : { gems: [{ op: 'clear', group }, ...[active.name, ...locked, ...supports].map(addOf)] };
 
   let baselineDPS = 0;
   /** DPS per combination (null: refused as input); internal errors fail the search. */
@@ -173,6 +255,21 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     mainGroup: { index: group, gems: currentGems },
   };
   const freeSlots = Math.max(0, opts.supportSlots - locked.length);
+  /** Supports by name with their families and lineage flag (PoE2). */
+  const supportInfo = new Map<string, { familyIds?: string[]; isLineage?: boolean }>();
+  for (const gem of lockedGems) supportInfo.set(gem.name, gem);
+  const lineageConflicts = (names: string[]): { lineageConflict?: OptimalLinksResult['lineageConflict'] } => {
+    if (!poe2) return {};
+    const out: NonNullable<OptimalLinksResult['lineageConflict']> = [];
+    for (const name of names) {
+      if (!supportInfo.get(name)?.isLineage) continue;
+      const elsewhere = groups
+        .filter((g, i) => i !== mainIndex && g.enabled && g.gems.some((gem) => gem.enabled && gem.name === name))
+        .map((g) => g.index);
+      if (elsewhere.length > 0) out.push({ name, groups: elsewhere });
+    }
+    return out.length > 0 ? { lineageConflict: out } : {};
+  };
   if (freeSlots === 0) {
     const [r] = await evaluate([[]]);
     if (r.dps === null) throw new UserError(r.error ?? 'the combination was refused');
@@ -183,8 +280,10 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
       baselineDPS,
       dpsDelta: r.dps - baselineDPS,
       bestGroup: [active.name, ...locked].map(gemSpec),
+      ...lineageConflicts(locked),
       singleSupportDPS: [],
       topAlternatives: [{ combo: [], dps: r.dps }],
+      ...noteField,
       search: { method: 'exhaustive', supportsEvaluated: 0, poolSize: 0, exhaustiveOver: 0, combinationsEvaluated: 1 },
     };
   }
@@ -195,12 +294,22 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     supportsFor: { active: active.name, locked },
   });
   // The engine's JSON encoder writes an empty list as {}.
-  const supports = (Array.isArray(listed.supports) ? listed.supports : []) as Array<{ name: string; naturalMaxLevel?: number; isAwakened: boolean }>;
+  const supports = (Array.isArray(listed.supports) ? listed.supports : []) as Array<{
+    name: string;
+    naturalMaxLevel?: number;
+    isAwakened: boolean;
+    familyIds?: string[];
+    isLineage?: boolean;
+  }>;
   const lockedSet = new Set(locked);
   const eligible: string[] = [];
   for (const s of supports) {
     if (s.isAwakened || lockedSet.has(s.name) || s.name === active.name) continue;
+    const familyIds = Array.isArray(s.familyIds) ? s.familyIds : undefined;
+    // PoE2: a support of a locked support's family would replace it (or be replaced).
+    if (poe2 && lockedGems.some((gem) => sharesFamily(gem, { familyIds }))) continue;
     eligible.push(s.name);
+    supportInfo.set(s.name, { familyIds, isLineage: s.isLineage === true });
     levelOf.set(s.name, Math.min(MAX_GEM_LEVEL, s.naturalMaxLevel ?? MAX_GEM_LEVEL));
   }
   const singleRes = await evaluate(eligible.map((name) => [name]));
@@ -217,13 +326,26 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   singles.sort((a, b) => b.dps - a.dps || a.name.localeCompare(b.name));
   if (singles.length === 0) throw new UserError(`No support gem could be evaluated with "${active.name}"`);
 
-  // 2. Combinations of the pool.
-  const pool = singles.slice(0, Math.max(opts.topN ?? DEFAULT_LINK_POOL, freeSlots)).map((s) => s.name);
+  // 2. Combinations of the pool (PoE2: the best single of each support family).
+  const ranked = poe2
+    ? singles.filter((s, i) => !singles.slice(0, i).some((better) => sharesFamily(supportInfo.get(better.name) ?? {}, supportInfo.get(s.name) ?? {})))
+    : singles;
+  const pool = ranked.slice(0, Math.max(opts.topN ?? DEFAULT_LINK_POOL, freeSlots)).map((s) => s.name);
   const k = Math.min(freeSlots, pool.length);
   let exhaustiveOver = pool.length;
   while (exhaustiveOver > k && choose(exhaustiveOver, k) > EXHAUSTIVE_BUDGET) exhaustiveOver--;
 
-  const rank = new Map(pool.map((name, i) => [name, i]));
+  // Every single by rank (family alternates outside the pool too).
+  const rank = new Map(singles.map((s, i) => [s.name, i]));
+  /** PoE2: two members of one family (Path of Building would apply only one). */
+  const clashes = (combo: string[]): boolean =>
+    poe2 && combo.some((a, i) => combo.slice(i + 1).some((b) => sharesFamily(supportInfo.get(a) ?? {}, supportInfo.get(b) ?? {})));
+  /** PoE2: the best singles of `name`'s family other than it. */
+  const alternatesOf = (name: string): string[] =>
+    singles
+      .filter((s) => s.name !== name && sharesFamily(supportInfo.get(name) ?? {}, supportInfo.get(s.name) ?? {}))
+      .slice(0, FAMILY_ALTERNATES)
+      .map((s) => s.name);
   const keyOf = (combo: string[]): string => [...combo].sort((a, b) => rank.get(a)! - rank.get(b)!).join('|');
   const seen = new Map<string, number>();
   let best: { combo: string[]; dps: number } | null = null;
@@ -253,21 +375,32 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   for (const idx of combinations(exhaustiveOver, k)) core.push(idx.map((i) => pool[i]));
   await run(core);
   const method: OptimalLinksResult['search']['method'] = exhaustiveOver < pool.length ? 'exhaustive+swap' : 'exhaustive';
-  if (method === 'exhaustive+swap') {
-    // Pairwise swaps: each member of the best combination against each pool support outside it.
-    while (best !== null && evaluated < MAX_COMBINATIONS) {
-      const current: string[] = (best as { combo: string[] }).combo;
-      const swaps: string[][] = [];
-      for (let slot = 0; slot < current.length; slot++) {
-        for (const candidate of pool) {
-          if (current.includes(candidate)) continue;
-          const combo = [...current];
-          combo[slot] = candidate;
-          if (!seen.has(keyOf(combo))) swaps.push(combo);
-        }
+  /** Each member of the best combination replaced by each of `candidatesFor(member)` (no family clash, not seen). */
+  const swapsOf = (candidatesFor: (member: string) => string[]): string[][] => {
+    const combo0: string[] = (best as unknown as { combo: string[] }).combo;
+    const swaps: string[][] = [];
+    for (let slot = 0; slot < combo0.length; slot++) {
+      for (const candidate of candidatesFor(combo0[slot])) {
+        if (combo0.includes(candidate)) continue;
+        const combo = [...combo0];
+        combo[slot] = candidate;
+        if (!seen.has(keyOf(combo)) && !clashes(combo)) swaps.push(combo);
       }
-      if (!(await run(swaps.slice(0, MAX_COMBINATIONS - evaluated)))) break;
     }
+    return swaps;
+  };
+  let familySwapsEvaluated = 0;
+  // Pairwise swaps with the rest of the pool ("exhaustive+swap") and, on PoE2, with the members' family
+  // alternates, until neither improves the best combination.
+  while (best !== null && evaluated < MAX_COMBINATIONS) {
+    let improved = false;
+    if (method === 'exhaustive+swap') improved = await run(swapsOf(() => pool).slice(0, MAX_COMBINATIONS - evaluated));
+    if (poe2 && best !== null && evaluated < MAX_COMBINATIONS) {
+      const before = evaluated;
+      if (await run(swapsOf(alternatesOf).slice(0, MAX_COMBINATIONS - evaluated))) improved = true;
+      familySwapsEvaluated += evaluated - before;
+    }
+    if (!improved) break;
   }
   if (best === null) throw new UserError(`No combination of supports could be evaluated with "${active.name}"`);
   const winner = best as { combo: string[]; dps: number };
@@ -285,14 +418,17 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     baselineDPS,
     dpsDelta: winner.dps - baselineDPS,
     bestGroup: [active.name, ...locked, ...winner.combo].map(gemSpec),
-    singleSupportDPS: singles.slice(0, pool.length),
+    ...lineageConflicts([...locked, ...winner.combo]),
+    singleSupportDPS: ranked.slice(0, pool.length),
     topAlternatives,
+    ...noteField,
     search: {
       method,
       supportsEvaluated: eligible.length,
       poolSize: pool.length,
       exhaustiveOver,
       combinationsEvaluated: evaluated,
+      ...(poe2 ? { familySwapsEvaluated } : {}),
       ...(skipped.length > 0 ? { skipped } : {}),
     },
   };

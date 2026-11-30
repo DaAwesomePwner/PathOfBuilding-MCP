@@ -1,0 +1,173 @@
+/**
+ * diagnose_build on Path of Exile 2 (PoB-PoE2's outputs). The PoE1 checks
+ * stay in build-session.ts, unchanged. What differs:
+ *   - Resistances are measured against the build's own maximum (PoB's
+ *     Missing<Elem>Resist = max − current; PoB applies the campaign
+ *     resistance penalty from the config), not a fixed 75%.
+ *   - No spell suppression (PoE2 has none); a build with no evade, deflect
+ *     or block chance gets an avoidance note instead; a stun threshold no
+ *     higher than maximum Life (PoE2's base) is noted.
+ *   - Spirit or Mana reserved past the pool is critical (category
+ *     `resources`, under every focus).
+ *   - Gem advice names uncut gems; the crit / hit / life / ES heuristics are
+ *     PoE1's numbers.
+ *   - The PoE1 quality-of-life checks (Flame Dash, guard skills) do not
+ *     apply; unreserved Spirit is noted instead.
+ */
+import type { DiagnosticCheck, PassiveTreeInfo, SkillGroupInfo } from './build-session.js';
+import type { Stats } from './lua-bridge.js';
+import { toNumber } from './stat-values.js';
+
+/** PoB-PoE2 output keys the checks read besides the bridge's default stat list. */
+export const POE2_DIAGNOSTIC_EXTRA_STATS = [
+  'CritChance', 'HitChance',
+  'MissingFireResist', 'MissingColdResist', 'MissingLightningResist',
+  'SpiritUnreserved', 'Spirit', 'ManaUnreserved',
+  'EvadeChance', 'DeflectChance', 'EffectiveBlockChance',
+  'StunThreshold', 'AilmentThreshold',
+] as const;
+
+const pct = (n: Stats[string]): number => Math.round(toNumber(n));
+const has = (stats: Stats, key: string): boolean => typeof stats[key] === 'number';
+
+export function runPoE2DefenseDiagnostics(stats: Stats): DiagnosticCheck[] {
+  const out: DiagnosticCheck[] = [];
+  for (const label of ['Fire', 'Cold', 'Lightning']) {
+    const val = pct(stats[`${label}Resist`] ?? 0);
+    const missing = pct(stats[`Missing${label}Resist`] ?? 0);
+    if (missing > 0) {
+      const max = val + missing;
+      out.push({
+        category: 'defense',
+        severity: 'critical',
+        message: `${label} resistance is ${val}% (uncapped: ${missing}% below its maximum of ${max}%)`,
+        suggestion: `Cap ${label} resistance at ${max}% before any other upgrades (Path of Building's figure already includes the resistance penalty set in the config).`,
+      });
+    }
+    const over = pct(stats[`${label}ResistOverCap`] ?? 0);
+    if (over > 50) {
+      out.push({
+        category: 'defense',
+        severity: 'info',
+        message: `${label} resistance overcapped by ${over}%`,
+        suggestion: `Trade some excess ${label} res for offense or other defenses.`,
+      });
+    }
+  }
+  const chaos = pct(stats.ChaosResist ?? 0);
+  if (chaos < 0) {
+    out.push({
+      category: 'defense',
+      severity: 'warning',
+      message: `Chaos resistance is ${chaos}%`,
+      suggestion: 'Aim for 0%+ chaos resistance to survive endgame chaos damage.',
+    });
+  }
+  const life = toNumber(stats.Life ?? 0);
+  const es = toNumber(stats.EnergyShield ?? 0);
+  if (life < 4000 && es < 3000) {
+    out.push({
+      category: 'defense',
+      severity: 'critical',
+      message: `Low effective HP pool: ${Math.round(life)} life, ${Math.round(es)} ES`,
+      suggestion: 'Prioritize life on gear (5000+) or ES (8000+) for endgame survival.',
+    });
+  }
+  if (has(stats, 'EvadeChance') || has(stats, 'DeflectChance') || has(stats, 'EffectiveBlockChance')) {
+    const evade = toNumber(stats.EvadeChance ?? 0);
+    const deflect = toNumber(stats.DeflectChance ?? 0);
+    const block = toNumber(stats.EffectiveBlockChance ?? 0);
+    if (evade < 1 && deflect < 1 && block < 1) {
+      out.push({
+        category: 'defense',
+        severity: 'warning',
+        message: 'No hit avoidance: 0% chance to evade, deflect or block',
+        suggestion: 'Add a layer that avoids hits: evasion rating (evade and, with deflection rating, deflect) or a shield or buckler (block).',
+      });
+    }
+  }
+  if (has(stats, 'StunThreshold') && life > 0) {
+    const stun = toNumber(stats.StunThreshold);
+    if (stun <= life) {
+      const ailment = has(stats, 'AilmentThreshold') ? `, ailment threshold ${Math.round(toNumber(stats.AilmentThreshold))}` : '';
+      out.push({
+        category: 'defense',
+        severity: 'info',
+        message: `Stun threshold ${Math.round(stun)} is no higher than maximum Life (${Math.round(life)})${ailment}`,
+        suggestion: 'Heavy hits stun easily: stun threshold on gear or the passive tree, or more Life, raises it.',
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Spirit or Mana reserved past the pool: PoB counts the reservations, the game would not allow them. Category
+ * `resources`, reported under every focus (diagnoseBuild): the persistent skills it concerns (auras, buffs,
+ * heralds, minions) serve offense and defense alike, and the build as configured is not one the game allows.
+ */
+export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
+  const out: DiagnosticCheck[] = [];
+  for (const [key, label] of [['SpiritUnreserved', 'Spirit'], ['ManaUnreserved', 'Mana']] as const) {
+    if (!has(stats, key)) continue;
+    const left = toNumber(stats[key]);
+    if (left < 0) {
+      out.push({
+        category: 'resources',
+        severity: 'critical',
+        message: `${label} is over-reserved by ${Math.round(-left)}`,
+        suggestion: `Free ${label}: disable a persistent skill (buff, aura, minion) or add ${label}; the game would not let all of them be active.`,
+      });
+    }
+  }
+  return out;
+}
+
+export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo): DiagnosticCheck[] {
+  const out: DiagnosticCheck[] = [];
+  const crit = toNumber(stats.CritChance ?? 0);
+  const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
+  if (crit > 5 && crit < 40 && !hasRT) {
+    out.push({
+      category: 'offense',
+      severity: 'warning',
+      message: `Low critical hit chance (${crit.toFixed(1)}%) without Resolute Technique`,
+      suggestion: 'Either invest in critical hits (50%+ effective) or take Resolute Technique.',
+    });
+  }
+  const hit = toNumber(stats.HitChance ?? 100);
+  if (hit < 95 && !hasRT) {
+    out.push({
+      category: 'offense',
+      severity: 'warning',
+      message: `Low hit chance (${hit.toFixed(0)}%)`,
+      suggestion: 'Add accuracy on gear/tree or take Resolute Technique.',
+    });
+  }
+  for (const group of groups) {
+    if (!group.isMainGroup) continue;
+    for (const gem of group.gems) {
+      if (!gem.isSupport && (gem.level ?? 0) < 20) {
+        out.push({
+          category: 'offense',
+          severity: 'info',
+          message: `Main skill "${gem.name}" is only level ${gem.level ?? '?'}`,
+          suggestion: 'Higher gem levels add significant damage: replace it with a higher level uncut skill gem (or level it further).',
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** PoE1's movement / guard skill checks do not apply; unreserved Spirit is room for another persistent skill. */
+export function runPoE2QoLDiagnostics(stats: Stats): DiagnosticCheck[] {
+  const left = toNumber(stats.SpiritUnreserved ?? 0);
+  if (!has(stats, 'SpiritUnreserved') || toNumber(stats.Spirit ?? 0) <= 0 || left <= 0) return [];
+  return [{
+    category: 'qol',
+    severity: 'info',
+    message: `${Math.round(left)} Spirit unreserved`,
+    suggestion: 'Room for another persistent skill (a buff, aura, herald or minion) that reserves Spirit.',
+  }];
+}

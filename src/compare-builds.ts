@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import { resolveBuildSource } from './build-source.js';
 import type { EngineManager, TemporaryEngineOptions } from './engine-manager.js';
+import { Game, GAME_INFO, gameOfBuildXML } from './game.js';
 import { roundStat } from './evaluate-changes.js';
 import type { BuildInfo, LuaBridge } from './lua-bridge.js';
 import type { ToolRegistrar } from './tool-registry.js';
@@ -26,6 +27,12 @@ export interface SnapshotNode {
   ascendancy?: string;
   /** Selected mastery effect text (mastery nodes). */
   effect?: string;
+  /** PoE2: the weapon set the node is allocated in (absent: the main tree). */
+  weaponSet?: 1 | 2;
+  /** PoE2: an attribute node's chosen attribute. */
+  attribute?: 'str' | 'dex' | 'int';
+  /** PoE2: a passive an item grants (Path of Building allocates it from the item). */
+  granted?: boolean;
 }
 
 export interface SnapshotItem {
@@ -43,8 +50,10 @@ export interface SnapshotItem {
   inactive?: boolean;
   /** Flask slots: whether the slot is active (PoB applies the flask or tincture only then). */
   flaskActive?: boolean;
-  /** Active mod lines: {enchant}, {scourge}, {implicit}, then explicits ({crafted} / {fractured} marked). */
+  /** Active mod lines: {rune} (PoE2), {enchant}, {scourge}, {implicit}, then explicits ({crafted} / {fractured} marked). */
   mods: string[];
+  /** PoE2: the rune or soul core in each rune socket ("None" for an empty one). */
+  runes?: string[];
   /** PoB's "Copy item" text (as swap_item takes it): only when read with `itemText`. */
   text?: string;
 }
@@ -55,6 +64,8 @@ export interface SnapshotGem {
   quality?: number;
   enabled: boolean;
   support: boolean;
+  /** PoE2: the stat set an active gem with several uses (its label). */
+  statSet?: string;
 }
 
 export interface SnapshotGroup {
@@ -91,8 +102,28 @@ const OTHER_STATS = [
   'EnduranceChargesMax', 'FrenzyChargesMax', 'PowerChargesMax', 'Str', 'Dex', 'Int', 'EffectiveMovementSpeedMod',
 ];
 
-/** Every stat key read for both sides. */
+/** PoE2's (PoB-PoE2 output keys): no spell suppression, ward or per-type DPS splits; deflection, evasion chance, thresholds, Spirit. */
+const POE2_OTHER_STATS = [
+  'CombinedAvg', 'AverageDamage', 'AverageHit', 'Speed', 'HitSpeed', 'CritChance', 'CritMultiplier', 'HitChance', 'Accuracy',
+  'BleedDPS', 'PoisonDPS', 'IgniteDPS', 'TotalDotDPS', 'ImpaleDPS', 'WithBleedDPS', 'WithPoisonDPS', 'WithIgniteDPS', 'MirageDPS', 'ManaCost',
+  'Evasion', 'Armour', 'DeflectionRating', 'DeflectChance', 'EvadeChance', 'PhysicalDamageReduction', 'BlockChance', 'SpellBlockChance',
+  'StunThreshold', 'AilmentThreshold',
+  'FireResist', 'ColdResist', 'LightningResist', 'ChaosResist',
+  'FireResistOverCap', 'ColdResistOverCap', 'LightningResistOverCap', 'ChaosResistOverCap',
+  'PhysicalMaximumHitTaken', 'FireMaximumHitTaken', 'ColdMaximumHitTaken', 'LightningMaximumHitTaken', 'ChaosMaximumHitTaken',
+  'LifeRegen', 'NetLifeRegen', 'LifeLeechGainRate', 'LifeRecoup', 'EnergyShieldRegen', 'ManaRegen', 'ManaLeechRate',
+  'EnduranceChargesMax', 'FrenzyChargesMax', 'PowerChargesMax', 'Spirit', 'SpiritUnreserved', 'Str', 'Dex', 'Int', 'EffectiveMovementSpeedMod',
+];
+
+const otherStats = (game: Game): readonly string[] => (game === 'poe2' ? POE2_OTHER_STATS : OTHER_STATS);
+
+/** Every stat key read for both sides (PoE1). */
 export const COMPARE_STAT_KEYS: readonly string[] = [...KEY_STATS, ...OTHER_STATS];
+
+/** Every stat key read for both sides of a build of `game`. */
+export function compareStatKeys(game: Game): string[] {
+  return [...KEY_STATS, ...otherStats(game)];
+}
 
 const MAX_NAMED_NODES = 30;
 const MAX_ITEM_SLOTS = 30;
@@ -123,14 +154,18 @@ function statRow(a: unknown, b: unknown): Record<string, unknown> {
   return { a: a ?? null, b: b ?? null };
 }
 
-function diffStats(a: BuildSnapshot['stats'], b: BuildSnapshot['stats']): { stats: Record<string, unknown>; statsUnchanged: number } {
+function diffStats(
+  a: BuildSnapshot['stats'],
+  b: BuildSnapshot['stats'],
+  other: readonly string[],
+): { stats: Record<string, unknown>; statsUnchanged: number } {
   const stats: Record<string, unknown> = {};
   for (const key of KEY_STATS) {
     if ((a[key] ?? null) !== null || (b[key] ?? null) !== null) stats[key] = statRow(a[key], b[key]);
   }
   const changed: Array<{ key: string; row: Record<string, unknown>; weight: number }> = [];
   let unchanged = 0;
-  for (const key of OTHER_STATS) {
+  for (const key of other) {
     const va = a[key] ?? null;
     const vb = b[key] ?? null;
     if (va === vb) {
@@ -148,7 +183,22 @@ function diffStats(a: BuildSnapshot['stats'], b: BuildSnapshot['stats']): { stat
 
 // ------------------------------------------------------------------ tree
 
-type NamedNode = { id: number; name?: string; effect?: string };
+type NamedNode = { id: number; name?: string; effect?: string; weaponSet?: 1 | 2; granted?: true };
+type AttributeKey = NonNullable<SnapshotNode['attribute']>;
+const ATTRIBUTE_KEYS: readonly AttributeKey[] = ['str', 'dex', 'int'];
+
+/** PoE2: nodes per weapon set and attribute nodes per attribute (null when the nodes have none, as on PoE1). */
+function treeSplit(nodes: SnapshotNode[]): { weaponSets: Record<string, number> | null; attributes: Record<string, number> | null } {
+  const sets: Record<string, number> = {};
+  const attributes: Record<string, number> = {};
+  for (const n of nodes) {
+    if (n.weaponSet) sets[n.weaponSet] = (sets[n.weaponSet] ?? 0) + 1;
+    if (n.attribute) attributes[n.attribute] = (attributes[n.attribute] ?? 0) + 1;
+  }
+  const ordered = (keys: readonly string[], counts: Record<string, number>): Record<string, number> | null =>
+    Object.keys(counts).length ? Object.fromEntries(keys.filter((k) => counts[k]).map((k) => [k, counts[k]])) : null;
+  return { weaponSets: ordered(['1', '2'], sets), attributes: ordered(ATTRIBUTE_KEYS, attributes) };
+}
 
 function treeSide(nodes: SnapshotNode[]): Record<string, unknown> {
   const named: Record<'keystones' | 'notables' | 'masteries' | 'ascendancy', NamedNode[]> = {
@@ -159,7 +209,12 @@ function treeSide(nodes: SnapshotNode[]): Record<string, unknown> {
   let other = 0;
   for (const n of nodes) {
     if (n.type === 'ClassStart' || n.type === 'AscendClassStart') continue;
-    const entry: NamedNode = { id: n.id, ...(n.name !== undefined ? { name: clip(n.name, MAX_NAME_CHARS) } : {}) };
+    const entry: NamedNode = {
+      id: n.id,
+      ...(n.name !== undefined ? { name: clip(n.name, MAX_NAME_CHARS) } : {}),
+      ...(n.weaponSet ? { weaponSet: n.weaponSet } : {}),
+      ...(n.granted ? { granted: true as const } : {}),
+    };
     if (n.ascendancy) named.ascendancy.push(entry);
     else if (n.type === 'Keystone') named.keystones.push(entry);
     else if (n.type === 'Notable') named.notables.push(entry);
@@ -179,8 +234,36 @@ function treeSide(nodes: SnapshotNode[]): Record<string, unknown> {
   if (normal) out.normal = normal;
   if (jewelSockets) out.jewelSockets = jewelSockets;
   if (other) out.other = other;
+  const split = treeSplit(nodes);
+  if (split.weaponSets) out.weaponSets = split.weaponSets;
+  if (split.attributes) out.attributes = split.attributes;
   if (more) out.more = more;
   return out;
+}
+
+/** PoE2: nodes allocated on both sides in another weapon set (null: the main tree) or with another attribute. */
+function nodeChanges(a: BuildSnapshot, byIdB: Map<number, SnapshotNode>): Record<string, unknown> {
+  const sets: Array<Record<string, unknown>> = [];
+  const attributes: Array<Record<string, unknown>> = [];
+  for (const n of a.tree.nodes) {
+    const m = byIdB.get(n.id);
+    if (!m) continue;
+    const name = n.name !== undefined ? { name: clip(n.name, MAX_NAME_CHARS) } : {};
+    if ((n.weaponSet ?? null) !== (m.weaponSet ?? null)) sets.push({ id: n.id, ...name, a: n.weaponSet ?? null, b: m.weaponSet ?? null });
+    if ((n.attribute ?? null) !== (m.attribute ?? null)) attributes.push({ id: n.id, a: n.attribute ?? null, b: m.attribute ?? null });
+  }
+  const sc = capped(sets, MAX_NAMED_NODES);
+  const ac = capped(attributes, MAX_NAMED_NODES);
+  const splitA = treeSplit(a.tree.nodes);
+  const splitB = treeSplit([...byIdB.values()]);
+  return {
+    ...(splitA.weaponSets || splitB.weaponSets ? { weaponSetNodes: { a: splitA.weaponSets ?? {}, b: splitB.weaponSets ?? {} } } : {}),
+    ...(splitA.attributes || splitB.attributes ? { attributeNodes: { a: splitA.attributes ?? {}, b: splitB.attributes ?? {} } } : {}),
+    ...(sc.list.length ? { weaponSetChanges: sc.list } : {}),
+    ...(sc.more ? { weaponSetChangesMore: sc.more } : {}),
+    ...(ac.list.length ? { attributeChanges: ac.list } : {}),
+    ...(ac.more ? { attributeChangesMore: ac.more } : {}),
+  };
 }
 
 function diffTree(a: BuildSnapshot, b: BuildSnapshot): Record<string, unknown> {
@@ -210,6 +293,7 @@ function diffTree(a: BuildSnapshot, b: BuildSnapshot): Record<string, unknown> {
     onlyB: treeSide(onlyB),
     ...(mc.list.length ? { masteryChanges: mc.list } : {}),
     ...(mc.more ? { masteryChangesMore: mc.more } : {}),
+    ...nodeChanges(a, byIdB),
     ...(versionA !== versionB
       ? { treeVersionNote: `The two sides use different passive tree versions (${versionA} / ${versionB}); nodes are compared by id.` }
       : {}),
@@ -243,6 +327,8 @@ function itemChange(slot: string, a: SnapshotItem, b: SnapshotItem): Record<stri
   for (const key of ['rarity', 'quality', 'sockets', 'corrupted', 'inactive', 'flaskActive'] as const) {
     if ((a[key] ?? null) !== (b[key] ?? null)) fields[key] = { a: a[key] ?? null, b: b[key] ?? null };
   }
+  // PoE2 rune sockets: the runes socketed in them.
+  if (JSON.stringify(a.runes ?? null) !== JSON.stringify(b.runes ?? null)) fields.runes = { a: a.runes ?? null, b: b.runes ?? null };
   const sameLabel = itemLabel(a) === itemLabel(b);
   if (sameLabel && removed.length === 0 && added.length === 0 && Object.keys(fields).length === 0) return null;
   const r = capped(removed, MAX_MOD_LINES);
@@ -328,9 +414,9 @@ function groupSummary(g: SnapshotGroup): Record<string, unknown> {
   };
 }
 
-/** "level/quality", plus " disabled" for a disabled gem. */
+/** "level/quality", plus " disabled" for a disabled gem and PoE2's " stat set <label>". */
 function gemText(gem: SnapshotGem): string {
-  return `${gem.level ?? '?'}/${gem.quality ?? 0}${gem.enabled ? '' : ' disabled'}`;
+  return `${gem.level ?? '?'}/${gem.quality ?? 0}${gem.enabled ? '' : ' disabled'}${gem.statSet !== undefined ? ` stat set ${clip(gem.statSet, MAX_NAME_CHARS)}` : ''}`;
 }
 
 function groupChange(a: SnapshotGroup, b: SnapshotGroup): Record<string, unknown> | null {
@@ -440,13 +526,13 @@ function metaSide(s: BuildSnapshot): Record<string, unknown> {
   };
 }
 
-/** The comparison of two build snapshots (a = before, b = after). */
-export function diffBuilds(a: BuildSnapshot, b: BuildSnapshot): Record<string, unknown> {
+/** The comparison of two build snapshots (a = before, b = after) of `game`. */
+export function diffBuilds(a: BuildSnapshot, b: BuildSnapshot, game: Game = 'poe1'): Record<string, unknown> {
   const ma = metaSide(a);
   const mb = metaSide(b);
   return {
     meta: { a: ma, b: mb, differs: Object.keys(ma).filter((k) => ma[k] !== mb[k]) },
-    ...diffStats(a.stats, b.stats),
+    ...diffStats(a.stats, b.stats, otherStats(game)),
     tree: diffTree(a, b),
     items: diffItems(a.items, b.items),
     gems: diffGems(a, b),
@@ -635,6 +721,21 @@ export async function resolvedSource(value: string, arg: string): Promise<string
 }
 
 /**
+ * Both sides must be builds of the loaded build's game (the engine's): a
+ * build of the other game (by its root element) is refused before any
+ * engine work. A root of neither game is left to Path of Building to refuse.
+ */
+function checkSameGame(xml: string, arg: string, game: Game): void {
+  const other = gameOfBuildXML(xml);
+  if (other && other !== game) {
+    throw new UserError(
+      `${arg}: this is a ${GAME_INFO[other].label} build, but the loaded build is ${GAME_INFO[game].label}: ` +
+        'compare_builds compares builds of the same game.',
+    );
+  }
+}
+
+/**
  * Compare side A (the loaded build, or `against`) with side B (`source`).
  * `options` reach the temporary engine (tests: timeout, fault seam).
  */
@@ -654,7 +755,9 @@ export async function compareBuilds(
     sourceA !== undefined ? resolvedSource(sourceA, 'against') : Promise.resolve(null),
     resolvedSource(sourceB, 'source'),
   ]);
-  const stats = [...COMPARE_STAT_KEYS];
+  checkSameGame(xmlB, 'source', engine.game);
+  if (xmlA !== null) checkSameGame(xmlA, 'against', engine.game);
+  const stats = compareStatKeys(engine.game);
   let a: BuildSnapshot;
   let b: BuildSnapshot;
   if (xmlA === null) {
@@ -666,7 +769,7 @@ export async function compareBuilds(
   return {
     a: xmlA === null ? 'loaded build' : 'against',
     b: 'source',
-    ...diffBuilds(a, b),
+    ...diffBuilds(a, b, engine.game),
   };
 }
 
@@ -675,7 +778,7 @@ const sourceSchema = z
   .min(1)
   .describe('Build code (base64), pastebin URL, pobb.in URL, or raw XML starting with <?xml or <PathOfBuilding (as load_build takes)');
 
-export function registerCompareBuilds(tools: ToolRegistrar, engine: EngineManager): void {
+export function registerCompareBuilds(tools: ToolRegistrar): void {
   tools.engine<CompareBuildsArgs>(
     'compare_builds',
     {
@@ -687,12 +790,15 @@ export function registerCompareBuilds(tools: ToolRegistrar, engine: EngineManage
         '`tree` (points; nodes only in a / only in b: keystones, notables, masteries with their effect and ascendancy nodes named with ids, normal nodes and jewel sockets counted; mastery effect changes), ' +
         '`items` (slots holding the same item; changed slots with the mod lines only in a / only in b, and `flaskActive` {a, b} when a flask slot is on in one build only; slots filled on one side only), ' +
         '`gems` (socket groups matched by their active skills: supports and other active gems added / removed, level / quality / enabled changes; groups on one side only) and `config` (options that differ). ' +
+        'PoE2: weapon-set nodes carry `weaponSet` (1 / 2), each side lists `weaponSets` / `attributes` counts, `tree.weaponSetNodes` / `attributeNodes` give the totals of both builds and ' +
+        '`weaponSetChanges` / `attributeChanges` the nodes both allocate in another weapon set (null: the main tree) or with another attribute; item-granted passives are marked `granted`; ' +
+        'charm slots carry `flaskActive` as flask slots do, rune sockets show as "S" in `sockets` with `runes` {a, b} when the socketed runes differ, rune lines are marked {rune}, and gem changes include the stat set. Both builds must be of the same game. ' +
         'Long lists are cut; `more` says how many entries were left out.',
       inputSchema: {
         source: sourceSchema,
         against: sourceSchema.optional().describe('Optional: compare this build (side a) with `source` instead of the loaded build.'),
       },
     },
-    async (args, session) => compareBuilds(engine, session, args),
+    async (args, session, { engine }) => compareBuilds(engine, session, args),
   );
 }

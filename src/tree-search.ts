@@ -24,11 +24,23 @@
 //     evaluated dependent (cluster jewel nodes and the like) have no
 //     estimate; they go by refund, largest first, and the two queues
 //     alternate, so neither fills every slot.
+// PoE2: find_best_next_nodes takes a weapon set (the candidates are allocated
+// in it, as allocate_nodes `weaponSet` does) and an attribute for the paths'
+// attribute nodes; an attribute node itself is tried as Strength, Dexterity
+// and Intelligence (unless `attribute` is given) and ranked by the best,
+// which its ranking names.
 // The build never changes; nothing is pushed to the undo stack or the
 // journal. Callers hold the session lock.
 
 import type { Stats } from './lua-bridge.js';
-import { MAX_PROBE_VARIANTS, type ProbeRequest, type ProbeResponse, type ProbeVariant, type ProbeVariantResult } from './probe.js';
+import {
+  MAX_PROBE_VARIANTS,
+  type AttributeKey,
+  type ProbeRequest,
+  type ProbeResponse,
+  type ProbeVariant,
+  type ProbeVariantResult,
+} from './probe.js';
 import { toNumber } from './stat-values.js';
 
 export type RankBy = 'perPoint' | 'total';
@@ -52,6 +64,8 @@ export interface NodeRanking {
   isNotable: boolean;
   targetStat: string;
   delta: number;
+  /** PoE2 find_best_next_nodes: the attribute an attribute node was ranked with (the best of the three, or `attribute`). */
+  attribute?: AttributeKey;
   /** find_best_next_nodes: points the node and its path cost, the gain per point, the path (tree side first, the node last). */
   pointsCost?: number;
   deltaPerPoint?: number;
@@ -102,14 +116,33 @@ interface Candidate {
   nodes: number[];
   points: number;
   fallback?: string;
+  /** PoE2: an attribute node. */
+  isAttribute?: boolean;
+}
+
+/** PoE2 options of an allocation search: the weapon set, the attribute of the paths' attribute nodes. */
+export interface SearchTreeOptions {
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+}
+
+export const ATTRIBUTE_KEYS: readonly AttributeKey[] = ['str', 'dex', 'int'];
+
+/** The given search options only (sent with the candidate list and every variant). */
+export function searchTreeFields(opts: SearchTreeOptions): SearchTreeOptions {
+  return {
+    ...(opts.weaponSet !== undefined ? { weaponSet: opts.weaponSet } : {}),
+    ...(opts.attribute !== undefined ? { attribute: opts.attribute } : {}),
+  };
 }
 
 async function listCandidates(
   deps: TreeSearchDeps,
   kind: 'allocate' | 'deallocate',
   maxPoints?: number,
+  treeOpts: SearchTreeOptions = {},
 ): Promise<{ candidates: Candidate[]; refs: (ids: number[]) => NodeRef[] }> {
-  const res = await deps.send<{ nodes: unknown; names: unknown }>({ cmd: 'probe', candidates: kind, maxPoints });
+  const res = await deps.send<{ nodes: unknown; names: unknown }>({ cmd: 'probe', candidates: kind, maxPoints, ...searchTreeFields(treeOpts) });
   // The engine's JSON encoder writes an empty list as {}.
   const candidates = (Array.isArray(res.nodes) ? res.nodes : []) as Candidate[];
   for (const c of candidates) {
@@ -201,7 +234,7 @@ function identifyTradeoffs(before: Stats, after: Stats, primaryStat: string): st
   return tradeoffs;
 }
 
-export interface BestNodesOptions {
+export interface BestNodesOptions extends SearchTreeOptions {
   count: number;
   optimizeFor: string;
   includeJewelSockets: boolean;
@@ -211,19 +244,36 @@ export interface BestNodesOptions {
 
 /** Unallocated nodes whose path costs at most maxPoints, ranked by gain per point (or total gain). */
 export async function findBestNextNodes(deps: TreeSearchDeps, opts: BestNodesOptions): Promise<TreeSearchResult> {
-  const { candidates: all, refs } = await listCandidates(deps, 'allocate', opts.maxPoints);
+  const fields = searchTreeFields(opts);
+  const { candidates: all, refs } = await listCandidates(deps, 'allocate', opts.maxPoints, fields);
   const candidates = all.filter((c) => opts.includeJewelSockets || c.type !== 'Socket');
   const slow = candidates.filter((c) => c.fallback !== undefined).sort((a, b) => a.points - b.points || a.id - b.id);
   const capped = capFallbacks(slow, 'those with the fewest points');
   const keptSlow = new Set(capped.kept);
   const kept = candidates.filter((c) => c.fallback === undefined || keptSlow.has(c));
   const skipped = capped.skipped;
-  const { base, results } = await evaluate(deps, kept.map((c) => ({ allocate: [c.id] })), opts.optimizeFor);
+  // One variant per candidate; a PoE2 attribute node one per attribute (unless `attribute` is given).
+  const tries = kept.map((c) => (c.isAttribute && opts.attribute === undefined ? ATTRIBUTE_KEYS : [undefined]));
+  const variants: ProbeVariant[] = kept.flatMap((c, i) =>
+    tries[i].map((key) => ({ allocate: [c.id], ...fields, ...(key ? { attributes: [{ node: c.id, attribute: key }] } : {}) })),
+  );
+  const { base, results: flat } = await evaluate(deps, variants, opts.optimizeFor);
   const baseValue = toNumber(base[opts.optimizeFor]);
   const rankings: NodeRanking[] = [];
+  let at = 0;
   kept.forEach((c, i) => {
-    const r = results[i];
-    if (!usable('find_best_next_nodes', c, r)) return;
+    // The best of the candidate's tries (the first on ties); a refused try is skipped.
+    let r: ProbeVariantResult | undefined;
+    let attribute: AttributeKey | undefined = opts.attribute !== undefined && c.isAttribute ? opts.attribute : undefined;
+    for (const key of tries[i]) {
+      const res = flat[at++];
+      if (!usable('find_best_next_nodes', c, res)) continue;
+      if (r === undefined || toNumber(res.stats[opts.optimizeFor]) > toNumber(r.stats[opts.optimizeFor])) {
+        r = res;
+        if (key) attribute = key;
+      }
+    }
+    if (r === undefined) return;
     const delta = toNumber(r.stats[opts.optimizeFor]) - baseValue;
     const points = r.pointsAdded ?? c.points;
     rankings.push({
@@ -234,6 +284,7 @@ export async function findBestNextNodes(deps: TreeSearchDeps, opts: BestNodesOpt
       isNotable: c.type === 'Notable',
       targetStat: opts.optimizeFor,
       delta,
+      ...(attribute ? { attribute } : {}),
       pointsCost: points,
       deltaPerPoint: perPoint(delta, points),
       path: refs(c.nodes),

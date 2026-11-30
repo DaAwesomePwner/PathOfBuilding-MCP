@@ -26,6 +26,15 @@
 //   6. remove_sample_builds: unknown id refused with nothing changed, ids
 //      removed, deleteSample removes the file.
 //   7. Over MCP: the three tools are reachable and reply compact JSON.
+//   8. Samples are per game: a sample's game is the explicit one, else the
+//      existing sample's, else its first build's (root element); a build of the
+//      other game is `failed` and never saved (no engine started for it); a v1
+//      file reads as PoE1 and becomes v2 when saved; list_samples filters by
+//      game; remove reports it; the gap report's sample refresh refuses a
+//      sample of another game than the loaded build. With POB2_PATH: PoE2
+//      builds are read in a PoE2 temporary engine (never a PoE1 one), refreshed
+//      in one too, and a crash there saves nothing (skipped without POB2_PATH,
+//      failed with REQUIRE_POB=1).
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
@@ -34,13 +43,23 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import type { BuildSession } from '../src/build-session.js';
 import { encodeBuildCode } from '../src/build-source.js';
-import { addSampleBuilds, freshSampleSnapshots, listSamples, removeSampleBuilds } from '../src/community-samples.js';
+import {
+  addSampleBuilds,
+  type AddSampleBuildsArgs,
+  freshSampleSnapshots,
+  listSamples,
+  prepareAddSampleBuilds,
+  registerCommunitySamples,
+  removeSampleBuilds,
+} from '../src/community-samples.js';
+import type { ToolRegistrar } from '../src/tool-registry.js';
+import type { Game } from '../src/game.js';
 import { TemporaryEngineError } from '../src/compare-builds.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { LuaBridge } from '../src/lua-bridge.js';
-import { buildIdFor, SAMPLE_SNAPSHOT_FORMAT, SampleStore } from '../src/sample-store.js';
+import { buildIdFor, SAMPLE_SNAPSHOT_FORMAT, SampleStore, sampleSnapshotFormat } from '../src/sample-store.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { setupTestEnv, skipOrFail } from './_skip.js';
 
 // Always a fresh directory: these tests write sample files.
 process.env.POB_MCP_CONFIG_DIR = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-samples-'));
@@ -106,7 +125,7 @@ const BAD_XML = '<PathOfBuilding><Build level="1"';
 const SAMPLE = 'Test Sample';
 
 interface BuildRow { id: string; label?: string; class: string | null; ascendancy: string | null; mainSkill: string | null; level: number | null; stale?: boolean }
-interface AddResult { sample: string; count: number; added: BuildRow[]; duplicates: Array<{ id: string; label?: string }>; failed: Array<{ index: number; label?: string; error: string }> }
+interface AddResult { sample: string; game: Game; count: number; added: BuildRow[]; duplicates: Array<{ id: string; label?: string }>; failed: Array<{ index: number; label?: string; error: string }> }
 
 async function main(): Promise<void> {
   const { paths, fixturePath } = setupTestEnv();
@@ -139,9 +158,9 @@ async function main(): Promise<void> {
   const store = new SampleStore();
   const sampleFile = path.join(store.dir, 'test-sample.json');
   const run = <T>(fn: (s: BuildSession) => Promise<T>): Promise<T> => engine.run(fn);
-  const add = (args: { sample: string; builds: Array<{ source: string; label?: string }> }, opts = {}): Promise<AddResult> =>
+  const add = (args: { sample: string; game?: Game; builds: Array<{ source: string; label?: string }> }, opts = {}): Promise<AddResult> =>
     run(() => addSampleBuilds(engine, store, args, opts)) as unknown as Promise<AddResult>;
-  const list = (args: { sample?: string; build?: string; slot?: string } = {}): Promise<Record<string, unknown>> => listSamples(engine, store, args);
+  const list = (args: { game?: Game; sample?: string; build?: string; slot?: string } = {}): Promise<Record<string, unknown>> => listSamples(engine, store, args);
   const liveBridge = (s: BuildSession): LuaBridge => (s as unknown as { bridge: LuaBridge }).bridge;
   const liveState = (): Promise<string> =>
     run(async (s) => JSON.stringify([await s.exportXML(), s.undoStackDepth(), liveBridge(s).getRecoveryState(), liveBridge(s).getSpawnCount()]));
@@ -152,6 +171,260 @@ async function main(): Promise<void> {
       if (t.pid !== undefined) assert(await waitDead(t.pid), `${label}: temporary LuaJIT process ${t.pid} is still alive`);
     }
   };
+
+  async function crossGameTests(): Promise<void> {
+    const poe2Xml = readFileSync(path.join(path.dirname(fixturePath), 'poe2', 'Core.xml'), 'utf8').trim();
+    assert(poe2Xml.includes('<PathOfBuilding2>'), 'the PoE2 fixture is a PathOfBuilding2 build');
+    const stateBefore = await liveState();
+    const codeB = encodeBuildCode(itemSetsXml);
+
+    // ---- 8a: no PoE2 engine involved
+    const P1 = 'PoE1 Sample';
+    const p1File = path.join(store.dir, 'poe1-sample.json');
+    const started = temp.length;
+    // The first build decides a new sample's game; a build of the other game fails and is never saved.
+    const mixed = await add({ sample: P1, builds: [{ source: fixtureXml, label: 'poe1' }, { source: poe2Xml, label: 'poe2' }] });
+    assert(mixed.game === 'poe1' && mixed.count === 1 && mixed.added.length === 1 && mixed.failed.length === 1, `mixed add: ${JSON.stringify(mixed)}`);
+    assert(mixed.failed[0].index === 1 && mixed.failed[0].label === 'poe2' &&
+      /^this is a Path of Exile 2 build, but sample "PoE1 Sample" holds PoE1 \(Path of Exile 1\) builds \(the first build added decides\); a sample holds builds of one game/.test(mixed.failed[0].error),
+      `mixed failed: ${JSON.stringify(mixed.failed)}`);
+    assert(temp.length === started + 1, 'one temporary engine (PoE1) for the PoE1 build');
+    const p1 = JSON.parse(readFileSync(p1File, 'utf8')) as { version: number; game: string; builds: Array<{ id: string }> };
+    assert(p1.version === 2 && p1.game === 'poe1' && p1.builds.length === 1 && p1.builds[0].id === buildIdFor(fixtureXml), 'PoE1 sample file');
+    // Only builds of the other game: nothing is read, nothing is created.
+    const only2 = await add({ sample: 'Only PoE2', game: 'poe1', builds: [{ source: poe2Xml }] });
+    assert(only2.count === 0 && only2.added.length === 0 && only2.failed.length === 1 && /\(game: 'poe1'\)/.test(only2.failed[0].error), `only poe2 builds: ${JSON.stringify(only2)}`);
+    assert(!existsSync(path.join(store.dir, 'only-poe2.json')), 'a call with nothing to save created the sample');
+    assert(temp.length === started + 1, 'builds of the other game started a temporary engine');
+    // An explicit game that does not fit the existing sample is refused.
+    await expectError(add({ sample: P1, game: 'poe2', builds: [{ source: codeB }] }), UserError, /holds PoE1 \(Path of Exile 1\) builds, so game: 'poe2' does not fit it/, 'game vs existing sample');
+    await expectError(add({ sample: P1, game: 'poe3' as Game, builds: [{ source: codeB }] }), UserError, /game: use one of 'poe1', 'poe2'/, 'unknown game');
+    // The existing sample's game decides (here: a PoE2 build into a PoE1 sample) without an explicit game.
+    const into1 = await add({ sample: P1, builds: [{ source: poe2Xml }] });
+    assert(into1.game === 'poe1' && into1.failed.length === 1 && /holds PoE1 \(Path of Exile 1\) builds; a sample/.test(into1.failed[0].error), `into PoE1: ${JSON.stringify(into1.failed)}`);
+
+    // list_samples: game per sample, filter, named sample of the other game refused.
+    const synthetic = (name: string, game: Game) =>
+      store.update(name, () => ({
+        file: {
+          version: 2 as const, game, name, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+          builds: [{ id: '123456789abc', source: 'code' as const, code: 'x', addedAt: '2026-01-01T00:00:00.000Z' }],
+        },
+        result: null,
+      }), { create: true });
+    await synthetic('Synthetic PoE2', 'poe2');
+    const games = ((await list()) as { samples: Array<{ name: string; game?: Game }> }).samples;
+    assert(games.find((x) => x.name === P1)?.game === 'poe1' && games.find((x) => x.name === 'Synthetic PoE2')?.game === 'poe2', `listed games: ${JSON.stringify(games)}`);
+    const only2List = ((await list({ game: 'poe2' })) as { samples: Array<{ name: string }> }).samples.map((x) => x.name);
+    assert(only2List.join() === 'Synthetic PoE2', `game filter poe2: ${only2List}`);
+    const only1List = ((await list({ game: 'poe1' })) as { samples: Array<{ name: string }> }).samples.map((x) => x.name);
+    assert(only1List.includes(P1) && !only1List.includes('Synthetic PoE2'), `game filter poe1: ${only1List}`);
+    await expectError(list({ game: 'poe2', sample: P1 }), UserError, /Sample "PoE1 Sample" holds PoE1 \(Path of Exile 1\) builds, not PoE2 \(Path of Exile 2\)/, 'list game vs sample');
+    assert(((await list({ sample: P1, game: 'poe1' })) as { game: string }).game === 'poe1', 'list sample reports its game');
+    // A build of the other game cannot join a PoE2 sample either.
+    const into2 = await add({ sample: 'Synthetic PoE2', builds: [{ source: codeB }] });
+    assert(into2.game === 'poe2' && into2.added.length === 0 && into2.failed.length === 1 && /Path of Exile 1 build, but sample "Synthetic PoE2" holds PoE2/.test(into2.failed[0].error), `into PoE2: ${JSON.stringify(into2)}`);
+    assert(temp.length === started + 1, 'a refused cross-game add started a temporary engine');
+
+    // A v1 file reads as PoE1; saving it writes v2.
+    const v1 = JSON.parse(readFileSync(p1File, 'utf8')) as Record<string, unknown>;
+    delete v1.game;
+    v1.version = 1;
+    writeFileSync(p1File, JSON.stringify(v1));
+    assert(((await list({ sample: P1 })) as { game: string; count: number }).game === 'poe1', 'a v1 file reads as PoE1');
+    assert(JSON.parse(readFileSync(p1File, 'utf8')).version === 1, 'listing rewrote a v1 file');
+    const grown = await add({ sample: P1, builds: [{ source: codeB, label: 'saved as v2' }] });
+    assert(grown.game === 'poe1' && grown.count === 2 && grown.added.length === 1, `add to a v1 sample: ${JSON.stringify(grown)}`);
+    const v2 = JSON.parse(readFileSync(p1File, 'utf8')) as { version: number; game: string };
+    assert(v2.version === 2 && v2.game === 'poe1', `a saved v1 file: ${JSON.stringify(v2)}`);
+
+    // The gap report's sample refresh refuses a sample of another game than the loaded build's.
+    const syntheticFile = path.join(store.dir, 'synthetic-poe2.json');
+    const syntheticBytes = readFileSync(syntheticFile, 'utf8');
+    const beforeRefusal = temp.length;
+    await expectError(run(() => freshSampleSnapshots(engine, store, 'Synthetic PoE2')), UserError,
+      /Sample "Synthetic PoE2" holds PoE2 \(Path of Exile 2\) builds, but the loaded build is PoE1 \(Path of Exile 1\): community_gap_report compares the loaded build with a sample of the same game/, 'gap refresh across games');
+    assert(temp.length === beforeRefusal && readFileSync(syntheticFile, 'utf8') === syntheticBytes, 'the refusal started an engine or changed the file');
+
+    // remove_sample_builds reports the game.
+    const rm = await removeSampleBuilds(store, { sample: 'Synthetic PoE2', ids: ['123456789abc'] });
+    assert(rm.game === 'poe2' && rm.count === 0, `remove: ${JSON.stringify(rm)}`);
+    const del = await removeSampleBuilds(store, { sample: 'Synthetic PoE2', deleteSample: true });
+    assert(del.game === 'poe2' && del.deleted === true, `delete: ${JSON.stringify(del)}`);
+    assert((await liveState()) === stateBefore, 'cross-game checks changed the live build');
+
+    // ---- 8b: a PoE2 engine
+    if (!process.env.POB2_PATH?.trim()) {
+      skipOrFail(' (PoE2 community samples)', 'POB2_PATH is not set');
+      await removeSampleBuilds(store, { sample: P1, deleteSample: true });
+      return;
+    }
+    const env2 = setupTestEnv('poe2');
+    const temp2: Array<{ bridge: LuaBridge; pid?: number }> = [];
+    const engine2 = new EngineManager({
+      game: 'poe2',
+      env: { ...process.env, POB2_PATH: env2.paths.pobPath, LUAJIT_PATH: env2.paths.luajitPath },
+      temporaryBridgeFactory: (p, o) => {
+        const bridge = new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game });
+        const rec: { bridge: LuaBridge; pid?: number } = { bridge };
+        temp2.push(rec);
+        const start = bridge.start.bind(bridge);
+        bridge.start = async () => {
+          try {
+            await start();
+          } finally {
+            rec.pid = bridge.getPid() ?? rec.pid;
+          }
+        };
+        return bridge;
+      },
+    });
+    const lookup = (g: Game): EngineManager => (g === 'poe1' ? engine : engine2);
+    // As the registrar runs the tool: routed to the sample's game first, then that game's engine only.
+    const add2 = async (args: { sample: string; game?: Game; builds: Array<{ source: string; label?: string }> }, opts = {}): Promise<AddResult> => {
+      const routed = await prepareAddSampleBuilds(store, args);
+      const eng = lookup(routed.game);
+      return eng.run(() => addSampleBuilds(eng, store, routed.args, opts)) as unknown as Promise<AddResult>;
+    };
+    const allDead = async (label: string): Promise<void> => {
+      for (const t of temp2) {
+        assert(!t.bridge.isRunning(), `${label}: a temporary PoE2 bridge still runs`);
+        if (t.pid !== undefined) assert(await waitDead(t.pid), `${label}: temporary LuaJIT process ${t.pid} is still alive`);
+      }
+      assert(engine2.temporaryEngineCount() === 0, `${label}: a PoE2 temporary engine is still registered`);
+    };
+    try {
+      const P2 = 'PoE2 Sample';
+      const p2File = path.join(store.dir, 'poe2-sample.json');
+      const poe1Engines = temp.length;
+      // The first build decides the game; the second copy (as a code) is a duplicate within the call.
+      const t0 = Date.now();
+      const first = await add2({ sample: P2, builds: [{ source: poe2Xml, label: 'Core' }, { source: encodeBuildCode(poe2Xml), label: 'again' }] });
+      log(`  PoE2 add_sample_builds: ${Date.now() - t0} ms`);
+      assert(first.game === 'poe2' && first.count === 1 && first.added.length === 1 && first.duplicates.length === 1 && first.failed.length === 0, `PoE2 add: ${JSON.stringify(first)}`);
+      assert(first.added[0].ascendancy === 'Deadeye' && first.added[0].class === 'Ranger' && first.added[0].level === 70 && typeof first.added[0].mainSkill === 'string',
+        `PoE2 summary: ${JSON.stringify(first.added[0])}`);
+      assert(temp2.length === 1 && temp.length === poe1Engines, `temporary engines: PoE2 ${temp2.length}, PoE1 ${temp.length - poe1Engines}`);
+      await allDead('after PoE2 add');
+      const saved2 = JSON.parse(readFileSync(p2File, 'utf8')) as { version: number; game: string; builds: Array<{ snapshot: { pobVersion: string; format: number; data: { items: Array<{ slot: string; text?: string }> } } }> };
+      assert(saved2.version === 2 && saved2.game === 'poe2' && saved2.builds.length === 1, `PoE2 file: ${JSON.stringify({ v: saved2.version, g: saved2.game })}`);
+      assert(saved2.builds[0].snapshot.pobVersion === (engine2.pobVersion() ?? 'unknown') && saved2.builds[0].snapshot.format === sampleSnapshotFormat('poe2'), 'PoE2 snapshot version / format');
+      assert(saved2.builds[0].snapshot.data.items.length > 0 && saved2.builds[0].snapshot.data.items.every((i) => typeof i.text === 'string'), 'PoE2 snapshot items carry their text');
+      // Duplicate and cross-game adds start no engine.
+      const dup = await add2({ sample: P2, builds: [{ source: poe2Xml }, { source: fixtureXml }] });
+      assert(dup.count === 1 && dup.duplicates.length === 1 && dup.failed.length === 1 && dup.failed[0].index === 1 &&
+        /Path of Exile 1 build, but sample "PoE2 Sample" holds PoE2 \(Path of Exile 2\) builds; a sample/.test(dup.failed[0].error), `PoE2 dup / mixed: ${JSON.stringify(dup)}`);
+      const explicit = await add2({ sample: 'Explicit', game: 'poe2', builds: [{ source: fixtureXml }] });
+      assert(explicit.count === 0 && explicit.failed.length === 1 && /\(game: 'poe2'\)/.test(explicit.failed[0].error) && !existsSync(path.join(store.dir, 'explicit.json')), `explicit game: ${JSON.stringify(explicit)}`);
+      assert(temp2.length === 1 && temp.length === poe1Engines, 'duplicates / refused builds started an engine');
+      // A PoE1 build first, then a PoE2 one, in one new sample: PoE1 decides, a PoE1 engine reads it.
+      const mixedNew = await add2({ sample: 'Mixed', builds: [{ source: fixtureXml }, { source: poe2Xml }] });
+      assert(mixedNew.game === 'poe1' && mixedNew.added.length === 1 && mixedNew.failed.length === 1 && temp.length === poe1Engines + 1 && temp2.length === 1, `mixed new: ${JSON.stringify(mixedNew)}`);
+      await removeSampleBuilds(store, { sample: 'Mixed', deleteSample: true });
+      // A second, different PoE2 build.
+      const poe2Lvl = poe2Xml.replace('level="70"', 'level="69"');
+      assert(poe2Lvl !== poe2Xml, 'level edit of the PoE2 fixture');
+      const second = await add2({ sample: P2, builds: [{ source: poe2Lvl, label: 'level 69' }] });
+      assert(second.count === 2 && second.added.length === 1 && second.added[0].level === 69 && temp2.length === 2, `second PoE2 build: ${JSON.stringify(second)}`);
+      await allDead('after second PoE2 add');
+
+      // list_samples: its game, not stale against the PoE2 engine's version, item text.
+      const listed = (await listSamples(lookup, store, { sample: P2 })) as { game: string; count: number; builds: Array<{ id: string; stale?: boolean; ascendancy: string | null }> };
+      assert(listed.game === 'poe2' && listed.count === 2 && listed.builds.every((b) => !b.stale && b.ascendancy === 'Deadeye'), `PoE2 list: ${JSON.stringify(listed)}`);
+      const detail = (await listSamples(lookup, store, { sample: P2, build: listed.builds[0].id })) as { game: string; items: Array<{ slot: string }> };
+      assert(detail.game === 'poe2' && detail.items.length > 0, 'PoE2 build detail');
+      const textRow = (await listSamples(lookup, store, { sample: P2, build: listed.builds[0].id, slot: detail.items[0].slot })) as { item: { itemText: string } };
+      assert(textRow.item.itemText.startsWith('Rarity:'), `PoE2 item text: ${textRow.item.itemText.slice(0, 60)}`);
+      const poe2Only = ((await listSamples(lookup, store, { game: 'poe2' })) as { samples: Array<{ name: string; game: string }> }).samples;
+      assert(poe2Only.map((x) => x.name).join() === P2 && poe2Only[0].game === 'poe2', `PoE2 filter: ${JSON.stringify(poe2Only)}`);
+
+      // The sample refresh reads stale PoE2 builds in a PoE2 temporary engine only.
+      const doc = JSON.parse(readFileSync(p2File, 'utf8')) as { builds: Array<{ snapshot: { pobVersion: string } }> };
+      doc.builds[0].snapshot.pobVersion = '0.0.1-old';
+      writeFileSync(p2File, JSON.stringify(doc));
+      const staleRows = (await listSamples(lookup, store, { sample: P2 })) as { builds: Array<{ stale?: boolean }> };
+      assert(staleRows.builds.map((b) => b.stale === true).join() === 'true,false', `PoE2 stale flags: ${JSON.stringify(staleRows.builds)}`);
+      const before2 = temp2.length;
+      const before1 = temp.length;
+      const refreshed = await engine2.run(() => freshSampleSnapshots(engine2, store, P2));
+      assert(refreshed.builds.length === 2 && refreshed.dropped.length === 0 && temp2.length === before2 + 1 && temp.length === before1, `PoE2 refresh: ${JSON.stringify(refreshed.dropped)}`);
+      const after2 = JSON.parse(readFileSync(p2File, 'utf8')) as typeof doc;
+      assert(after2.builds[0].snapshot.pobVersion === (engine2.pobVersion() ?? 'unknown'), 'PoE2 refresh saved the new version');
+      await allDead('after PoE2 refresh');
+
+      // The gap report's refresh refuses across games, both ways, without starting anything.
+      const across1 = temp.length;
+      const across2 = temp2.length;
+      const bytes = readFileSync(p2File, 'utf8');
+      await expectError(run(() => freshSampleSnapshots(engine, store, P2)), UserError,
+        /Sample "PoE2 Sample" holds PoE2 \(Path of Exile 2\) builds, but the loaded build is PoE1 \(Path of Exile 1\)/, 'PoE1 build, PoE2 sample');
+      await expectError(engine2.run(() => freshSampleSnapshots(engine2, store, P1)), UserError,
+        /Sample "PoE1 Sample" holds PoE1 \(Path of Exile 1\) builds, but the loaded build is PoE2 \(Path of Exile 2\)/, 'PoE2 build, PoE1 sample');
+      assert(temp.length === across1 && temp2.length === across2 && readFileSync(p2File, 'utf8') === bytes, 'a cross-game refusal started an engine or changed a file');
+
+      // A PoE2 temporary engine that crashes fails the add and saves nothing; the PoE1 live engine is unaffected.
+      const crashBytes = readFileSync(p2File, 'utf8');
+      const poe2Lvl68 = poe2Xml.replace('level="70"', 'level="68"');
+      await expectError(add2({ sample: P2, builds: [{ source: poe2Lvl68 }] }, { testFaults: 'exitOn_compareSnapshot' }), TemporaryEngineError,
+        /temporary Path of Building engine started for the sample builds stopped while reading the builds\[0\] build/, 'PoE2 temporary crash');
+      await allDead('after PoE2 crash');
+      assert(readFileSync(p2File, 'utf8') === crashBytes, 'a failed PoE2 add changed the sample file');
+      assert((await liveState()) === stateBefore, 'PoE2 sample calls changed the PoE1 live build');
+
+      // As the registrar calls it (route, then the handler on the routed game's engine): a PoE2 add never runs,
+      // looks up or boots the PoE1 engine, and a PoE1 add never touches the PoE2 one.
+      type Handler = (args: AddSampleBuildsArgs, session: unknown, ctx: { game: Game; engine: EngineManager }) => Promise<Record<string, unknown>>;
+      type Route = (args: AddSampleBuildsArgs, explicit: Game | undefined) => Promise<{ game?: Game; args: AddSampleBuildsArgs }>;
+      const captured = new Map<string, { handler: Handler; route?: Route }>();
+      const fakeTools = {
+        engine: (name: string, _schema: unknown, handler: Handler, options?: { route?: Route }) => void captured.set(name, { handler, route: options?.route }),
+        plain: () => undefined,
+      } as unknown as ToolRegistrar;
+      const lookedUp: Game[] = [];
+      registerCommunitySamples(fakeTools, (g) => { lookedUp.push(g); return lookup(g); }, store);
+      const tool = captured.get('add_sample_builds');
+      assert(tool?.route, 'add_sample_builds is registered with a route');
+      const runs: Record<Game, number> = { poe1: 0, poe2: 0 };
+      const originals = { poe1: engine.run.bind(engine), poe2: engine2.run.bind(engine2) };
+      for (const g of ['poe1', 'poe2'] as const) {
+        lookup(g).run = ((fn: never) => { runs[g]++; return originals[g](fn); }) as never;
+      }
+      try {
+        const tempBefore = temp.length;
+        const routed2 = await tool.route!({ sample: P2, builds: [{ source: poe2Xml.replace('level="70"', 'level="66"') }] }, undefined);
+        assert(routed2.game === 'poe2', `routed to ${routed2.game}`);
+        const res2 = await engine2.run((s) => tool.handler(routed2.args, s, { game: 'poe2', engine: engine2 })) as unknown as AddResult;
+        assert(res2.game === 'poe2' && res2.added.length === 1 && res2.added[0].level === 66, `routed PoE2 add: ${JSON.stringify(res2)}`);
+        assert(runs.poe1 === 0 && lookedUp.length === 0 && temp.length === tempBefore, `a PoE2 add used the PoE1 engine (runs ${runs.poe1}, lookups ${lookedUp}, temp ${temp.length - tempBefore})`);
+        const runs2 = runs.poe2;
+        const routed1 = await tool.route!({ sample: P1, builds: [{ source: masteriesXml }] }, undefined);
+        assert(routed1.game === 'poe1', `routed to ${routed1.game}`);
+        const res1 = await engine.run((s) => tool.handler(routed1.args, s, { game: 'poe1', engine })) as unknown as AddResult;
+        assert(res1.game === 'poe1' && res1.added.length === 1, `routed PoE1 add: ${JSON.stringify(res1)}`);
+        assert(runs.poe2 === runs2 && lookedUp.length === 0, 'a PoE1 add used the PoE2 engine');
+        // An explicit game decides a new sample's game before anything runs; the arguments carry the sources already read.
+        const routedX = await tool.route!({ sample: 'Explicit Two', builds: [{ source: fixtureXml }] }, 'poe2');
+        assert(routedX.game === 'poe2' && routedX.args.resolved?.length === 1 && routedX.args.game === 'poe2', 'explicit game routes the call');
+        const resX = await engine2.run((s) => tool.handler(routedX.args, s, { game: 'poe2', engine: engine2 })) as unknown as AddResult;
+        assert(resX.count === 0 && resX.failed.length === 1 && !existsSync(path.join(store.dir, 'explicit-two.json')), `explicit game add: ${JSON.stringify(resX)}`);
+        // The handler refuses an engine of the wrong game (a sample that changed after routing) before any read.
+        const routedW = await tool.route!({ sample: P2, builds: [{ source: poe2Xml.replace('level="70"', 'level="65"') }] }, undefined);
+        await expectError(engine.run((s) => tool.handler(routedW.args, s, { game: 'poe1', engine })), UserError, /holds PoE2 .* but this call runs on the PoE1 .* engine/, 'wrong engine');
+      } finally {
+        engine.run = originals.poe1 as never;
+        engine2.run = originals.poe2 as never;
+      }
+
+      // remove reports the game.
+      const rm2 = await removeSampleBuilds(store, { sample: P2, ids: [listed.builds[1].id] });
+      assert(rm2.game === 'poe2' && rm2.count === 2, `PoE2 remove: ${JSON.stringify(rm2)}`);
+      assert((await removeSampleBuilds(store, { sample: P2, deleteSample: true })).game === 'poe2', 'PoE2 delete game');
+    } finally {
+      await engine2.shutdown();
+      engine2.killProcess();
+    }
+    await removeSampleBuilds(store, { sample: P1, deleteSample: true });
+  }
 
   try {
     await run(async (s) => {
@@ -177,7 +450,7 @@ async function main(): Promise<void> {
     await expectError(add({ sample: 'bad/name', builds: [{ source: codeB }] }), UserError, /may only contain/, 'bad sample name');
     await store.update('Full Sample', () => ({
       file: {
-        version: 1, name: 'Full Sample', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+        version: 2 as const, game: 'poe1' as const, name: 'Full Sample', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
         builds: Array.from({ length: 50 }, (_, i) => ({ id: i.toString(16).padStart(12, '0'), source: 'code' as const, code: 'x', addedAt: '2026-01-01T00:00:00.000Z' })),
       },
       result: null,
@@ -199,6 +472,7 @@ async function main(): Promise<void> {
       ],
     });
     log(`  add_sample_builds: ${Date.now() - t0} ms`);
+    assert(added.game === 'poe1', `a PoE1 sample's game: ${added.game}`);
     assert(added.sample === SAMPLE && added.count === 3 && added.added.length === 3 && added.duplicates.length === 0, `add: ${JSON.stringify(added)}`);
     assert(added.failed.length === 1 && added.failed[0].index === 3 && added.failed[0].label === 'broken' &&
       /could not load the builds\[3\] build: Invalid Path of Building XML/.test(added.failed[0].error), `failed: ${JSON.stringify(added.failed)}`);
@@ -212,6 +486,8 @@ async function main(): Promise<void> {
     assert(temp.length === 1, `temporary engines: ${temp.length}`);
     await allTempDead('after add');
     assert((await liveState()) === stateBefore, 'add_sample_builds changed the live build, undo depth or journal');
+    assert((JSON.parse(readFileSync(sampleFile, 'utf8')) as { version: number; game: string }).version === 2 &&
+      (JSON.parse(readFileSync(sampleFile, 'utf8')) as { game: string }).game === 'poe1', 'new files are v2 with game poe1');
     const saved = JSON.parse(readFileSync(sampleFile, 'utf8')) as { builds: Array<{ id: string; source: string; code: string; snapshot: { pobVersion: string; format: number; data: { items: Array<{ slot: string; text?: string }> } } }> };
     assert(saved.builds.map((b) => b.source).join() === 'xml,code,code', `sources: ${saved.builds.map((b) => b.source)}`);
     assert(saved.builds.every((b) => b.snapshot.format === SAMPLE_SNAPSHOT_FORMAT && b.snapshot.pobVersion === (engine.pobVersion() ?? 'unknown')), 'snapshot version / format');
@@ -227,9 +503,10 @@ async function main(): Promise<void> {
     log('PASS');
 
     log('Test 3: list_samples');
-    const all = (await list()) as { samples: Array<{ name: string; count: number; updatedAt: string; ascendancies: Array<{ name: string; count: number }>; mainSkills: unknown[]; error?: string }> };
+    const all = (await list()) as { samples: Array<{ name: string; game: Game; count: number; updatedAt: string; ascendancies: Array<{ name: string; count: number }>; mainSkills: unknown[]; error?: string }> };
     const mine = all.samples.find((x) => x.name === SAMPLE);
     assert(all.samples.length === 2 && mine && mine.count === 3 && mine.updatedAt, `all samples: ${JSON.stringify(all)}`);
+    assert(all.samples.every((x) => x.game === 'poe1'), `samples' games: ${JSON.stringify(all.samples.map((x) => x.game))}`);
     assert(JSON.stringify(mine.ascendancies) === '[{"name":"Occultist","count":3}]' && mine.mainSkills.length >= 1, `top: ${JSON.stringify(mine)}`);
     const one = (await list({ sample: SAMPLE })) as { count: number; builds: Array<BuildRow & { addedAt: string }> };
     assert(one.count === 3 && one.builds.length === 3 && one.builds.every((b) => b.addedAt && !b.stale && b.class === 'Witch'), `sample: ${JSON.stringify(one)}`);
@@ -374,7 +651,7 @@ async function main(): Promise<void> {
       Array.from({ length: n }, (_, i) => ({ id: (0xf00000000000 + i).toString(16), source: 'code' as const, code, addedAt: '2026-01-01T00:00:00.000Z' }));
     const seed = (name: string, builds: ReturnType<typeof fakeBuilds>) =>
       store.update(name, () => ({
-        file: { version: 1 as const, name, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', builds },
+        file: { version: 2 as const, game: 'poe1' as const, name, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', builds },
         result: null,
       }), { create: true });
     const racing = await Promise.all([add({ sample: 'Race', builds: [{ source: fixtureXml }] }), add({ sample: 'Race', builds: [{ source: codeB }] })]);
@@ -406,13 +683,17 @@ async function main(): Promise<void> {
     await expectError(removeSampleBuilds(store, { sample: SAMPLE }), UserError, /either `ids`/, 'neither');
     assert(readFileSync(sampleFile, 'utf8') === fileNow, 'a refused removal changed the file');
     const removed = await removeSampleBuilds(store, { sample: SAMPLE, ids: [rowC.id.toUpperCase()] });
-    assert(JSON.stringify(removed) === JSON.stringify({ sample: SAMPLE, removed: [rowC.id], count: 2 }), `removed: ${JSON.stringify(removed)}`);
+    assert(JSON.stringify(removed) === JSON.stringify({ sample: SAMPLE, game: 'poe1', removed: [rowC.id], count: 2 }), `removed: ${JSON.stringify(removed)}`);
     assert(((await list({ sample: SAMPLE })) as { builds: BuildRow[] }).builds.map((b) => b.id).join() === `${rowA.id},${rowB.id}`, 'remaining builds');
     const deleted = await removeSampleBuilds(store, { sample: SAMPLE, deleteSample: true });
-    assert(deleted.deleted === true && !existsSync(sampleFile), 'deleteSample');
+    assert(deleted.deleted === true && deleted.game === 'poe1' && !existsSync(sampleFile), 'deleteSample');
     assert(((await list()) as { samples: Array<{ name: string }> }).samples.map((x) => x.name).join() === 'Full Sample', 'deleted sample still listed');
     await expectError(removeSampleBuilds(store, { sample: SAMPLE, deleteSample: true }), UserError, /No sample named/, 'delete twice');
     assert((await liveState()) === stateBefore, 'sample tools changed the live build');
+    log('PASS');
+
+    log('Test 8: samples are per game');
+    await crossGameTests();
     log('PASS');
   } finally {
     await engine.shutdown();
@@ -446,7 +727,7 @@ async function main(): Promise<void> {
     const r1 = await call('add_sample_builds', { sample: 'MCP', builds: [{ source: fixtureXml, label: 'one' }] });
     assert(!r1.isError && !r1.text.includes('\n'), `add over MCP: ${r1.text.slice(0, 300)}`);
     const parsed = JSON.parse(r1.text) as AddResult;
-    assert(parsed.count === 1 && parsed.added[0].ascendancy === 'Occultist', `add over MCP: ${r1.text.slice(0, 300)}`);
+    assert(parsed.count === 1 && parsed.game === 'poe1' && parsed.added[0].ascendancy === 'Occultist', `add over MCP: ${r1.text.slice(0, 300)}`);
     const r2 = await call('list_samples', { sample: 'MCP', build: parsed.added[0].id, slot: 'Body Armour' });
     assert(!r2.isError && (JSON.parse(r2.text) as { item: { itemText: string } }).item.itemText.startsWith('Rarity:'), `list over MCP: ${r2.text.slice(0, 300)}`);
     const r3 = await call('remove_sample_builds', { sample: 'MCP', deleteSample: true });

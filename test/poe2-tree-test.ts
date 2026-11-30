@@ -1,0 +1,620 @@
+// Path of Exile 2 passive-tree tools on Path of Building Community (PoE2)
+// (POB2_PATH; skipped without it, failed with REQUIRE_POB=1) and the fixture
+// test/fixtures/poe2/Core.xml (a level 70 Deadeye: weapon set 1 holds 20831
+// Catlike Agility + 29843, weapon set 2 holds 37408 Staunching + 60738,
+// attribute nodes 6772 Dexterity, 16460 Intelligence, 24825 Strength).
+//
+//   1. Weapon sets: allocate_nodes `weaponSet` (path in the set, weapon-set
+//      points), refusals (keystone in a set, no path in the set, weaponSet 3),
+//      deallocation, undo and crash replay exact; a main-tree path through
+//      weapon-set nodes moves them to the main tree (weaponSetChanged), as
+//      PoB does, with an exact replay.
+//   2. Attribute choices: allocate_nodes `attribute` / `attributes` (default
+//      Strength), refusals, an attribute node only a later path of a batch
+//      holds (allowed; one on no path rolled back), undo and crash replay; set_attribute_nodes
+//      (switch, previous, unchanged pushes nothing, refusals, undo, replay);
+//      unallocated attribute nodes never keep a stale choice.
+//   3. Probe parity, bit exact: probe / simulate_passive_change against
+//      apply_changes + recalc for normal, weapon-set, attribute and
+//      attribute-path nodes, attribute switches and the promotion fallback,
+//      plus the variant kinds evaluate_changes / apply_changes share (gems,
+//      config, an unequipped and an equipped item, a flask slot, mainSkill); the build is
+//      unchanged after every probe.
+//   4. Free ascendancy nodes (isFreeAllocate) cost no point; new_build /
+//      set_ascendancy with PoE2 classes, set_character_level, set_config, undo.
+//   5. Tree searches: find_best_next_nodes (weapon set, best of the three
+//      attributes), find_worst_allocated_nodes with weapon-set nodes,
+//      plan_passive_points in a weapon set reproduced by allocate_nodes,
+//      plan_respec; the build is unchanged.
+//   6. PoE1-only arguments are refused on PoE2 (masteries, includeMasteries,
+//      bloodlines).
+//   7. End to end over MCP with game: 'poe2'.
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { BuildSession, EngineRestartedError } from '../src/build-session.js';
+import { LuaBridge, type Stats } from '../src/lua-bridge.js';
+import type { ProbeVariant } from '../src/probe.js';
+import { UserError } from '../src/validation.js';
+import { setupTestEnv } from './_skip.js';
+
+const env = setupTestEnv('poe2');
+const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
+
+const SET1 = [20831, 29843];
+const SET2 = [37408, 60738];
+/** Unallocated, next to weapon set 1's notable (path in weapon set 1: itself). */
+const NEXT_TO_SET1 = 48585;
+/** Unallocated, next to weapon set 2's notable; on the main tree its path runs through weapon set 2. */
+const NEXT_TO_SET2 = 31855;
+/** Unallocated attribute node two points away (path 13828 > 1140). */
+const ATTRIBUTE_NODE = 1140;
+/** Unallocated notable whose path (48401 > 10909 > 16489) holds attribute node 10909. */
+const THROUGH_ATTRIBUTE = 16489;
+const PATH_ATTRIBUTE = 10909;
+/** With PATH_ATTRIBUTE allocated first, this notable's path is BATCH_ATTRIBUTE > BATCH_LATER (before: through weapon set 1). */
+const BATCH_LATER = 21280;
+const BATCH_ATTRIBUTE = 61312;
+/** An unallocated notable two points away (22795 > 42781). */
+const NOTABLE = 42781;
+const STATS = ['Life', 'CombinedDPS', 'TotalEHP', 'Str', 'Dex', 'Int', 'Evasion', 'Mana', 'Spirit', 'Spec:LifeInc', 'Spec:ManaInc', 'Spec:EvasionInc'];
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(msg);
+}
+
+function log(msg: string): void {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+/** Node lists, attribute lists and config lines sorted, the tree URL dropped: all follow Lua table order. */
+function canonical(xml: string): string {
+  const sortList = (list: string) => (list === '' ? '' : list.split(',').map(Number).sort((x, y) => x - y).join(','));
+  return xml
+    .replace(/ (nodes|strNodes|dexNodes|intNodes)="([\d,]*)"/g, (_m, attr: string, list: string) => ` ${attr}="${sortList(list)}"`)
+    .replace(/<URL>[\s\S]*?<\/URL>/g, '<URL/>')
+    .replace(/(<(ConfigSet|Overrides)\b[^>]*>)([\s\S]*?)(<\/\2>)/g, (_m, open: string, _tag: string, body: string, close: string) =>
+      `${open}\n${body.split('\n').map((l) => l.trim()).filter(Boolean).sort().join('\n')}\n${close}`)
+    // Attributes per tag (their order follows Lua table order too, which a crash replay's new process changes).
+    .split('\n')
+    .map((line) =>
+      line.replace(/<(\w+)((?:\s+[\w:]+="[^"]*")+)\s*(\/?)>/g, (_m, tag: string, attrList: string, end: string) =>
+        `<${tag} ${[...attrList.matchAll(/[\w:]+="[^"]*"/g)].map((m) => m[0]).sort().join(' ')}${end}>`),
+    )
+    .join('\n');
+}
+
+function assertSameStats(label: string, actual: Stats, expected: Stats): void {
+  for (const k of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
+    assert(Object.is(actual[k], expected[k]), `${label}: ${k} ${String(actual[k])} != ${String(expected[k])}`);
+  }
+}
+
+interface SpecState {
+  nodeIds: number[];
+  weaponSets?: Array<[number, number]>;
+  hashOverrides: Array<{ nodeId: number; dn: string }>;
+}
+
+interface State {
+  xml: string;
+  stats: Stats;
+  spec: SpecState;
+  fingerprint: string[];
+}
+
+async function specState(bridge: LuaBridge): Promise<SpecState> {
+  return (await bridge.send<{ state: SpecState }>({ cmd: 'captureSpecState' })).state;
+}
+
+/** The by-value probe fingerprint, table addresses masked (a PoE2 gem field holds a table, whose address changes with the process). */
+async function fingerprint(bridge: LuaBridge): Promise<string[]> {
+  const fp = (await bridge.send<{ fingerprint: string[] }>({ cmd: 'probe', fingerprint: true })).fingerprint;
+  return fp.map((line) => line.replace(/table: 0x[0-9a-f]+/g, 'table'));
+}
+
+async function state(session: BuildSession, bridge: LuaBridge): Promise<State> {
+  return { xml: canonical(await session.exportXML()), stats: await session.getStats(), spec: await specState(bridge), fingerprint: await fingerprint(bridge) };
+}
+
+/** Fingerprint lines that do not depend on the process (Lua table order): the tree's. */
+const TREE_LINES = /^(nodes|masteries|weaponSets|overrides|allocModeState|staleAttributeNodes|jewels)\|/;
+
+/** `crossProcess`: the states come from different engine processes (a crash replay), so only the fingerprint's tree lines compare. */
+function assertSameState(label: string, actual: State, expected: State, crossProcess = false): void {
+  assertSameStats(label, actual.stats, expected.stats);
+  assert(JSON.stringify(actual.spec) === JSON.stringify(expected.spec), `${label}: tree state differs:\n  ${JSON.stringify(actual.spec)}\n  ${JSON.stringify(expected.spec)}`);
+  const pick = (fp: string[]) => (crossProcess ? fp.filter((l) => TREE_LINES.test(l)) : fp);
+  const [a, e] = [pick(actual.fingerprint), pick(expected.fingerprint)];
+  assert(JSON.stringify(a) === JSON.stringify(e), `${label}: probe fingerprint differs: ${a.find((l, i) => l !== e[i])}`);
+  // Across processes the sections themselves come in table order: their lines are compared as a sorted list.
+  const lines = (xml: string) => (crossProcess ? xml.split('\n').map((l) => l.trim()).sort().join('\n') : xml);
+  const [ax, ex] = [lines(actual.xml), lines(expected.xml)];
+  if (ax !== ex) {
+    let i = 0;
+    while (i < ax.length && ax[i] === ex[i]) i++;
+    throw new Error(`${label}: export differs at ${i}: ${JSON.stringify(ax.slice(Math.max(0, i - 80), i + 200))}\n  vs ${JSON.stringify(ex.slice(Math.max(0, i - 80), i + 200))}`);
+  }
+}
+
+function weaponSets(spec: SpecState): Record<number, number> {
+  return Object.fromEntries(spec.weaponSets ?? []);
+}
+
+function overrides(spec: SpecState): Record<number, string> {
+  return Object.fromEntries(spec.hashOverrides.map((o) => [o.nodeId, o.dn]));
+}
+
+async function expectUserError(label: string, fn: () => Promise<unknown>, pattern: RegExp): Promise<void> {
+  try {
+    await fn();
+  } catch (e) {
+    assert(e instanceof UserError, `${label}: expected a UserError, got ${String(e)}`);
+    assert(pattern.test((e as Error).message), `${label}: message ${JSON.stringify((e as Error).message)} does not match ${pattern}`);
+    return;
+  }
+  throw new Error(`${label}: expected a UserError`);
+}
+
+/** A session on the fixture in PoB's re-read form (its own export loaded back). */
+async function primedSession(bridge: LuaBridge): Promise<BuildSession> {
+  const session = new BuildSession(bridge);
+  await session.loadBuild(fixtureXml);
+  await session.loadBuild(await session.exportXML());
+  return session;
+}
+
+/** Kill the engine as a crash would; the next locked call restarts it, replays the journal and gives the notice. */
+async function crashAndRestart(bridge: LuaBridge, session: BuildSession, label: string): Promise<void> {
+  const pid = bridge.getPid();
+  assert(pid !== undefined && bridge.isRunning(), `${label}: engine should be running`);
+  process.kill(pid, 'SIGKILL');
+  const end = Date.now() + 10_000;
+  while (bridge.isRunning()) {
+    if (Date.now() > end) throw new Error(`${label}: engine did not exit`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  try {
+    await session.getStats();
+  } catch (e) {
+    assert(e instanceof EngineRestartedError && /build was restored/.test((e as Error).message), `${label}: expected the restart notice, got ${String(e)}`);
+    return;
+  }
+  throw new Error(`${label}: no restart notice`);
+}
+
+/**
+ * A change was just committed (the build is `committed`, `base` before it):
+ * its undo gives `base` back exactly; `redo` commits it again (the same
+ * state); a crash then restarts the engine, whose replay gives `committed`
+ * back; reset_build gives `base` back. Returns the new process's `base`
+ * (undo history is cleared by the restart).
+ */
+async function undoAndReplay(
+  bridge: LuaBridge,
+  session: BuildSession,
+  label: string,
+  base: State,
+  committed: State,
+  redo: () => Promise<unknown>,
+): Promise<State> {
+  await session.undoLastChange();
+  assertSameState(`${label}: undo`, await state(session, bridge), base);
+  await redo();
+  assertSameState(`${label}: again`, await state(session, bridge), committed);
+  await crashAndRestart(bridge, session, label);
+  assertSameState(`${label}: crash replay`, await state(session, bridge), committed, true);
+  await session.resetBuild();
+  const fresh = await state(session, bridge);
+  assertSameState(`${label}: reset_build`, fresh, base, true);
+  return fresh;
+}
+
+// ---------------------------------------------------------------------------
+
+async function test1WeaponSets(bridge: LuaBridge): Promise<void> {
+  log('Test 1: weapon-set passives');
+  const session = await primedSession(bridge);
+  let base = await state(session, bridge);
+
+  const res = await session.allocateNodes([NEXT_TO_SET1], [], { weaponSet: 1 });
+  assert(res.added.length === 1 && res.added[0].id === NEXT_TO_SET1 && res.added[0].weaponSet === 1, `added: ${JSON.stringify(res.added)}`);
+  assert(res.summary.weaponSets?.set1Points === 3 && res.summary.weaponSets?.set2Points === 2, `weapon-set points: ${JSON.stringify(res.summary.weaponSets)}`);
+  const committed = await state(session, bridge);
+  assert(weaponSets(committed.spec)[NEXT_TO_SET1] === 1, 'the node is in weapon set 1');
+  const tree = await session.getPassiveTree();
+  assert(tree.allocatedNodes.find((n) => n.id === NEXT_TO_SET1)?.weaponSet === 1 && tree.allocatedNodes.find((n) => n.id === SET2[0])?.weaponSet === 2,
+    'get_passive_tree reports each node\'s weapon set');
+  base = await undoAndReplay(bridge, session, 'weapon set 1 allocation', base, committed, () => session.allocateNodes([NEXT_TO_SET1], [], { weaponSet: 1 }));
+
+  // Refusals change nothing.
+  const far = await bridge.send<{ nodes: Array<{ id: number; type: string }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 40 });
+  const keystone = far.nodes.find((n) => n.type === 'Keystone');
+  assert(keystone, 'a reachable keystone');
+  await expectUserError('keystone in a weapon set', () => session.allocateNodes([keystone.id], [], { weaponSet: 2 }), /cannot go in weapon set 2: .*keystones/);
+  await expectUserError('weaponSet 3', () => session.allocateNodes([NOTABLE], [], { weaponSet: 3 as 1 }), /weaponSet must be 1 or 2/);
+  // Weapon set 2 does not path through weapon set 1: 48585 is reached through 20831 only... or from the main tree.
+  const ws2 = await bridge.send<{ nodes: Array<{ id: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 40, weaponSet: 2 });
+  const ws1 = await bridge.send<{ nodes: Array<{ id: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 40, weaponSet: 1 });
+  assert(!ws2.nodes.some((n) => n.id === keystone.id) && !ws1.nodes.some((n) => n.id === keystone.id), 'keystones are no weapon-set candidates');
+  assertSameState('after the refusals', await state(session, bridge), base);
+
+  // Deallocating a weapon-set notable takes its dependents; undo is exact.
+  const removed = await session.deallocateNodes([SET2[0]]);
+  assert(removed.removed.some((n) => n.id === SET2[0] && n.weaponSet === 2), `removed: ${JSON.stringify(removed.removed)}`);
+  await session.undoLastChange();
+  assertSameState('undo the weapon-set deallocation', await state(session, bridge), base);
+
+  // A main-tree path through weapon set 2 moves that branch to the main tree, as PoB does.
+  const promoted = await session.allocateNodes([NEXT_TO_SET2]);
+  const moved = new Map((promoted.weaponSetChanged ?? []).map((c) => [c.id, c]));
+  assert(moved.get(SET2[0])?.from === 2 && moved.get(SET2[0])?.to === 0, `weaponSetChanged: ${JSON.stringify(promoted.weaponSetChanged)}`);
+  const after = await state(session, bridge);
+  assert(weaponSets(after.spec)[SET2[0]] === undefined && weaponSets(after.spec)[SET1[0]] === 1, 'weapon set 2\'s branch is on the main tree now');
+  base = await undoAndReplay(bridge, session, 'main-tree path through weapon set 2', base, after, () => session.allocateNodes([NEXT_TO_SET2]));
+
+  // restoreTreeFromList carries weapon sets and attribute choices.
+  const snap = await specState(bridge);
+  await session.deallocateNodes([SET1[0], 6772]);
+  await bridge.send({ cmd: 'restoreTreeFromList', nodeIds: snap.nodeIds, weaponSets: snap.weaponSets, hashOverrides: snap.hashOverrides });
+  const listed = await specState(bridge);
+  assert(weaponSets(listed)[SET1[0]] === 1 && overrides(listed)[6772] === 'Dexterity', `restoreTreeFromList: ${JSON.stringify(listed)}`);
+  // Given weapon sets only, the attribute choices the nodes have stay.
+  await bridge.send({ cmd: 'restoreTreeFromList', nodeIds: snap.nodeIds, weaponSets: snap.weaponSets });
+  const kept = await specState(bridge);
+  assert(overrides(kept)[16460] === 'Intelligence' && overrides(kept)[24825] === 'Strength' && weaponSets(kept)[SET1[0]] === 1,
+    `restoreTreeFromList with weaponSets only keeps the choices: ${JSON.stringify(kept.hashOverrides)}`);
+  await session.undoLastChange();
+  log('  ok');
+}
+
+async function test2Attributes(bridge: LuaBridge): Promise<void> {
+  log('Test 2: attribute node choices');
+  const session = await primedSession(bridge);
+  let base = await state(session, bridge);
+
+  // Default: Path of Building's Strength; `attribute` for the batch; `attributes` per node.
+  for (const [opts, expected] of [
+    [{}, 'Strength'],
+    [{ attribute: 'dex' as const }, 'Dexterity'],
+    [{ attribute: 'dex' as const, attributes: [{ node: ATTRIBUTE_NODE, attribute: 'int' as const }] }, 'Intelligence'],
+  ] as const) {
+    const res = await session.allocateNodes([ATTRIBUTE_NODE], [], opts);
+    const s = await specState(bridge);
+    assert(overrides(s)[ATTRIBUTE_NODE] === expected, `${JSON.stringify(opts)}: ${overrides(s)[ATTRIBUTE_NODE]}`);
+    assert(res.added.find((n) => n.id === ATTRIBUTE_NODE)?.attribute === { Strength: 'str', Dexterity: 'dex', Intelligence: 'int' }[expected], `added: ${JSON.stringify(res.added)}`);
+    await session.undoLastChange();
+    assertSameState(`undo ${JSON.stringify(opts)}`, await state(session, bridge), base);
+  }
+  // A path attribute node gets `attribute` too.
+  await session.allocateNodes([THROUGH_ATTRIBUTE], [], { attribute: 'int' });
+  const pathed = await state(session, bridge);
+  assert(overrides(pathed.spec)[PATH_ATTRIBUTE] === 'Intelligence', 'the path attribute node gets the attribute');
+  base = await undoAndReplay(bridge, session, 'path attribute node', base, pathed, () => session.allocateNodes([THROUGH_ATTRIBUTE], [], { attribute: 'int' }));
+
+  await expectUserError('attributes on an allocated node', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: 6772, attribute: 'str' }] }), /already allocated; switch it with set_attribute_nodes/);
+  await expectUserError('attributes on a non-attribute node', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: NOTABLE, attribute: 'str' }] }), /not an attribute node/);
+  // Refused before any change (checked against the batch's paths), not rolled back.
+  const sentOff: string[] = [];
+  const realSend = bridge.send.bind(bridge);
+  (bridge as unknown as { send: typeof bridge.send }).send = ((cmd: { cmd?: string }, t?: number) => {
+    sentOff.push(String(cmd?.cmd));
+    return realSend(cmd, t);
+  }) as typeof bridge.send;
+  try {
+    await expectUserError('attributes off the path', () => session.allocateNodes([NOTABLE], [], { attributes: [{ node: ATTRIBUTE_NODE, attribute: 'str' }] }), /not allocated by this change/);
+  } finally {
+    (bridge as unknown as { send: typeof bridge.send }).send = realSend;
+  }
+  assert(!sentOff.includes('restoreTreeState'), `the refusal needed a rollback: ${sentOff}`);
+  await expectUserError('bad attribute', () => session.allocateNodes([NOTABLE], [], { attribute: 'wis' as 'str' }), /attribute must be "str", "dex" or "int"/);
+  assertSameState('after the refusals', await state(session, bridge), base);
+
+  // A batch of several nodes: each path is recomputed as earlier nodes join the tree, so a later path can
+  // run through an attribute node no pre-batch path holds (PATH_ATTRIBUTE joins first, then BATCH_LATER's
+  // path is BATCH_ATTRIBUTE > BATCH_LATER instead of its pre-batch path through weapon set 1). Allowed;
+  // an attribute node on no final path is refused after the allocation and rolled back exactly.
+  const batchOpts = { attributes: [{ node: BATCH_ATTRIBUTE, attribute: 'dex' as const }] };
+  const batched = await session.allocateNodes([PATH_ATTRIBUTE, BATCH_LATER], [], batchOpts);
+  assert(batched.added.some((n) => n.id === BATCH_ATTRIBUTE && n.attribute === 'dex'), `batch added: ${JSON.stringify(batched.added)}`);
+  assert(overrides(await specState(bridge))[BATCH_ATTRIBUTE] === 'Dexterity', 'the later path\'s attribute node gets its choice');
+  // (Undo only: this engine's crash budget goes to the replays around it.)
+  await session.undoLastChange();
+  assertSameState('undo the batch', await state(session, bridge), base);
+  const batchProbe = await session.probe({ stats: STATS, variants: [{ allocate: [PATH_ATTRIBUTE, BATCH_LATER], ...batchOpts }] });
+  assert(batchProbe.results[0].error === undefined, `the same batch as a probe variant: ${batchProbe.results[0].error}`);
+  await expectUserError('attributes off every batch path', () => session.allocateNodes([PATH_ATTRIBUTE, BATCH_LATER], [], { attributes: [{ node: ATTRIBUTE_NODE, attribute: 'dex' }] }), /not allocated by this change/);
+  assertSameState('after the rolled-back batch', await state(session, bridge), base);
+
+  // set_attribute_nodes: switches, previous, undo, unchanged, refusals, crash replay.
+  const switched = await session.setAttributeNodes([{ node: 6772, attribute: 'int' }, { node: 24825, attribute: 'dex' }]);
+  assert(!switched.unchanged && switched.nodes[0].previous === 'dex' && switched.nodes[1].previous === 'str', `set_attribute_nodes: ${JSON.stringify(switched.nodes)}`);
+  // Dexterity to Intelligence and Strength to Dexterity: Strength's life goes, Intelligence's mana comes.
+  assert((switched.diff.Life?.delta ?? 0) < 0 && (switched.diff.Mana?.delta ?? 0) > 0, `diff: ${JSON.stringify(switched.diff)}`);
+  const afterSwitch = await state(session, bridge);
+  assert(overrides(afterSwitch.spec)[6772] === 'Intelligence' && overrides(afterSwitch.spec)[24825] === 'Dexterity', 'switched');
+  const same = await session.setAttributeNodes([{ node: 6772, attribute: 'int' }]);
+  assert(same.unchanged === true, 'the same attribute again is unchanged');
+  // The undo inside reverts the switch itself: the unchanged call pushed nothing.
+  base = await undoAndReplay(bridge, session, 'set_attribute_nodes', base, afterSwitch, () =>
+    session.setAttributeNodes([{ node: 6772, attribute: 'int' }, { node: 24825, attribute: 'dex' }]));
+  await expectUserError('unallocated attribute node', () => session.setAttributeNodes([{ node: ATTRIBUTE_NODE, attribute: 'dex' }]), /is not allocated/);
+  await expectUserError('not an attribute node', () => session.setAttributeNodes([{ node: SET1[0], attribute: 'dex' }]), /not an attribute node/);
+  await expectUserError('listed twice', () => session.setAttributeNodes([{ node: 6772, attribute: 'dex' }, { node: 6772, attribute: 'int' }]), /listed twice/);
+
+  // A deallocated switched node keeps no stale choice (nor does a restore leave one).
+  await session.deallocateNodes([6772]);
+  const fp = await fingerprint(bridge);
+  assert(fp.includes('staleAttributeNodes|'), `no stale attribute node after deallocating: ${fp.find((l) => l.startsWith('stale'))}`);
+  const info = await bridge.send<{ node: { name: string; stats: string[] } }>({ cmd: 'getNodeInfo', nodeId: 6772 });
+  assert(info.node.name === 'Attribute' && /any Attribute/.test(info.node.stats.join(' ')), `deallocated attribute node: ${JSON.stringify(info.node)}`);
+  await session.undoLastChange();
+  assertSameState('undo the attribute deallocation', await state(session, bridge), base);
+  log('  ok');
+}
+
+/** probe (the calculator, or a fallback) vs apply_changes + full recalc, bit exact; undo exact. */
+async function assertParity(session: BuildSession, bridge: LuaBridge, base: State, label: string, variant: ProbeVariant, expectFallback = false): Promise<void> {
+  const probed = await session.probe({ stats: STATS, variants: [variant] });
+  const r = probed.results[0];
+  assert(r.error === undefined, `${label}: probe error ${r.error}`);
+  assert((r.fallback === true) === expectFallback, `${label}: fallback ${r.fallback} (${r.fallbackReason})`);
+  assertSameState(`${label}: after the probe`, await state(session, bridge), base);
+  await session.applyChanges(variant);
+  // The committed build's stats after its full recalculation (the probe's base read).
+  const committed = (await session.probe({ stats: STATS, variants: [] })).base;
+  for (const k of STATS) {
+    assert(Object.is(r.stats[k] ?? null, committed[k] ?? null), `${label}: ${k} probe ${String(r.stats[k])} != commit ${String(committed[k])}`);
+  }
+  await session.undoLastChange();
+  assertSameState(`${label}: undo apply_changes`, await state(session, bridge), base);
+}
+
+async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
+  log('Test 3: probe parity (normal, weapon-set and attribute nodes)');
+  const session = await primedSession(bridge);
+  const base = await state(session, bridge);
+  await assertParity(session, bridge, base, 'notable', { allocate: [NOTABLE] });
+  await assertParity(session, bridge, base, 'weapon set 1', { allocate: [NEXT_TO_SET1], weaponSet: 1 });
+  await assertParity(session, bridge, base, 'weapon set 2', { allocate: [NEXT_TO_SET2], weaponSet: 2 });
+  await assertParity(session, bridge, base, 'weapon set 2, notable', { allocate: [NOTABLE], weaponSet: 2 });
+  await assertParity(session, bridge, base, 'attribute (default)', { allocate: [ATTRIBUTE_NODE] });
+  await assertParity(session, bridge, base, 'attribute dex', { allocate: [ATTRIBUTE_NODE], attribute: 'dex' });
+  await assertParity(session, bridge, base, 'attribute int, weapon set 1', { allocate: [ATTRIBUTE_NODE], weaponSet: 1, attributes: [{ node: ATTRIBUTE_NODE, attribute: 'int' }] });
+  await assertParity(session, bridge, base, 'path attribute (default)', { allocate: [THROUGH_ATTRIBUTE] });
+  await assertParity(session, bridge, base, 'path attribute int', { allocate: [THROUGH_ATTRIBUTE], attribute: 'int' });
+  await assertParity(session, bridge, base, 'switch', { attributes: [{ node: 6772, attribute: 'str' }, { node: 24825, attribute: 'int' }] });
+  await assertParity(session, bridge, base, 'switch + allocate', { allocate: [NOTABLE], attributes: [{ node: 16460, attribute: 'dex' }] });
+  await assertParity(session, bridge, base, 'deallocate weapon-set notable', { deallocate: [SET1[0]] });
+  await assertParity(session, bridge, base, 'main-tree path through weapon set 2', { allocate: [NEXT_TO_SET2] }, true);
+  await assertParity(session, bridge, base, 'two nodes, weapon set 1', { allocate: [NEXT_TO_SET1, ATTRIBUTE_NODE], weaponSet: 1, attribute: 'dex' }, true);
+  // The other variant kinds evaluate_changes / apply_changes take.
+  await assertParity(session, bridge, base, 'config', { config: { enemyIsBoss: 'Pinnacle' } });
+  await assertParity(session, bridge, base, 'gem level', { gems: [{ op: 'set', group: 2, index: 1, level: 15 }] });
+  await assertParity(session, bridge, base, 'unequip', { items: [{ slot: 'Ring 1', unequip: true }] });
+  await assertParity(session, bridge, base, 'flask off', { flasks: [{ slot: 'Flask 1', active: false }] });
+  await assertParity(session, bridge, base, 'main skill', { mainSkill: { group: 3 } });
+
+  // Item text equips (test/poe2-items-test.ts covers the slot kinds), alone and with a weapon-set allocation.
+  const ring = ['Rarity: RARE', 'Test Loop', 'Iron Ring', '+10 to maximum Life'].join('\n');
+  await assertParity(session, bridge, base, 'equip a ring', { items: [{ slot: 'Ring 1', itemText: ring }] });
+  await assertParity(session, bridge, base, 'equip a ring, weapon set 1 node', { items: [{ slot: 'Ring 1', itemText: ring }], allocate: [NEXT_TO_SET1], weaponSet: 1 });
+
+  // A switch on a node the same variant deallocates, an attribute choice off the path: refused.
+  const refused = await session.probe({
+    stats: STATS,
+    variants: [{ deallocate: [16460], attributes: [{ node: 16460, attribute: 'dex' }] }, { allocate: [NOTABLE], attributes: [{ node: ATTRIBUTE_NODE, attribute: 'dex' }] }],
+  });
+  assert(refused.results.every((r) => r.userError === true), `refused variants: ${JSON.stringify(refused.results.map((r) => r.error))}`);
+
+  // simulate_passive_change takes the same options and gives the probe's numbers (weapon set 1 is the one in use).
+  const sim = await session.simulatePassiveChange([ATTRIBUTE_NODE], [], { attribute: 'int', weaponSet: 1 });
+  const probed = await session.probe({ variants: [{ allocate: [ATTRIBUTE_NODE], attribute: 'int', weaponSet: 1 }] });
+  assertSameStats('simulate_passive_change', sim.after, Object.fromEntries(Object.entries(probed.results[0].stats).filter(([, v]) => v !== null)) as Stats);
+  assert((sim.statDiff.Mana?.delta ?? 0) > 0, `simulate: Intelligence adds mana: ${JSON.stringify(sim.statDiff)}`);
+  // Attribute switches alone (the calculator) and with a deallocation (applied and restored).
+  const switchSim = await session.simulatePassiveChange([], [], { attributes: [{ node: 6772, attribute: 'int' }] });
+  assert((switchSim.statDiff.Mana?.delta ?? 0) > 0, `simulate a switch: ${JSON.stringify(switchSim.statDiff)}`);
+  const switchDealloc = await session.simulatePassiveChange([], [SET2[0]], { attributes: [{ node: 6772, attribute: 'int' }] });
+  assert((switchDealloc.statDiff.Mana?.delta ?? 0) > 0, `simulate a switch with a deallocation: ${JSON.stringify(switchDealloc.statDiff)}`);
+  await expectUserError('weaponSet without allocate', () => session.simulatePassiveChange([], [], { weaponSet: 1 }), /apply to `allocate`/);
+  const multi = await session.simulatePassiveChange([NEXT_TO_SET1, NOTABLE], [], { weaponSet: 1 });
+  assert(multi.valid, 'two weapon-set nodes simulated');
+  assertSameState('after simulate_passive_change', await state(session, bridge), base);
+  log('  ok');
+}
+
+async function test4ClassesAndCosts(bridge: LuaBridge): Promise<void> {
+  log('Test 4: free ascendancy nodes, PoE2 classes, level and config');
+  const session = new BuildSession(bridge);
+  await session.newBuild({ className: 'Witch', ascendancy: 'Blood Mage', level: 60 });
+  const far = await bridge.send<{ node: { id: number; alloc: boolean } | null }>({ cmd: 'getNodeInfo', name: 'Sanguimancy' });
+  assert(far.node, 'Sanguimancy exists');
+  const res = await session.allocateNodes([far.node.id]);
+  const sanguimancy = res.added.find((n) => n.id === far.node!.id);
+  assert(sanguimancy?.pointCost === 'none' && res.summary.ascendancyPoints === res.added.filter((n) => n.pointCost === 'ascendancy').length,
+    `free ascendancy node: ${JSON.stringify(res.added)} ${JSON.stringify(res.summary)}`);
+  await session.undoLastChange();
+
+  const monk = await session.newBuild({ className: 'Monk', ascendancy: 'Invoker', level: 80 });
+  assert(monk.class === 'Monk' && monk.ascendancy === 'Invoker', `new_build Monk: ${JSON.stringify(monk)}`);
+  const base = await state(session, bridge);
+  const changed = await session.setAscendancy({ ascendancy: 'Acolyte of Chayula' });
+  assert(!changed.unchanged && (await session.getBuildInfo()).ascendancy === 'Acolyte of Chayula', 'set_ascendancy on PoE2');
+  await expectUserError('another class\'s ascendancy', () => session.setAscendancy({ ascendancy: 'Deadeye' }), /className/);
+  await expectUserError('bloodline', () => session.setAscendancy({ secondaryAscendancy: 'Aul Bloodline' }), /PoE1 only/);
+  await session.undoLastChange();
+  assertSameState('undo set_ascendancy', await state(session, bridge), base);
+  const level = await session.setCharacterLevel(50);
+  assert(!level.unchanged && (await session.getBuildInfo()).level === 50, 'set_character_level on PoE2');
+  await session.undoLastChange();
+  const config = await session.setConfigWithUndo({ enemyIsBoss: 'Pinnacle' });
+  assert(config !== undefined, 'set_config on PoE2');
+  const organized = await session.getConfigOrganized();
+  assert(JSON.stringify(organized).includes('Pinnacle'), 'get_config shows the option');
+  await session.undoLastChange();
+  assertSameState('undo level + config', await state(session, bridge), base);
+  log('  ok');
+}
+
+async function test5Searches(bridge: LuaBridge): Promise<void> {
+  log('Test 5: tree searches on PoE2');
+  const session = await primedSession(bridge);
+  const base = await state(session, bridge);
+
+  const best = await session.findBestNextNodes(50, 'Mana', false, 3, 'total');
+  const attr = best.rankings.find((r) => r.nodeId === ATTRIBUTE_NODE);
+  assert(attr && attr.attribute === 'int' && attr.delta > 0, `an attribute node is ranked with its best attribute (Intelligence for Mana): ${JSON.stringify(attr)}`);
+  const forced = await session.findBestNextNodes(50, 'Mana', false, 3, 'total', { attribute: 'str' });
+  const strRank = forced.rankings.find((r) => r.nodeId === ATTRIBUTE_NODE);
+  assert(strRank?.attribute === 'str' && strRank.delta < attr.delta, `\`attribute\` sets it: ${JSON.stringify(strRank)}`);
+  const ws = await session.findBestNextNodes(50, 'Evasion', false, 3, 'total', { weaponSet: 1 });
+  const wsNode = ws.rankings.find((r) => r.nodeId === NEXT_TO_SET1);
+  assert(wsNode && wsNode.pointsCost === 1, `weapon set 1 ranking: ${JSON.stringify(wsNode)}`);
+  const one = await session.probe({ stats: ['Evasion'], variants: [{ allocate: [NEXT_TO_SET1], weaponSet: 1 }] });
+  assert(Object.is(Number(one.results[0].stats.Evasion) - Number(one.base.Evasion), wsNode.delta), 'the weapon-set ranking is the probe\'s number');
+
+  // evaluate_keystone: a keystone some points away, with its main-tree path.
+  const far = await bridge.send<{ nodes: Array<{ id: number; name: string; type: string }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 40 });
+  const keystone = far.nodes.find((n) => n.type === 'Keystone');
+  assert(keystone, 'a reachable keystone');
+  const ks = await session.evaluateKeystone(keystone.name);
+  assert(ks.currentlyAllocated === false && ks.nodeId === keystone.id, `evaluate_keystone: ${JSON.stringify(ks).slice(0, 200)}`);
+
+  const worst = await session.findWorstAllocatedNodes(50, 'Evasion', 'total');
+  assert(worst.rankings.some((r) => r.nodeId === SET1[0]), 'weapon-set nodes are removal candidates');
+  assertSameState('after the searches', await state(session, bridge), base);
+
+  const plan = await session.planPassivePoints({ points: 3, optimizeFor: 'Evasion', weaponSet: 1 });
+  assert(plan.steps.length > 0 && plan.allocateNodes.weaponSet === 1, `plan: ${JSON.stringify(plan.allocateNodes)}`);
+  assertSameState('after plan_passive_points', await state(session, bridge), base);
+  const { nodes, weaponSet, attribute, attributes } = plan.allocateNodes as { nodes: number[]; weaponSet?: 1 | 2; attribute?: 'str'; attributes?: Array<{ node: number; attribute: 'str' }> };
+  const applied = await session.allocateNodes(nodes, [], { weaponSet, attribute, attributes });
+  assert(applied.added.every((n) => n.weaponSet === 1), `the plan's nodes are in weapon set 1: ${JSON.stringify(applied.added)}`);
+  const after = await session.getStats();
+  assert(Object.is(after.Evasion, plan.after.Evasion) || Math.abs(Number(after.Evasion) - Number(plan.after.Evasion)) < 0.01, `plan after ${plan.after.Evasion} vs applied ${after.Evasion}`);
+  await session.undoLastChange();
+  assertSameState('undo the plan', await state(session, bridge), base);
+
+  const attrPlan = await session.planPassivePoints({ points: 2, optimizeFor: 'Int', maxPathCost: 2 });
+  const chosen = (attrPlan.allocateNodes.attributes ?? []) as Array<{ node: number; attribute: string }>;
+  assert(chosen.length > 0 && chosen.every((c) => c.attribute === 'int'), `an Int plan picks Intelligence on its attribute nodes: ${JSON.stringify(attrPlan.allocateNodes)}`);
+
+  const respec = await session.planRespec(base.spec.nodeIds.filter((id) => id !== SET1[0]), true, ['Evasion']);
+  assert(respec.removed.some((n) => n.id === SET1[0]), `plan_respec removes it: ${JSON.stringify(respec.removed)}`);
+  assertSameState('after plan_respec', await state(session, bridge), base);
+  log('  ok');
+}
+
+async function test6PoE1Only(bridge: LuaBridge): Promise<void> {
+  log('Test 6: PoE1-only arguments are refused on PoE2');
+  const session = await primedSession(bridge);
+  await expectUserError('masteries', () => session.allocateNodes([], [{ node: 'Life Mastery', effect: 1 }]), /PoE1 only/);
+  await expectUserError('get_passive_tree masteries', () => session.getPassiveTree(['Life Mastery']), /PoE1 only/);
+  await expectUserError('includeMasteries', () => session.planPassivePoints({ points: 1, includeMasteries: true }), /PoE1 only/);
+  await expectUserError('bloodline on new_build', () => session.newBuild({ className: 'Ranger', secondaryAscendancy: 'Aul' }), /PoE1 only/);
+  const res = await session.probe({ variants: [{ masteries: [{ node: 1, effect: 1 }] }] });
+  assert(res.results[0].userError === true && /PoE1 only/.test(res.results[0].error ?? ''), `probe masteries: ${res.results[0].error}`);
+  log('  ok');
+}
+
+interface ToolResult {
+  content?: Array<{ type: string; text: string }>;
+  isError?: boolean;
+}
+
+async function test7Mcp(): Promise<void> {
+  log('Test 7: end to end over MCP with game: \'poe2\'');
+  const configDir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-poe2-tree-'));
+  const transport = new StdioClientTransport({
+    command: 'npx',
+    args: ['tsx', serverPath],
+    env: {
+      ...process.env,
+      POB2_PATH: env.paths.pobPath,
+      LUAJIT_PATH: env.paths.luajitPath,
+      POB_MCP_CONFIG_DIR: configDir,
+    } as Record<string, string>,
+    stderr: 'ignore',
+  });
+  const client = new Client({ name: 'pob-mcp-poe2-tree-test', version: '0.0.0' });
+  await client.connect(transport);
+  const raw = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
+    (await client.callTool({ name, arguments: args })) as ToolResult;
+  const call = async (name: string, args: Record<string, unknown> = {}): Promise<Record<string, any>> => {
+    const r = await raw(name, { game: 'poe2', ...args });
+    const text = r.content?.[0]?.text ?? '';
+    if (r.isError) throw new Error(`${name}: ${text}`);
+    return JSON.parse(text) as Record<string, any>;
+  };
+  try {
+    const tools = (await client.listTools()).tools;
+    const tagOf = (name: string) => tools.find((t) => t.name === name)?.description?.match(/^\[[^\]]+\]/)?.[0];
+    assert(tagOf('set_attribute_nodes') === '[PoE2 only]' && tagOf('allocate_nodes') === '[PoE1+PoE2]' && tagOf('swap_item') === '[PoE1+PoE2]', 'tool tags');
+
+    await call('load_build', { source: fixtureXml });
+    const tree = await call('get_passive_tree');
+    assert(tree.summary.weaponSets?.maxPoints > 0 && tree.allocatedNodes.some((n: any) => n.id === SET1[0] && n.weaponSet === 1)
+      && tree.allocatedNodes.some((n: any) => n.id === 6772 && n.attribute === 'dex'), `get_passive_tree: ${JSON.stringify(tree).slice(0, 400)}`);
+    const alloc = await call('allocate_nodes', { nodes: [NEXT_TO_SET1], weaponSet: 1 });
+    assert(alloc.status === 'allocated' && alloc.game === 'poe2' && alloc.added[0].weaponSet === 1 && alloc.points.weaponSets.set1Points === 3,
+      `allocate_nodes: ${JSON.stringify(alloc).slice(0, 400)}`);
+    const sw = await call('set_attribute_nodes', { nodes: [{ node: 6772, attribute: 'str' }] });
+    assert(sw.status === 'changed' && sw.game === 'poe2' && sw.nodes[0].previous === 'dex', `set_attribute_nodes: ${JSON.stringify(sw).slice(0, 300)}`);
+    const ev = await call('evaluate_changes', {
+      variants: [{ allocate: [ATTRIBUTE_NODE], attribute: 'int' }, { allocate: [NEXT_TO_SET2], weaponSet: 2 }, { attributes: [{ node: 24825, attribute: 'dex' }] }],
+      stats: ['Int', 'Dex', 'Life'],
+    });
+    assert(ev.results.length === 3 && ev.results.every((r: any) => r.error === undefined), `evaluate_changes: ${JSON.stringify(ev).slice(0, 400)}`);
+    assert(ev.results.find((r: any) => r.index === 0)?.delta.Int === 5, 'evaluate_changes: Int +5');
+    const best = await call('find_best_next_nodes', { optimizeFor: 'Evasion', weaponSet: 2, count: 5 });
+    assert(best.weaponSet === 2 && best.rankings.length > 0, `find_best_next_nodes: ${JSON.stringify(best).slice(0, 300)}`);
+    const sim = await call('simulate_passive_change', { allocate: [ATTRIBUTE_NODE], attribute: 'int' });
+    assert((sim.statDiff.Mana?.delta ?? 0) > 0, `simulate_passive_change: ${JSON.stringify(sim.statDiff)}`);
+    const applied = await call('apply_changes', { variant: { allocate: [ATTRIBUTE_NODE], attribute: 'dex' } });
+    assert(applied.added?.some((n: any) => n.id === ATTRIBUTE_NODE && n.attribute === 'dex'), `apply_changes: ${JSON.stringify(applied).slice(0, 300)}`);
+    await call('set_config', { options: { enemyIsBoss: 'Pinnacle' } });
+    const config = await call('get_config');
+    assert(JSON.stringify(config).includes('Pinnacle'), 'get_config on PoE2');
+    await call('set_character_level', { level: 60 });
+    await call('snapshot_and_compare', { action: 'take', label: 'poe2' });
+    const cmp = await call('snapshot_and_compare', { action: 'compare', labelA: 'poe2', labelB: 'current' });
+    assert(cmp && typeof cmp === 'object', 'snapshot_and_compare on PoE2');
+    for (let i = 0; i < 5; i++) await call('undo_last_change');
+    const back = await call('get_passive_tree');
+    assert(!back.allocatedNodes.some((n: any) => n.id === NEXT_TO_SET1) && back.allocatedNodes.some((n: any) => n.id === 6772 && n.attribute === 'dex'), 'undone over MCP');
+    const refused = await raw('allocate_nodes', { game: 'poe2', masteries: [{ node: 'Life Mastery', effect: 1 }] });
+    assert(refused.isError && /PoE1 only/.test(refused.content?.[0]?.text ?? ''), 'masteries refused over MCP');
+    const ws3 = await raw('allocate_nodes', { game: 'poe2', nodes: [NOTABLE], weaponSet: 3 });
+    assert(ws3.isError, 'weaponSet 3 refused by the schema');
+  } finally {
+    await client.close();
+    rmSync(configDir, { recursive: true, force: true });
+  }
+  log('  ok');
+}
+
+async function main(): Promise<void> {
+  // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
+  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test4ClassesAndCosts, test5Searches, test6PoE1Only]) {
+    const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
+    await bridge.start();
+    try {
+      await test(bridge);
+    } finally {
+      await bridge.shutdown();
+    }
+  }
+  await test7Mcp();
+  log('All PoE2 tree tests passed');
+}
+
+main().catch((e) => {
+  console.error('FAILED:', e instanceof Error ? (e.stack ?? e.message) : e);
+  process.exit(1);
+});

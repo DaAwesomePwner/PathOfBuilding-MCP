@@ -1,7 +1,10 @@
 /** generate_trade_search: checks the bridge cannot do and the bridge's `tradeQuery` command. */
+import type { Game } from './game.js';
+import { poe2TradeQueryCommand } from './poe2-trade.js';
 import { UserError } from './validation.js';
 import {
-  DEFAULT_STAT_WEIGHTS, ELDRITCH, ELDRITCH_SLOTS, GRAFT_SLOT_RE, JEWEL_SLOT_RE, TRADE_ID_RE, WICKERMAN_SLOTS, type TradeSearchArgs,
+  DEFAULT_STAT_WEIGHTS, ELDRITCH, ELDRITCH_SLOTS, GRAFT_SLOT_RE, JEWEL_SLOT_RE, POE1_CURRENCIES, POE1_JEWEL_TYPES, POE1_UNIQUES, TRADE_ID_RE,
+  WICKERMAN_SLOTS, type TradeSearchArgs,
 } from './trade-search-schema.js';
 
 export function validateLeague(raw: string): string {
@@ -72,12 +75,29 @@ export function visceraRankArgs(args: TradeSearchArgs): { slot: string; statWeig
   return { slot, statWeights };
 }
 
-/** True for a Wickerman slot (Viscera parts: ranked, not searched). */
-export const isWickermanSlot = (slot: string | undefined): boolean => slot !== undefined && WICKERMAN_SLOTS.has(slot);
+/** True for a Wickerman slot (Viscera parts: ranked, not searched; PoE1 only). */
+export const isWickermanSlot = (slot: string | undefined, game: Game = 'poe1'): boolean =>
+  game === 'poe1' && slot !== undefined && WICKERMAN_SLOTS.has(slot);
 
-/** Validates arguments the bridge cannot check and builds the bridge command. */
-export function tradeQueryCommand(args: TradeSearchArgs): Record<string, unknown> {
+/** PoE2-only values (the schema takes both games' option lists) refused on PoE1. */
+export function refusePoE2Options(args: { includeRunes?: boolean; jewelType?: string; unique?: string; currency?: string }): void {
+  if (args.includeRunes !== undefined) throw new UserError('includeRunes is PoE2 only (Path of Exile 1 has no runes); leave it out');
+  if (args.jewelType !== undefined && !POE1_JEWEL_TYPES.includes(args.jewelType)) {
+    throw new UserError(`jewelType "${args.jewelType}" is PoE2 only: Path of Exile 1 jewel searches take "base", "abyss" or "any"`);
+  }
+  if (args.unique !== undefined && !POE1_UNIQUES.includes(args.unique)) {
+    throw new UserError(`unique "${args.unique}" is PoE2 only: Path of Building's Path of Exile 1 trade tab searches ${POE1_UNIQUES.map((u) => `"${u}"`).join(', ')}`);
+  }
+  if (args.currency !== undefined && !POE1_CURRENCIES.includes(args.currency)) {
+    throw new UserError(`maxPrice currency "${args.currency}" is a PoE2 currency: Path of Exile 1 searches take ${POE1_CURRENCIES.join(', ')}`);
+  }
+}
+
+/** Validates arguments the bridge cannot check and builds the bridge command (PoE2: poe2-trade.ts). */
+export function tradeQueryCommand(args: TradeSearchArgs, game: Game = 'poe1'): Record<string, unknown> {
   const league = validateLeague(args.league);
+  if (game === 'poe2') return poe2TradeQueryCommand(args);
+  refusePoE2Options({ includeRunes: args.includeRunes, jewelType: args.jewelType, unique: args.unique, currency: args.maxPrice?.currency });
   if (args.unique !== undefined) checkUniqueOptions(args, args.unique);
   else if (args.slot === undefined) throw new UserError('slot is required (except for unique "Megalomaniac"); see list_valid_slots');
   const slot = args.slot ?? '';

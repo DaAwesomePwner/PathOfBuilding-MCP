@@ -27,13 +27,18 @@ import { registerItemDataTools } from './item-data.js';
 import { registerTreePlanTools } from './tree-plan.js';
 import type { ProbeMasteryChoice } from './probe.js';
 import { createPathPrompt, registerEngineTools } from './engine-tools.js';
-import { EngineManager } from './engine-manager.js';
+import { attributeArg, attributesArg, attributeSchema, registerPoE2TreeTools, weaponSetArg, weaponSetSchema } from './poe2-tree.js';
+import { CHARM_LIMIT_REFUSAL_NOTE, treeOptionsOf, type AttributeChoice, type AttributeKey } from './probe.js';
+import { EngineRegistry } from './engine-registry.js';
+import { GAMES, type Game } from './game.js';
+import { routeLoadBuild } from './build-source.js';
 import type { BuildInfo, Stats } from './lua-bridge.js';
-import { startTimer } from './timing.js';
 import { registerTradeTools } from './trade-search.js';
 import { registerStatWeights } from './stat-weights.js';
 import { createToolRegistrar } from './tool-registry.js';
 import { DEFAULT_LINK_POOL, EXHAUSTIVE_BUDGET, MAX_COMBINATIONS } from './link-search.js';
+import { POE2_MAX_LINK_SLOTS } from './poe2-skills.js';
+import { POE2_STAT_CATEGORIES, RESOURCE_STATS } from './poe2-stats.js';
 import { DEFAULT_MAX_POINTS, MAX_MAX_POINTS, MAX_SEARCH_FALLBACKS } from './tree-search.js';
 import { UserError, validateBuildSource, validateItemText, validateSlot } from './validation.js';
 
@@ -41,7 +46,7 @@ import { UserError, validateBuildSource, validateItemText, validateSlot } from '
 // Stat categories
 // ---------------------------------------------------------------------------
 
-const STAT_CATEGORIES: Record<string, string[]> = {
+const POE1_STAT_CATEGORIES: Record<string, string[]> = {
   offense: [
     'CombinedDPS', 'TotalDPS', 'CombinedAvg', 'AverageDamage', 'Speed', 'HitSpeed',
     'CritChance', 'CritMultiplier', 'HitChance', 'Accuracy',
@@ -73,23 +78,27 @@ const STAT_CATEGORIES: Record<string, string[]> = {
   movement: [
     'EffectiveMovementSpeedMod', 'MovementSpeedMod',
   ],
+  resources: RESOURCE_STATS,
 };
 
-const ALL_CATEGORIES = Object.keys(STAT_CATEGORIES);
+/** Each game's categories (the same names; PoE2's keys in poe2-stats.ts). */
+export const STAT_CATEGORIES: Record<Game, Record<string, string[]>> = { poe1: POE1_STAT_CATEGORIES, poe2: POE2_STAT_CATEGORIES };
+const CATEGORY_NAMES = ['offense', 'defense', 'sustain', 'charges', 'attributes', 'movement', 'resources'] as const;
+type StatCategory = (typeof CATEGORY_NAMES)[number];
 
 /** The union of the PoB output keys of the given categories (all categories when none are given). */
-function statKeysForCategories(categories?: string[]): string[] {
-  const cats = categories && categories.length > 0 ? categories : ALL_CATEGORIES;
+function statKeysForCategories(game: Game, categories?: string[]): string[] {
+  const cats = categories && categories.length > 0 ? categories : CATEGORY_NAMES;
   const keys = new Set<string>();
-  for (const cat of cats) for (const key of STAT_CATEGORIES[cat] ?? []) keys.add(key);
+  for (const cat of cats) for (const key of STAT_CATEGORIES[game][cat] ?? []) keys.add(key);
   return [...keys];
 }
 
-function categorizeStats(stats: Stats, categories?: string[]): Record<string, Record<string, unknown>> {
-  const cats = categories && categories.length > 0 ? categories : ALL_CATEGORIES;
+function categorizeStats(game: Game, stats: Stats, categories?: string[]): Record<string, Record<string, unknown>> {
+  const cats = categories && categories.length > 0 ? categories : CATEGORY_NAMES;
   const result: Record<string, Record<string, unknown>> = {};
   for (const cat of cats) {
-    const keys = STAT_CATEGORIES[cat];
+    const keys = STAT_CATEGORIES[game][cat];
     if (!keys) continue;
     const bucket: Record<string, unknown> = {};
     for (const key of keys) {
@@ -128,32 +137,35 @@ function keyStats(stats: Stats): Record<KeyStatKey, number> {
 // Server wiring
 // ---------------------------------------------------------------------------
 
-// The engine (LuaJIT + PoB) is resolved and booted lazily/in the background so
-// the MCP transport always comes up — even when PoB or LuaJIT cannot be found.
-const engine = new EngineManager();
+// The engines (LuaJIT + PoB, one per game) are resolved and booted lazily / in
+// the background so the MCP transport always comes up — even when PoB or LuaJIT
+// cannot be found.
+const engines = new EngineRegistry();
 
 const server = new McpServer({
   name: 'pob-mcp',
   version: '0.1.0',
 });
 
-const tools = createToolRegistrar(server, engine);
+const tools = createToolRegistrar(server, engines);
 
-registerEngineTools(tools, engine);
+registerEngineTools(tools, engines);
 registerTradeTools(tools);
 registerStatWeights(tools);
 registerEvaluateChanges(tools);
 registerItemDataTools(tools);
 registerTreePlanTools(tools);
-registerCompareBuilds(tools, engine);
-registerCommunitySamples(tools, engine);
-registerCommunityGaps(tools, engine);
+registerCompareBuilds(tools);
+// list_samples (a plain tool) reads each game's engine version from its own engine.
+registerCommunitySamples(tools, (g) => engines.get(g));
+registerCommunityGaps(tools);
 
 tools.engine<{ source: string }>(
   'load_build',
   {
     description:
-      'Load a Path of Building character build. Accepts a PoB build code (base64), a pastebin.com URL, a pobb.in URL, or raw XML. Must be called before any other tool.',
+      'Load a Path of Building character build. Accepts a PoB build code (base64), a pastebin.com URL, a pobb.in URL, or raw XML. Must be called before any other tool. ' +
+      "The game comes from the build (a Path of Exile 2 build loads into the PoE2 engine) and becomes the active game; the reply carries `game`. A `game` argument that disagrees with the build is refused.",
     inputSchema: {
       source: z
         .string()
@@ -164,22 +176,19 @@ tools.engine<{ source: string }>(
     },
   },
   async ({ source }, session) => {
-    const stop = startTimer('tool.load_build');
-    try {
-      const cleaned = validateBuildSource(source);
-      const info = await session.loadBuild(cleaned);
-      return {
-        status: 'loaded',
-        class: info.class,
-        ascendancy: info.ascendancy,
-        level: info.level,
-        mainSkill: info.mainSkill,
-        ...(info.engineRestart ? { engineRestart: info.engineRestart } : {}),
-      };
-    } finally {
-      stop();
-    }
+    // Already validated, downloaded and decoded by routeLoadBuild (before the gate).
+    const info = await session.loadBuild(source);
+    return {
+      status: 'loaded',
+      class: info.class,
+      ascendancy: info.ascendancy,
+      level: info.level,
+      mainSkill: info.mainSkill,
+      ...(info.engineRestart ? { engineRestart: info.engineRestart } : {}),
+    };
   },
+  // The timing covers the whole call: the download / decode in route, then the load.
+  { route: routeLoadBuild, timing: 'tool.load_build' },
 );
 
 tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: string; level?: number; treeVersion?: string }>(
@@ -190,7 +199,8 @@ tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: st
       'It REPLACES the loaded build exactly as load_build does: undo history and stat snapshots are cleared, and reset_build returns to this blank build. ' +
       'Build it up with allocate_nodes / plan_passive_points (passives), create_socket_group (skills), build_item + swap_item (gear) and set_config, then export_build. ' +
       'The level defaults to 1, as in PoB, and is in manual mode (pass the level you plan for, e.g. 90 for an endgame build, or change it later with set_character_level). ' +
-      'Unknown class, ascendancy, bloodline or tree names are refused without changing the loaded build, with the choices listed (names ignore case).',
+      'Unknown class, ascendancy, bloodline or tree names are refused without changing the loaded build, with the choices listed (names ignore case). ' +
+      "It runs on `game`'s engine (default: the active game), which becomes the active game; the reply carries `game`.",
     inputSchema: {
       className: z.string().min(1).max(30).optional().describe('Class, e.g. "Witch" (may be left out when an ascendancy is given).'),
       ascendancy: z.string().min(1).max(60).optional().describe('Ascendancy, e.g. "Elementalist" (default none).'),
@@ -224,17 +234,18 @@ tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: st
 );
 
 tools.engine<{
-  categories?: Array<'offense' | 'defense' | 'sustain' | 'charges' | 'attributes' | 'movement'>;
+  categories?: StatCategory[];
   stats?: string[];
 }>(
   'get_stats',
   {
     description:
-      'Get calculated stats for the currently loaded build, organized by category. Categories: offense, defense, sustain, charges, attributes, movement. Returns only non-zero stats. ' +
+      'Get calculated stats for the currently loaded build, organized by category. Categories: offense, defense, sustain, charges, attributes, movement, resources (unreserved Life / Mana, Spirit, Rage). Returns only non-zero stats. ' +
+      "Each game has its own keys per category (Path of Exile 2: deflection, evade chances, stun / ailment thresholds, per-type maximum hits, missing resistance to the cap, Spirit; no spell suppression or dodge). " +
       'Pass `stats` instead to read exactly those Path of Building output keys (any key PoB calculates, e.g. ["CombinedDPS","Life","CritChance"]): the result is then `{ stats: { key: value } }` with null for a key PoB does not have, and `categories` is ignored.',
     inputSchema: {
       categories: z
-        .array(z.enum(['offense', 'defense', 'sustain', 'charges', 'attributes', 'movement']))
+        .array(z.enum(CATEGORY_NAMES))
         .optional()
         .describe('Optional category filter. Omit for all categories.'),
       stats: z
@@ -245,15 +256,15 @@ tools.engine<{
         .describe('Exact PoB output stat keys to return (unknown keys come back as null).'),
     },
   },
-  async ({ categories, stats: keys }, session) => {
+  async ({ categories, stats: keys }, session, { game }) => {
     if (keys) {
       const { base } = await session.probe({ stats: [...new Set(keys)], variants: [] });
       return { stats: base };
     }
     // The bridge's default stat list covers only a few keys; read every key of the
     // requested categories through the probe's base read (no recalc, build untouched).
-    const { base } = await session.probe({ stats: statKeysForCategories(categories), variants: [] });
-    return categorizeStats(base as Stats, categories);
+    const { base } = await session.probe({ stats: statKeysForCategories(game, categories), variants: [] });
+    return categorizeStats(game, base as Stats, categories);
   },
 );
 
@@ -261,7 +272,8 @@ tools.engine<{ skillIndex?: number }>(
   'get_skill_breakdown',
   {
     description:
-      'Get detailed breakdown of a skill group: active gem, support gems (with levels and qualities), and DPS stats when it is the main skill group.',
+      'Get detailed breakdown of a skill group: active gem, support gems (with levels and qualities), and DPS stats when it is the main skill group. ' +
+      'Path of Exile 2: gems also carry `family` / `familyIds` (support family), `isLineage`, `superseded` (a later support of the same family in the group replaces it), `corrupted` / `corruptLevel`, an active gem its `statSets` and chosen `statSet` and `spiritReservation`; the stats add Spirit, SpiritReserved and SpiritUnreserved (PoE1-only stats are left out).',
     inputSchema: {
       skillIndex: z
         .number()
@@ -307,6 +319,7 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
   {
     description:
       'List all currently equipped items by slot, including rarity, base type, mods (implicit/explicit/crafted/fractured/enchant), quality, item level, and sockets. Flask slots carry `active` (an inactive one also a note: PoB does not apply that flask or tincture; set_flask_active turns it on). ' +
+      'Path of Exile 2: charm slots (Charm 1-3) carry `active` too, and a note when more charms are active than the build has charm slots (PoB then counts only some of them, in no defined order); each row has a `kind` (gear, flask, charm, gearJewelSocket, treeJewel, treeCharmSocket), and items list their `runeSockets` / `runes` (rune or soul core per socket, "None" when empty), `jewelSockets`, `charmSlots`, `spirit` and sanctified / twiceCorrupted / desecrated when set; jewels in gear jewel sockets ("<slot> Jewel Socket N") carry `parentSlot`. ' +
       'An item in a slot Path of Building hides on this passive tree (Wickerman Head/Body/Arm/Leg off 3.30, Graft 1/2 off 3.27) is listed with hidden: true and a note: PoB still counts a hidden Wickerman item in its calculations but ignores a hidden graft; unequip_item removes either. ' +
       'Abyss jewels in abyssal sockets carry the `parentSlot` of the item that has the socket; a jewel in an unallocated passive-tree socket is listed with `allocated: false` and a note (PoB ignores it). ' +
       'By default each mod is `{ line }` plus only its true flags (e.g. `crafted: true`), false item flags are left out and the item text is not included; ' +
@@ -327,9 +340,12 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
 // Phase 3 tools: item swap / compare
 // ---------------------------------------------------------------------------
 
-function summarizeStatDiff(result: StatDiffResult): unknown {
+function summarizeStatDiff(result: StatDiffResult, game: Game = 'poe1'): unknown {
   const summary: Record<string, Record<string, { before: unknown; after: unknown; delta: number }>> = {};
-  for (const [cat, keys] of Object.entries(STAT_CATEGORIES)) {
+  // The game's categories. PoE1 keeps its categories as before resources was added (every PoE1
+  // diff summary keeps its shape); PoE2 uses its own, resources (Spirit) included.
+  for (const [cat, keys] of Object.entries(STAT_CATEGORIES[game])) {
+    if (game === 'poe1' && cat === 'resources') continue;
     const bucket: Record<string, { before: unknown; after: unknown; delta: number }> = {};
     for (const key of keys) {
       const d = result.diff[key];
@@ -373,7 +389,9 @@ tools.engine<Record<string, never>>(
   {
     description:
       'List all currently valid equipment slot names along with whether each slot is occupied. Slots Path of Building hides on this passive tree are left out: the Wickerman slots (Head, Body, Arm, Leg) appear only on 3.30 trees, Graft 1/2 only on 3.27 trees. ' +
-      'Flask slots carry `active` (Path of Building applies a flask or tincture only while its slot is active; set_flask_active changes it). Abyssal sockets ("<slot> Abyssal Socket N") are listed only where the item in their `parentSlot` has them. Every passive-tree jewel socket ("Jewel <nodeId>") is listed with `allocated`: a jewel in an unallocated socket counts for nothing (allocate it with allocate_nodes). A socket a cluster jewel adds that is not on the tree yet also has `requiresClusterIn` (the socket where a cluster jewel with jewel sockets must go first).',
+      'Flask slots carry `active` (Path of Building applies a flask or tincture only while its slot is active; set_flask_active changes it). Abyssal sockets ("<slot> Abyssal Socket N") are listed only where the item in their `parentSlot` has them. ' +
+      'Path of Exile 2: Flask 1 takes Life flasks and Flask 2 Mana flasks; charm slots (Charm 1-3) carry `active` like flask slots; Arm / Leg slots take Transcendent limbs; gear jewel sockets ("<slot> Jewel Socket N", with `parentSlot`) are listed only where the item in that slot has N jewel sockets; every row has a `kind`, and Ring 3 (and its sockets) a note while Path of Building hides it. ' +
+      'Every passive-tree jewel socket ("Jewel <nodeId>") is listed with `allocated`: a jewel in an unallocated socket counts for nothing (allocate it with allocate_nodes). A socket a cluster jewel adds that is not on the tree yet also has `requiresClusterIn` (the socket where a cluster jewel with jewel sockets must go first).',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -402,7 +420,7 @@ tools.engine<{ slot: string; itemText: string }>(
   'swap_item',
   {
     description:
-      'Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so.',
+      'Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so. Path of Exile 2: the same holds for a charm in an inactive charm slot, and the `note` also says when more charms are active than the build has charm slots; item text may start with an `Item Class:` line and carry PoE2 lines (`Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:`, `Spirit:`).',
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot name.'),
       itemText: z
@@ -415,7 +433,7 @@ tools.engine<{ slot: string; itemText: string }>(
     validateSlot(slot);
     validateItemText(itemText);
     const result = await session.swapItemWithDiff(slot, itemText);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
@@ -431,7 +449,7 @@ tools.engine<{ slot: string }>(
   async ({ slot }, session) => {
     validateSlot(slot);
     const result = await session.unequipItemWithDiff(slot);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
@@ -439,7 +457,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`.",
+      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would count only some of them, in no defined order, so the numbers could not be reproduced).",
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z
@@ -450,7 +468,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
       activate: z
         .boolean()
         .optional()
-        .describe('Flask slots only: evaluate the candidates with the slot active (needed when it is inactive; set_flask_active commits it).'),
+        .describe('Flask slots (and charm slots on Path of Exile 2) only: evaluate the candidates with the slot active (needed when it is inactive; set_flask_active commits it).'),
     },
   },
   async ({ slot, items, activate }, session) => {
@@ -467,7 +485,7 @@ tools.engine<Record<string, never>>(
   'undo_last_change',
   {
     description:
-      'Undo the most recent build mutation (swap_item, unequip_item, set_config, allocate_nodes, deallocate_nodes, apply_changes, create_socket_group, delete_socket_group, set_main_skill, set_character_level, set_ascendancy, set_flask_active or convert_tree_to_latest). Returns the stats after undo.',
+      'Undo the most recent build mutation (swap_item, unequip_item, set_config, allocate_nodes, deallocate_nodes, apply_changes, create_socket_group, delete_socket_group, set_main_skill, set_character_level, set_ascendancy, set_flask_active, set_attribute_nodes or convert_tree_to_latest). Returns the stats after undo.',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -493,6 +511,8 @@ function compactTree(tree: PassiveTreeInfo): unknown {
       type: n.type,
       ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
       ...(n.isMastery || n.type === 'Mastery' ? { effect: n.effect, stats: n.stats ?? [] } : {}),
+      ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
+      ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
     })),
     ...(tree.masteryOptions ? { masteryOptions: tree.masteryOptions } : {}),
   };
@@ -503,6 +523,7 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
   {
     description:
       'Return the passive tree state: point counts and class info (`summary`), active keystones and allocated notables with their stats, and every allocated node (`allocatedNodes`: id, name, type; allocated masteries also carry `effect`, the chosen effect id, and `stats`, its text). ' +
+      'PoE2: `summary.weaponSets` gives the points spent in weapon set 1 / 2 and their budget (`maxPoints` each), each weapon-set node carries `weaponSet` (1 / 2), and each attribute node its `attribute` ("str" / "dex" / "int"). ' +
       '`detail: "full"` returns every allocated node with all its fields and stats. ' +
       '`masteries` (node ids or mastery names, e.g. "Life Mastery") adds `masteryOptions`: per mastery node its id, name, `allocated`, the chosen `effect`, `points` (path cost when unallocated) or `reachable: false`, and `options` [{effect, stats, takenBy?}] (takenBy: another mastery that has that effect chosen; each effect can be chosen once). ' +
       `A name lists every mastery of that name (allocated ones first, then the cheapest; at most 12, then {name, more}). Choose effects with allocate_nodes / evaluate_changes / apply_changes \`masteries\`.`,
@@ -513,7 +534,7 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
         .min(1)
         .max(20)
         .optional()
-        .describe('Mastery node ids or names whose effect options to list.'),
+        .describe('[PoE1 only] Mastery node ids or names whose effect options to list.'),
     },
   },
   async ({ detail, masteries }, session) => {
@@ -526,7 +547,9 @@ tools.engine<Record<string, never>>(
   'convert_tree_to_latest',
   {
     description:
-      "Convert the build's active passive tree to Path of Building's latest tree version (keeping a ruthless/alternate tree sub-type, like PoB's own convert button), so node advice targets the current league. PERMANENTLY mutates the build (use undo_last_change to revert). Reports the old/new tree version, allocated node and point counts, `lostNodes` (allocated before, not after), `changedNodes` (still allocated but renamed on the new tree), `droppedMasteries` (selections the new tree no longer offers on that node), `droppedTattoos` (tattoos the new tree lacks) and key stat deltas. Each list is capped at 50 with a total count and an omitted count. A build already on the latest tree is left unchanged.",
+      "Convert the build's active passive tree to Path of Building's latest tree version (keeping a ruthless/alternate tree sub-type, like PoB's own convert button), so node advice targets the current league. PERMANENTLY mutates the build (use undo_last_change to revert). Reports the old/new tree version, allocated node and point counts, `lostNodes` (allocated before, not after), `changedNodes` (still allocated but renamed on the new tree), `droppedMasteries` (selections the new tree no longer offers on that node), `droppedTattoos` (PoE1: tattoos the new tree lacks) and key stat deltas. " +
+      'PoE2 reports `droppedAttributeChoiceCount` / `droppedAttributeChoices` / `droppedAttributeChoicesOmitted` (attribute node choices the new tree lacks) instead of the tattoo fields, and `classChanged` / `ascendancyChanged` when the new tree has no such class or ascendancy. ' +
+      'Each list is capped at 50 with a total count and an omitted count. A build already on the latest tree is left unchanged.',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -548,11 +571,18 @@ tools.engine<Record<string, never>>(
   },
 );
 
-tools.engine<{ allocate?: Array<string | number>; deallocate?: Array<string | number> }>(
+tools.engine<{
+  allocate?: Array<string | number>;
+  deallocate?: Array<string | number>;
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+  attributes?: AttributeChoice[];
+}>(
   'simulate_passive_change',
   {
     description:
-      "Temporarily allocate or deallocate passive nodes and return the stat diff. Allocating a node also allocates its path from the allocated tree; deallocating a node also removes the nodes that depend on it. Validates that the resulting tree is connected. A request that allocates exactly one node (and deallocates none) on a connected tree is evaluated through Path of Building's own calculator without changing the build; every other request is applied, recalculated and the tree restored exactly. The whole request is checked first and refused with an error (nothing changes) if any node is unknown, cannot be allocated because no path from the allocated tree reaches it (e.g. another class's ascendancy), is a second option of the same choice node, or, for deallocation, is not allocated or is a class start. A node name resolves among the nodes the change can apply to (unallocated ones to allocate, allocated ones to deallocate); a name several of them share (e.g. \"Strength\") is refused with the candidate ids, so pass ids for those. At most 50 nodes in each list.",
+      "Temporarily allocate or deallocate passive nodes and return the stat diff. Allocating a node also allocates its path from the allocated tree; deallocating a node also removes the nodes that depend on it. Validates that the resulting tree is connected. A request that allocates exactly one node (and deallocates none) on a connected tree is evaluated through Path of Building's own calculator without changing the build; every other request is applied, recalculated and the tree restored exactly. The whole request is checked first and refused with an error (nothing changes) if any node is unknown, cannot be allocated because no path from the allocated tree reaches it (e.g. another class's ascendancy), is a second option of the same choice node, or, for deallocation, is not allocated or is a class start. A node name resolves among the nodes the change can apply to (unallocated ones to allocate, allocated ones to deallocate); a name several of them share (e.g. \"Strength\") is refused with the candidate ids, so pass ids for those. At most 50 nodes in each list." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       allocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
@@ -564,10 +594,13 @@ tools.engine<{ allocate?: Array<string | number>; deallocate?: Array<string | nu
         .max(50)
         .optional()
         .describe('Node names or numeric node IDs to deallocate.'),
+      weaponSet: weaponSetArg.optional(),
+      attribute: attributeArg.optional(),
+      attributes: attributesArg(true).optional(),
     },
   },
-  async ({ allocate, deallocate }, session) => {
-    const result = await session.simulatePassiveChange(allocate ?? [], deallocate ?? []);
+  async ({ allocate, deallocate, ...treeOpts }, session) => {
+    const result = await session.simulatePassiveChange(allocate ?? [], deallocate ?? [], treeOptionsOf(treeOpts));
     return {
       valid: result.valid,
       validationErrors: result.validationErrors,
@@ -590,8 +623,15 @@ function pointCounts(nodes: TreeEditNode[]): { points: number; ascendancyPoints:
   };
 }
 
-function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocated'): unknown {
-  const node = (n: TreeEditNode) => ({ id: n.id, name: n.name, type: n.type, ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}) });
+function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocated', game: Game): unknown {
+  const node = (n: TreeEditNode) => ({
+    id: n.id,
+    name: n.name,
+    type: n.type,
+    ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
+    ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
+    ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+  });
   const s = result.summary;
   const changed = verb === 'allocated' ? result.added : result.removed;
   const cost = pointCounts(changed);
@@ -603,6 +643,8 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
     ...(verb === 'allocated' ? { added: result.added.map(node) } : {}),
     ...(result.removed.length > 0 ? { removed: result.removed.map(node) } : {}),
     ...(result.masteries && result.masteries.length > 0 ? { masteries: result.masteries } : {}),
+    ...(result.weaponSetChanged ? { weaponSetChanged: result.weaponSetChanged } : {}),
+    ...(result.attributeChanged ? { attributeChanged: result.attributeChanged } : {}),
     ...(verb === 'allocated'
       ? { pointsUsed: cost.points, ascendancyPointsUsed: cost.ascendancyPoints }
       : { pointsRefunded: cost.points, ascendancyPointsRefunded: cost.ascendancyPoints }),
@@ -612,30 +654,42 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
       remaining: s.maxNormalPoints - s.totalPoints,
       ascendancyUsed: s.ascendancyPoints,
       ascendancyMax: s.maxAscendancyPoints,
+      ...(s.weaponSets ? { weaponSets: s.weaponSets } : {}),
     },
-    ...(summarizeStatDiff(result) as object),
+    ...(summarizeStatDiff(result, game) as object),
     undo: 'Call undo_last_change to revert this change.',
   };
 }
 
-tools.engine<{ nodes?: Array<string | number>; masteries?: ProbeMasteryChoice[] }>(
+tools.engine<{
+  nodes?: Array<string | number>;
+  masteries?: ProbeMasteryChoice[];
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+  attributes?: AttributeChoice[];
+}>(
   'allocate_nodes',
   {
     description:
       "Allocate passive nodes in the build, each together with its shortest path from the allocated tree (as clicking it in PoB, simulate_passive_change and find_best_next_nodes do), and return the nodes added, the points used, the tree's point totals and the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes the change). " +
       '`masteries` [{node, effect}] allocates masteries (with their path, after `nodes`) with the chosen effect, or switches an allocated mastery to another effect (to clear a mastery, deallocate it with deallocate_nodes); get_passive_tree `masteries` lists the effect ids. ' +
       'The whole request is checked first and refused with an error (nothing changes) if any node is unknown, already allocated, a mastery listed in `nodes`, listed twice, cannot be allocated because no path from the allocated tree reaches it, or is a second option of the same choice node, or a mastery effect is not offered by that mastery or already chosen on another one. ' +
-      'A node name resolves among the unallocated nodes a path reaches; a name several of them share (e.g. "Strength") is refused with the candidate ids, so pass ids for those (a mastery name, e.g. "Life Mastery", picks the allocated mastery that has the effect, else the only allocated one of that name, else the only reachable one; pass an id to allocate a second one); masteries that already have their effect alone return `status: "unchanged"` and push nothing. `removed` lists any node the change deallocated (another option of a choice node); `masteries` the masteries given an effect (with `previousEffect` when switched). At most 50 nodes and 20 masteries.',
+      'A node name resolves among the unallocated nodes a path reaches; a name several of them share (e.g. "Strength") is refused with the candidate ids, so pass ids for those (a mastery name, e.g. "Life Mastery", picks the allocated mastery that has the effect, else the only allocated one of that name, else the only reachable one; pass an id to allocate a second one); masteries that already have their effect alone return `status: "unchanged"` and push nothing. `removed` lists any node the change deallocated (another option of a choice node); `masteries` the masteries given an effect (with `previousEffect` when switched). At most 50 nodes and 20 masteries. ' +
+      'PoE2: `weaponSet` allocates in weapon set 1 or 2 and `attribute` / `attributes` choose the attribute nodes\' attributes; nodes carry `weaponSet` / `attribute`, `points.weaponSets` the weapon-set totals, and `weaponSetChanged` lists allocated weapon-set nodes a main-tree path through them moved to the main tree (as in Path of Building), `attributeChanged` allocated attribute nodes the allocation switched.',
     inputSchema: {
       nodes: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
         .describe('Node names (e.g. "Resolute Technique") or numeric node IDs to allocate.'),
-      masteries: masteriesSchema.optional(),
+      masteries: masteriesSchema.optional().describe(`[PoE1 only] ${masteriesSchema.description ?? ''}`),
+      weaponSet: weaponSetArg.optional(),
+      attribute: attributeArg.optional(),
+      attributes: attributesArg(false).optional(),
     },
   },
-  async ({ nodes, masteries }, session) => treeEditResponse(await session.allocateNodes(nodes ?? [], masteries ?? []), 'allocated'),
+  async ({ nodes, masteries, ...treeOpts }, session) =>
+    treeEditResponse(await session.allocateNodes(nodes ?? [], masteries ?? [], treeOptionsOf(treeOpts)), 'allocated', session.game),
 );
 
 tools.engine<{ nodes: Array<string | number> }>(
@@ -648,10 +702,11 @@ tools.engine<{ nodes: Array<string | number> }>(
       nodes: nodeRefsSchema.describe('Node names or numeric node IDs to deallocate.'),
     },
   },
-  async ({ nodes }, session) => treeEditResponse(await session.deallocateNodes(nodes), 'deallocated'),
+  async ({ nodes }, session) => treeEditResponse(await session.deallocateNodes(nodes), 'deallocated', session.game),
 );
 
 registerBuildEditTools(tools, summarizeStatDiff);
+registerPoE2TreeTools(tools, summarizeStatDiff);
 
 const rankBySchema = z.enum(['perPoint', 'total']);
 
@@ -661,11 +716,14 @@ tools.engine<{
   includeJewelSockets?: boolean;
   maxPoints?: number;
   rankBy?: 'perPoint' | 'total';
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
 }>(
   'find_best_next_nodes',
   {
     description:
-      "Rank unallocated passive nodes by how much allocating each one (together with its cheapest path from the allocated tree, as clicking it in PoB does) improves the chosen stat. Every node whose path costs at most `maxPoints` points is evaluated through Path of Building's own calculator (a few seconds; the build never changes); ascendancy nodes, masteries and class starts are skipped, jewel sockets unless `includeJewelSockets`. Each ranking gives `pointsCost`, `delta` (total change of the stat), `deltaPerPoint`, the `path` (node ids and names, tree side first, the node last) and `tradeoffs` (losses in the other kind of stat). `rankBy: \"perPoint\"` (default) ranks by delta per point, `\"total\"` by delta. Nodes that need a full recalculation (cluster jewel nodes, jewel sockets holding a jewel, skill-granting nodes) are capped at the " + MAX_SEARCH_FALLBACKS + " with the fewest points per call; any others are not ranked and are listed in `skipped` (with their points and the reason).",
+      "Rank unallocated passive nodes by how much allocating each one (together with its cheapest path from the allocated tree, as clicking it in PoB does) improves the chosen stat. Every node whose path costs at most `maxPoints` points is evaluated through Path of Building's own calculator (a few seconds; the build never changes); ascendancy nodes, masteries and class starts are skipped, jewel sockets unless `includeJewelSockets`. Each ranking gives `pointsCost`, `delta` (total change of the stat), `deltaPerPoint`, the `path` (node ids and names, tree side first, the node last) and `tradeoffs` (losses in the other kind of stat). `rankBy: \"perPoint\"` (default) ranks by delta per point, `\"total\"` by delta. Nodes that need a full recalculation (cluster jewel nodes, jewel sockets holding a jewel, skill-granting nodes) are capped at the " + MAX_SEARCH_FALLBACKS + " with the fewest points per call; any others are not ranked and are listed in `skipped` (with their points and the reason)." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Top-N to return (default 10).'),
       optimizeFor: z
@@ -684,9 +742,15 @@ tools.engine<{
         .optional()
         .describe(`Largest path cost in passive points to consider (default ${DEFAULT_MAX_POINTS}, max ${MAX_MAX_POINTS}); 1 = only nodes next to the allocated tree.`),
       rankBy: rankBySchema.optional().describe('"perPoint" (default): gain per point spent; "total": total gain.'),
+      weaponSet: weaponSetSchema
+        .optional()
+        .describe('[PoE2 only] Rank nodes allocated in weapon set 1 or 2 (paths through the main tree and that set; keystones and jewel sockets are not candidates there). Omitted: the main tree.'),
+      attribute: attributeSchema
+        .optional()
+        .describe('[PoE2 only] The attribute ("str" / "dex" / "int") the attribute nodes of every path get. Omitted: path attribute nodes get Path of Building\'s default (Strength), and an attribute node itself is tried as each attribute and ranked by the best (its ranking names it in `attribute`).'),
     },
   },
-  async ({ count, optimizeFor, includeJewelSockets, maxPoints, rankBy }, session) => {
+  async ({ count, optimizeFor, includeJewelSockets, maxPoints, rankBy, weaponSet, attribute }, session) => {
     const target = optimizeFor ?? 'CombinedDPS';
     const result = await session.findBestNextNodes(
       count ?? 10,
@@ -694,11 +758,13 @@ tools.engine<{
       includeJewelSockets ?? false,
       maxPoints ?? DEFAULT_MAX_POINTS,
       rankBy ?? 'perPoint',
+      { ...(weaponSet !== undefined ? { weaponSet } : {}), ...(attribute !== undefined ? { attribute } : {}) },
     );
     return {
       optimizeFor: target,
       maxPoints: maxPoints ?? DEFAULT_MAX_POINTS,
       rankBy: rankBy ?? 'perPoint',
+      ...(weaponSet !== undefined ? { weaponSet } : {}),
       evaluated: result.evaluated,
       count: result.rankings.length,
       rankings: result.rankings,
@@ -711,7 +777,8 @@ tools.engine<{ count?: number; optimizeFor?: string; rankBy?: 'perPoint' | 'tota
   'find_worst_allocated_nodes',
   {
     description:
-      "Find the least valuable allocated passive nodes: each allocated node (normal, notable, keystone, or empty jewel socket; not ascendancy nodes, masteries or class starts) is removed together with every node that depends on it (as deallocating it in PoB does) and evaluated through Path of Building's own calculator (a few seconds; the build never changes). Each ranking gives `lossIfRemoved` (drop of the stat), `pointsRefunded`, `lossPerPoint`, and `removedNodes` (ids and names, the node first; at most 25 listed, `removedNodeCount` has the total). `rankBy: \"perPoint\"` (default) lists the lowest loss per refunded point first, `\"total\"` the lowest total loss. Jewel sockets holding a jewel are never candidates themselves. Nodes whose removal needs a full recalculation (cluster jewel nodes, skill-granting nodes, and nodes whose dependents include a jewel socket holding a jewel) are evaluated after the others and capped at " + MAX_SEARCH_FALLBACKS + " per call, picked by a heuristic: alternately the lowest `minLossEstimate` per refunded point (in total for `rankBy: \"total\"`; the largest loss among the evaluated nodes their removal also removes, an estimate, not a bound) and, for nodes with no evaluated dependent (no estimate), the largest refund. Any others are not ranked and are listed in `skipped` with their points, estimate (when there is one) and reason, so a skipped node can still be among the least valuable.",
+      "Find the least valuable allocated passive nodes: each allocated node (normal, notable, keystone, or empty jewel socket; not ascendancy nodes, masteries or class starts) is removed together with every node that depends on it (as deallocating it in PoB does) and evaluated through Path of Building's own calculator (a few seconds; the build never changes). Each ranking gives `lossIfRemoved` (drop of the stat), `pointsRefunded`, `lossPerPoint`, and `removedNodes` (ids and names, the node first; at most 25 listed, `removedNodeCount` has the total). `rankBy: \"perPoint\"` (default) lists the lowest loss per refunded point first, `\"total\"` the lowest total loss. Jewel sockets holding a jewel are never candidates themselves. Nodes whose removal needs a full recalculation (cluster jewel nodes, skill-granting nodes, and nodes whose dependents include a jewel socket holding a jewel) are evaluated after the others and capped at " + MAX_SEARCH_FALLBACKS + " per call, picked by a heuristic: alternately the lowest `minLossEstimate` per refunded point (in total for `rankBy: \"total\"`; the largest loss among the evaluated nodes their removal also removes, an estimate, not a bound) and, for nodes with no evaluated dependent (no estimate), the largest refund. Any others are not ranked and are listed in `skipped` with their points, estimate (when there is one) and reason, so a skipped node can still be among the least valuable." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Top-N to return (default 10).'),
       optimizeFor: z
@@ -739,7 +806,8 @@ tools.engine<{ keystone: string }>(
   'evaluate_keystone',
   {
     description:
-      "Toggle a keystone (add it with its path from the allocated tree if not allocated; remove it with the nodes depending on it if allocated) and return the full stat diff, evaluated through Path of Building's own calculator without changing the build. A keystone no path reaches is an error.",
+      "Toggle a keystone (add it with its path from the allocated tree if not allocated; remove it with the nodes depending on it if allocated) and return the full stat diff, evaluated through Path of Building's own calculator without changing the build. A keystone no path reaches is an error." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       keystone: z
         .string()
@@ -764,9 +832,12 @@ tools.engine<{ keystone: string }>(
 // Phase 5 tools: skill gems
 // ---------------------------------------------------------------------------
 
-/** A gem with its index, name, level and quality, plus disabled / count / error only when they apply. */
+/** PoE2 gem fields list_skill_groups keeps in its summary (lua/poe2/skills.lua; absent on PoE1). */
+const POE2_GEM_SUMMARY_FIELDS = ['family', 'isLineage', 'superseded', 'corrupted', 'corruptLevel', 'statSets', 'statSet', 'spiritReservation'] as const;
+
+/** A gem with its index, name, level and quality, plus disabled / count / error (and the PoE2 fields) only when they apply. */
 function compactGem(gem: SkillGemInstance): Record<string, unknown> {
-  return {
+  const out: Record<string, unknown> = {
     index: gem.index,
     name: gem.name,
     level: gem.level,
@@ -775,6 +846,10 @@ function compactGem(gem: SkillGemInstance): Record<string, unknown> {
     ...(gem.count !== undefined && gem.count !== 1 ? { count: gem.count } : {}),
     ...(gem.errMsg ? { errMsg: gem.errMsg } : {}),
   };
+  for (const key of POE2_GEM_SUMMARY_FIELDS) {
+    if (gem[key] !== undefined) out[key] = gem[key];
+  }
+  return out;
 }
 
 tools.engine<{ detail?: 'summary' | 'full' }>(
@@ -783,13 +858,14 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
     description:
       'List every socket group (skill setup) with active gems, support gems, slot, label, and which group is the main skill. ' +
       'Each gem has its `index` in the group (the 1-based index swap_gem and evaluate_changes take), name, level and quality, plus `enabled: false` / `count` / `errMsg` only when they apply; ' +
-      '`detail: "full"` returns every gem field (gem and skill ids, color, isSupport).',
+      '`detail: "full"` returns every gem field (gem and skill ids, color, isSupport). ' +
+      'Path of Exile 2: gems also carry `family` (support family), `isLineage`, `superseded` (a later support of the same family in the group replaces it: Path of Building applies one per family), `corrupted` / `corruptLevel`, an active gem with several stat sets its `statSets` labels and chosen `statSet` (set_main_skill `statSet` changes it), and `spiritReservation`; `warnings` lists what Path of Building warns about (a lineage support socketed more than once in the build, more skill groups than skill slots).',
     inputSchema: {
       detail: detailSchema.optional().describe('"summary" (default) or "full" (every gem field).'),
     },
   },
   async ({ detail }, session) => {
-    const groups = await session.listSkillGroups();
+    const { groups, warnings } = await session.listSkillGroupsReport();
     const gems = (list: SkillGemInstance[]) => (detail === 'full' ? list : list.map(compactGem));
     const formatted = groups.map((g) => ({
       index: g.index,
@@ -800,7 +876,7 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
       activeGems: gems(g.gems.filter((gem) => !gem.isSupport)),
       supportGems: gems(g.gems.filter((gem) => gem.isSupport)),
     }));
-    return { count: formatted.length, groups: formatted };
+    return { count: formatted.length, groups: formatted, ...(warnings ? { warnings } : {}) };
   },
 );
 
@@ -808,7 +884,8 @@ tools.engine<{ name: string }>(
   'lookup_gem',
   {
     description:
-      'Look up gem metadata by name (active or support). Returns tags, color, requirements, max level, and whether it is a support / vaal / awakened gem.',
+      'Look up gem metadata by name (active or support). Returns tags, color, requirements, max level, and whether it is a support / vaal / awakened gem. ' +
+      "Path of Exile 2 (no vaal / awakened flags): `gemType`, `family` / `familyIds` (a support's family: Path of Building applies one support of a family per group, the later one), `tier` (a support's tier from its name, e.g. Pierce II = 2), `gemTier`, `weaponRequirements`, `isLineage`, `isMeta`, `maxLevel` (levels Path of Building has; supports have one), an active gem's `statSets` labels and `spiritReservation`.",
     inputSchema: {
       name: z.string().min(1).describe('Gem name. Fuzzy abbreviations supported (e.g. "Mlts" → Multistrike).'),
     },
@@ -818,21 +895,23 @@ tools.engine<{ name: string }>(
   },
 );
 
-tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean }>(
+tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean; activeSkill?: string }>(
   'list_available_supports',
   {
     description:
-      'List all support gems known to PoB. Optionally filter by tag overlap with an active skill (coarse — does not replicate full PoB CanSupport logic).',
+      'List all support gems known to PoB. Optionally filter by tag overlap with an active skill (coarse — does not replicate full PoB CanSupport logic), or with `activeSkill` to the supports Path of Building\'s own compatibility check lets support that skill (what find_optimal_links searches). ' +
+      'Path of Exile 2: each support carries `family` / `familyIds`, `tier` and `isLineage` (see lookup_gem); there are no Awakened gems, so `includeAwakened: true` is refused.',
     inputSchema: {
       activeSkillTags: z
         .array(z.string().min(1))
         .optional()
         .describe('Tags to require on the support (e.g. ["spell","cold"]). Support must share at least one tag.'),
-      includeAwakened: z.boolean().optional().describe('Include Awakened variants (default false).'),
+      includeAwakened: z.boolean().optional().describe('[PoE1 only] Include Awakened variants (default false).'),
+      activeSkill: z.string().min(1).optional().describe('Active skill gem name: only supports PoB lets support it.'),
     },
   },
-  async ({ activeSkillTags, includeAwakened }, session) => {
-    const supports = await session.getAvailableSupports(activeSkillTags, includeAwakened ?? false);
+  async ({ activeSkillTags, includeAwakened, activeSkill }, session) => {
+    const supports = await session.getAvailableSupports(activeSkillTags, includeAwakened ?? false, activeSkill);
     return { count: supports.length, supports };
   },
 );
@@ -841,7 +920,8 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; newGemName: string; le
   'swap_gem',
   {
     description:
-      "Swap a single gem in a skill group (as PoB does: the new gem keeps the old one's level and quality unless given) and return the stat diff, evaluated through Path of Building's own calculator in milliseconds; the build never changes and nothing is pushed to undo. An unknown gem or bad index is an error.",
+      "Swap a single gem in a skill group (as PoB does: the new gem keeps the old one's level, quality and corruption unless given) and return the stat diff, evaluated through Path of Building's own calculator in milliseconds; the build never changes and nothing is pushed to undo. An unknown gem or bad index is an error. " +
+      "Path of Exile 2: a kept level the new gem does not have (e.g. a level 20 skill gem replaced by a support, which has one level) becomes the new gem's natural maximum, reported as `levelChanged` {from, to}; a level given that the gem lacks is refused. A support of the same family as another support in the group is reported in `supersedes` (earlier ones it replaces) or `supersededBy` (later ones that replace it: it then does nothing), with a `note`.",
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based index from list_skill_groups.'),
       gemIndex: z.number().int().positive().describe('1-based index of the gem within the group.'),
@@ -852,7 +932,12 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; newGemName: string; le
   },
   async ({ skillGroupIndex, gemIndex, newGemName, level, quality }, session) => {
     const result = await session.swapGemWithDiff(skillGroupIndex, gemIndex, newGemName, level, quality);
-    return summarizeStatDiff(result);
+    return {
+      ...(summarizeStatDiff(result, session.game) as object),
+      ...(result.levelChanged ? { levelChanged: result.levelChanged } : {}),
+      ...(result.supersedes ? { supersedes: result.supersedes } : {}),
+      ...(result.supersededBy ? { supersededBy: result.supersededBy } : {}),
+    };
   },
 );
 
@@ -860,7 +945,9 @@ tools.engine<{ skillGroupIndex: number; candidates: string[] }>(
   'compare_supports',
   {
     description:
-      "Identify the weakest enabled support in a skill group (the smallest CombinedDPS loss when removed) and rank candidate replacements (each at level 20 / quality 20 in its place) by resulting DPS, evaluated through Path of Building's own calculator in milliseconds; the build never changes. A candidate PoB refuses (e.g. an unknown gem name) is listed with its `error` and null `dps` / `dpsDelta`, after the others.",
+      "Identify the weakest enabled support in a skill group (the smallest CombinedDPS loss when removed) and rank candidate replacements (each at level 20 / quality 20 in its place) by resulting DPS, evaluated through Path of Building's own calculator in milliseconds; the build never changes. A candidate PoB refuses (e.g. an unknown gem name) is listed with its `error` and null `dps` / `dpsDelta`, after the others. " +
+      "Path of Exile 2: candidates go in at their one level and quality 0, and a candidate of the same support family as supports in the group (e.g. Pierce II for Pierce I) is tested in the place of the last of them instead of the weakest one's, reported as `replaces` {name, gemIndex}, and earlier ones of that family it supersedes as `supersedes` (Path of Building applies only the last support of a family in a group)." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based index of the skill group.'),
       candidates: z
@@ -879,7 +966,7 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; levels?: number[] }>(
   'evaluate_gem_levels',
   {
     description:
-      "Show how DPS scales with gem level for a specific gem, evaluated through Path of Building's own calculator in milliseconds (the build never changes). Default tests the current level -1 through +4 (capped at 24); pass `levels` to override. A level PoB refuses has its `error` and null `dps` / `dpsDelta`.",
+      "Show how DPS scales with gem level for a specific gem, evaluated through Path of Building's own calculator in milliseconds (the build never changes). Default tests the current level -1 through +4 (capped at 24; Path of Exile 2: at the gem's last level, and a support gem, which has one level, gets [1] and a `note`); pass `levels` to override. A level PoB refuses (PoE2: one the gem does not have) has its `error` and null `dps` / `dpsDelta`.",
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based skill group index.'),
       gemIndex: z.number().int().positive().describe('1-based gem index within the group.'),
@@ -890,8 +977,8 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; levels?: number[] }>(
     },
   },
   async ({ skillGroupIndex, gemIndex, levels }, session) => {
-    const scaling = await session.evaluateGemLevels(skillGroupIndex, gemIndex, levels);
-    return { count: scaling.length, scaling };
+    const { scaling, note } = await session.evaluateGemLevelReport(skillGroupIndex, gemIndex, levels);
+    return { count: scaling.length, scaling, ...(note ? { note } : {}) };
   },
 );
 
@@ -899,7 +986,9 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
   'find_optimal_links',
   {
     description:
-      "Find the best support gem combination for an active skill in the main skill group (its gems are replaced by the active skill, the locked `constraints` and the candidates, each at its natural maximum level capped at 20, e.g. 3 for Empower, and quality 20), evaluated through Path of Building's own calculator; the build never changes. Every support PoB's own compatibility check lets support the skill (after the locked supports add their skill types; Awakened gems left out) is scored alone, then combinations of the best `topN` are searched: exhaustively when they fit the budget (" + EXHAUSTIVE_BUDGET + " combinations), otherwise exhaustively over the best singles the budget allows and then improved by pairwise swaps with the rest of the pool (at most " + MAX_COMBINATIONS + " combinations in all). About 1-3 seconds for a 6-link. Returns `bestCombination`, `bestDPS`, `baselineDPS` (the build as it is) and `dpsDelta`, `bestGroup` (the evaluated group with levels), the `mainGroup` replaced, `singleSupportDPS` (the pool), `topAlternatives`, and `search` (method, supports and combinations evaluated, skipped supports).",
+      "Find the best support gem combination for an active skill in the main skill group (its gems are replaced by the active skill, the locked `constraints` and the candidates, each at its natural maximum level capped at 20, e.g. 3 for Empower, and quality 20), evaluated through Path of Building's own calculator; the build never changes. Every support PoB's own compatibility check lets support the skill (after the locked supports add their skill types; Awakened gems left out) is scored alone, then combinations of the best `topN` are searched: exhaustively when they fit the budget (" + EXHAUSTIVE_BUDGET + " combinations), otherwise exhaustively over the best singles the budget allows and then improved by pairwise swaps with the rest of the pool (at most " + MAX_COMBINATIONS + " combinations in all). About 1-3 seconds for a 6-link. Returns `bestCombination`, `bestDPS`, `baselineDPS` (the build as it is) and `dpsDelta`, `bestGroup` (the evaluated group with levels), the `mainGroup` replaced, `singleSupportDPS` (the pool), `topAlternatives`, and `search` (method, supports and combinations evaluated, skipped supports). " +
+      "Path of Exile 2: the links are the support gems socketed in the skill gem, so `availableSlots` is at most " + POE2_MAX_LINK_SLOTS + " (the skill gem and 5 supports); supports go in at their one level and quality 0, the active skill gem of the main group is kept as it is (level, quality, stat sets, corruption; a disabled one is evaluated enabled: the group is rebuilt with it at its level, quality and stat set, corruption left out, and `note` says so, while the baseline stays the build as it is); Path of Building applies one support of a family per group, so locked supports of one family are refused and the search never combines two of a family (the pool keeps the best of each, and each member of the best combination is also tried as the other tiers / members of its family: `search.familySwapsEvaluated`); a meta gem is refused as `activeSkill`; `lineageConflict` lists lineage supports of `bestGroup` that another group also uses (Path of Building allows one of each)." +
+        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       activeSkill: z.string().min(1).describe('Active skill gem name (e.g. "Vortex").'),
       availableSlots: z
@@ -907,7 +996,7 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
         .int()
         .min(1)
         .max(7)
-        .describe('Total gem slots including the active skill (e.g. 6 for a 6-link).'),
+        .describe(`Total gem slots including the active skill (e.g. 6 for a 6-link; Path of Exile 2: at most ${POE2_MAX_LINK_SLOTS}).`),
       constraints: z
         .array(z.string().min(1))
         .optional()
@@ -954,19 +1043,26 @@ tools.engine<{ options: Record<string, boolean | number | string> }>(
   },
   async ({ options }, session) => {
     const result = await session.setConfigWithUndo(options);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
-tools.plain<Record<string, never>>(
+tools.plain<{ game?: Game }>(
   'list_scenarios',
   {
     description:
-      'List the named combat scenarios understood by `simulate_scenario` and `compare_scenarios`. Each entry returns the underlying config option overrides applied.',
-    inputSchema: {},
+      'List the named combat scenarios understood by `simulate_scenario` and `compare_scenarios`. Each entry returns the underlying config option overrides applied. ' +
+      "Each game has its own presets (Path of Exile 2: charms instead of Fortification, no delirium, and boss_debuffed); `game` lists one game's (`{ game, count, scenarios }`), without it both games' are listed, each entry with its `game`. Needs no engine.",
+    inputSchema: {
+      game: z.enum(['poe1', 'poe2']).optional().describe("Only this game's presets (default: both games')."),
+    },
   },
-  async () => {
-    const scenarios = BuildSession.listScenarios();
+  async ({ game }) => {
+    if (game) {
+      const scenarios = BuildSession.listScenarios(game);
+      return { game, count: scenarios.length, scenarios };
+    }
+    const scenarios = GAMES.flatMap((g) => BuildSession.listScenarios(g).map((s) => ({ game: g, ...s })));
     return { count: scenarios.length, scenarios };
   },
 );
@@ -975,16 +1071,17 @@ tools.engine<{ scenario: string }>(
   'simulate_scenario',
   {
     description:
-      "Apply a named combat scenario preset (e.g. 'mapping', 'pinnacle_boss') as set_config would and return the stat diff vs the current config, evaluated through Path of Building's own calculator in milliseconds; the build never changes.",
+      "Apply a named combat scenario preset (e.g. 'mapping', 'pinnacle_boss') as set_config would and return the stat diff vs the current config, evaluated through Path of Building's own calculator in milliseconds; the build never changes. " +
+      "The preset is the game's own (see `list_scenarios`): Path of Exile 2 has no delirium and adds boss_debuffed; a name of the other game only is refused.",
     inputSchema: {
       scenario: z
         .enum(SCENARIO_NAMES)
-        .describe('Scenario preset name (see `list_scenarios`).'),
+        .describe("Scenario preset name of the build's game (see `list_scenarios`)."),
     },
   },
   async ({ scenario }, session) => {
     const result = await session.simulateScenario(scenario);
-    const diffSummary = summarizeStatDiff({ before: result.before, after: result.after, diff: result.diff });
+    const diffSummary = summarizeStatDiff({ before: result.before, after: result.after, diff: result.diff }, session.game);
     return {
       scenario: result.scenario,
       description: result.description,
@@ -1022,7 +1119,8 @@ tools.engine<{ buffs: Record<string, boolean | number | string> }>(
   'toggle_buffs',
   {
     description:
-      "Toggle individual buffs / charges (as config options) and return the stat impact, evaluated through Path of Building's own calculator in milliseconds; the build never changes. Friendly aliases: powerCharges, frenzyCharges, enduranceCharges, onslaught, fortify, flasks (the \"while using a flask\" condition, not which flask slots are active: see set_flask_active / evaluate_changes `flasks`), unholyMight; raw PoB config keys also accepted.",
+      "Toggle individual buffs / charges (as config options) and return the stat impact, evaluated through Path of Building's own calculator in milliseconds; the build never changes. Friendly aliases: powerCharges, frenzyCharges, enduranceCharges, onslaught, fortify, flasks (the \"while using a flask\" condition, not which flask slots are active: see set_flask_active / evaluate_changes `flasks`), unholyMight; raw PoB config keys also accepted. " +
+      'Path of Exile 2 (no fortify): also charms (the "while using a charm" condition), shocked / chilled (you), enemyShocked, enemyChilled, enemyFrozen, electrocuted, armourBreak (brokenArmour: the amount), fireExposure, coldExposure, lightningExposure, enemyDazed, enemyHeavyStunned, enemyIntimidated, enemyCrushed, elusive, tailwind, rage, fullLife, enemyFullLife.',
     inputSchema: {
       buffs: z
         .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
@@ -1031,7 +1129,7 @@ tools.engine<{ buffs: Record<string, boolean | number | string> }>(
   },
   async ({ buffs }, session) => {
     const result = await session.toggleBuffs(buffs);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
@@ -1043,7 +1141,8 @@ tools.engine<{ focus?: 'defense' | 'offense' | 'qol' | 'balance' }>(
   'diagnose_build',
   {
     description:
-      'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found.',
+      'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found. ' +
+      'Path of Exile 2: resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical (category resources, reported under every focus), a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
     inputSchema: {
       focus: z
         .enum(['defense', 'offense', 'qol', 'balance'])
@@ -1065,8 +1164,10 @@ tools.engine<{ slot?: string; modSlots?: number }>(
       `An inactive flask slot, or a flask that adds nothing to DPS or EHP (recovery and movement speed are part of neither), is listed unranked (priority null, with a note); at most ${MAX_SUGGEST_TREE_JEWELS} passive-tree jewel sockets are measured per call (each takes a full recalculation, ~0.3-0.5 s), the others are listed unmeasured (priority and contributions null, with a note). Empty jewel and abyssal sockets and empty Wickerman slots are listed unranked after the measured slots (priority null, with a note) and get suggestedMods / suggestedViscera only when asked for with \`slot\`; empty gear and flask slots lead the ranking. ` +
       `The first modSlots slots Path of Building's trade query generator supports (default ${DEFAULT_MOD_SLOTS}; the given slot when \`slot\` is set) get suggestedMods: the mods it weighs highest for that slot on this build ({mod, weight}: weight = stat-score gain per 1 point of the mod, FullDPS 1 + TotalEHP 0.5; listed by a typical roll's gain), about 0.5-1 s a slot. ` +
       'Grafts and tinctures are weighed from Path of Building\'s graft / tincture mods (its trade data has no category for them); Wickerman slots get suggestedViscera instead ({name, score}: the best Viscera parts for the slot, as generate_trade_search ranks them, about 2 s). Empty flask and graft slots get a modsError instead. ' +
-      'A slot that cannot be measured is listed last with an `error`. Returns `suggestions` (ranked slots first, highest priority first, empty gear / flask slots before equipped ones; then unranked equipped slots; then empty jewel / abyssal sockets; then errors): slot, kind (gear / flask / treeJewel / abyssal / treeGated), parentSlot (abyssal), active (flask), currentItemName, empty, dpsContribution, ehpContribution, priority (0-100), note, suggestedMods / suggestedViscera / modsError; ' +
-      'list_equipped_items / get_item_in_slot give the items themselves, generate_trade_search the full weighted search, stat_weights the worth of any mod line.',
+      'A slot that cannot be measured is listed last with an `error`. Returns `suggestions` (ranked slots first, highest priority first, empty gear / flask slots before equipped ones; then unranked equipped slots; then empty jewel / abyssal sockets; then errors): slot, kind (gear / flask / treeJewel / abyssal / treeGated; PoE2 also charm / jewel / limb), parentSlot (abyssal, jewel), active (flask, charm), currentItemName, empty, dpsContribution, ehpContribution, priority (0-100), note, suggestedMods / suggestedViscera / modsError; ' +
+      'list_equipped_items / get_item_in_slot give the items themselves, generate_trade_search the full weighted search, stat_weights the worth of any mod line. ' +
+      'Path of Exile 2: charm slots are kind charm (an inactive one is not measured, as flasks; an empty one past the free charm slots is unranked with a note), gear jewel sockets kind jewel (like abyssal sockets), Transcendent Limb slots kind limb (an empty one unranked; no mods to weigh); emptying an item that gives charm slots (the belt) is measured with the active charms past the slots left turned off (noted); suggested mods come from the PoE2 trade query generator of Path of Building, and flask and charm slots get a modsError (their mods move none of the weighed stats on most builds) unless asked for with `slot`. ' +
+      CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       slot: z.string().optional().describe('Focus on one slot (e.g. "Body Armour", "Flask 2", "Jewel 26725", "Belt Abyssal Socket 1"). Omit for all slots.'),
       modSlots: z.number().int().min(0).max(10).optional()
@@ -1109,7 +1210,8 @@ tools.engine<{ format?: 'summary' | 'xml' | 'code' }>(
   'export_build',
   {
     description:
-      'Export the current build state. Format "summary" returns a human-readable stat summary (default), "xml" returns raw PoB XML, and "code" returns a base64-deflated PoB import code.',
+      'Export the current build state. Format "summary" returns a human-readable stat summary (default), "xml" returns raw PoB XML, and "code" returns a base64-deflated PoB import code. ' +
+      'The first content part is the summary / XML / code; a second part carries {"game": ...}.',
     inputSchema: {
       format: z.enum(['summary', 'xml', 'code']).optional().describe('Export format. Defaults to "summary".'),
     },
@@ -1162,7 +1264,8 @@ tools.engine<Record<string, never>>(
   'reset_build',
   {
     description:
-      'Reset the build to its original state (as it was when first loaded, or as new_build created it). All session mutations (item swaps, tree changes, gem swaps, config changes) are reverted.',
+      'Reset the build to its original state (as it was when first loaded, or as new_build created it). All session mutations (item swaps, tree changes, gem swaps, config changes) are reverted. ' +
+      "It runs on `game`'s engine (default: the active game), which becomes the active game; the reply carries `game`.",
     inputSchema: {},
   },
   async (_args, session) => {
@@ -1187,21 +1290,22 @@ async function main(): Promise<void> {
   // (with configure_pob_path / get_engine_info), even when PoB or LuaJIT can't
   // be found. Engine-backed tools await the background boot via
   // engine.ensureReady(), so no tool call can race the end-of-init replay.
+  // Only PoE1 pre-warms; the PoE2 engine boots on the first call for PoE2.
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  engine.setPathPrompt(createPathPrompt(server, engine));
-  setImmediate(() => engine.init());
+  engines.setPathPrompts((game) => createPathPrompt(server, engines, game));
+  setImmediate(() => engines.init());
 
   let shuttingDown = false;
   const shutdown = async (reason: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
-      await Promise.race([engine.shutdown(), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+      await Promise.race([engines.shutdown(), new Promise((resolve) => setTimeout(resolve, 5_000))]);
     } catch {
       // fall through to the hard kill
     }
-    engine.killProcess();
+    engines.killProcess();
     process.exit(reason === 'error' ? 1 : 0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
@@ -1217,6 +1321,6 @@ async function main(): Promise<void> {
 main().catch((error: unknown) => {
   // eslint-disable-next-line no-console
   console.error('pob-mcp failed to start:', error);
-  engine.killProcess();
+  engines.killProcess();
   process.exit(1);
 });
