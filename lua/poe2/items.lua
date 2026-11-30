@@ -20,6 +20,9 @@
 --     desecrated; a note on a slot PoB hides for this build (Ring 3 and its
 --     jewel sockets without an additional ring slot) and on active charms
 --     beyond the charm limit.
+--   gameCompat.socketLetter / snapshotItem: compareSnapshot rows (compare_builds,
+--     community samples): rune sockets as "S" (PoB-PoE2's "Sockets:" text) and
+--     the runes socketed in them.
 --   gameCompat.commitNote / whatIfRefusal: the charm limit. CalcPerform
 --     counts at most min(CharmLimit, 3) active charms (CharmLimit: the belt's
 --     "Charm Slots", plus other CharmLimit mods), taking them in `pairs()`
@@ -333,5 +336,20 @@ return function(ctx)
 		if item.doubleCorrupted then row.twiceCorrupted = true end
 		if item.desecrated then row.desecrated = true end
 		row.shaper, row.elder = nil, nil
+	end
+
+	-- ------------------------------------------------------------------
+	-- compareSnapshot
+	-- ------------------------------------------------------------------
+
+	gameCompat.socketLetter = "S"
+
+	-- The rune in each rune socket ("None" for an empty one), as the slot listings give them.
+	function gameCompat.snapshotItem(item, row)
+		local count = item.itemSocketCount or 0
+		if count <= 0 then return end
+		local runes = { }
+		for i = 1, count do runes[i] = item.runes and item.runes[i] or "None" end
+		row.runes = runes
 	end
 end

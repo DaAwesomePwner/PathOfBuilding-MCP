@@ -56,6 +56,7 @@
     "test:poe2-item-data": "tsx test/poe2-item-data-test.ts",
     "test:poe2-presets": "tsx test/poe2-presets-test.ts",
     "test:poe2-upgrades": "tsx test/poe2-upgrades-test.ts",
+    "test:poe2-community": "tsx test/poe2-community-test.ts",
     "test:item-restore": "tsx test/item-restore-test.ts",
     "test:wickerman": "tsx test/wickerman-test.ts",
     "test:skills-restore": "tsx test/skills-restore-test.ts",

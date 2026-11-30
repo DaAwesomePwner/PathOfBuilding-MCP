@@ -8,17 +8,21 @@
  */
 import type { ConfigVarMetadata } from './build-session.js';
 import type { BuildSnapshot, SnapshotGroup, SnapshotItem, SnapshotNode } from './compare-builds.js';
+import type { Game } from './game.js';
+import type { AttributeKey } from './probe.js';
 import { UserError } from './validation.js';
 
 export type GapCategory = 'gear' | 'gems' | 'tree' | 'settings';
 export const GAP_CATEGORIES: readonly GapCategory[] = ['gear', 'tree', 'gems', 'settings'];
-export type GapKind = 'item' | 'flask' | 'jewel' | 'support' | 'skill' | 'keystone' | 'notable' | 'ascendancy' | 'mastery' | 'config';
+export type GapKind =
+  | 'item' | 'flask' | 'charm' | 'jewel' | 'support' | 'skill' | 'keystone' | 'notable' | 'ascendancy' | 'mastery' | 'attribute' | 'config';
 
 /** Uncommon choices of the loaded build: used by fewer than this share of the sample. */
 export const UNCOMMON_SHARE = 0.1;
 /** Distinct sample copies measured per gear / flask / jewel gap. */
 export const GEAR_COPIES = 5;
 export const FLASK_COPIES = 3;
+export const CHARM_COPIES = 3;
 export const JEWEL_COPIES = 3;
 const TOP_SUMMARY = 5;
 /** Config sections that hold assumptions about the fight (enemy, conditions, buffs), not the character. */
@@ -47,20 +51,26 @@ export interface GapCandidate {
   category: GapCategory;
   kind: GapKind;
   name: string;
-  /** Gear: the slot ("Ring" for both rings); flasks and jewels are slot-agnostic. */
+  /** Gear: the slot ("Ring" for both rings, PoE2 "Arm" / "Leg" for both limbs); flasks, charms and jewels are slot-agnostic. */
   slot?: string;
   share: number;
   count: number;
-  /** item / flask / jewel: distinct sample copies (item text), most used first. */
+  /** item / flask / charm / jewel: distinct sample copies (item text), most used first. */
   copies?: ItemCopy[];
   /** jewel: an abyss jewel (fits abyssal sockets too). */
   abyss?: boolean;
-  /** item / flask / jewel: the base type (a unique's too). */
+  /** jewel, PoE2: a non-unique jewel (fits gear jewel sockets too). */
+  gearSocket?: boolean;
+  /** item / flask / charm / jewel: the base type (a unique's too). */
   base?: string;
   /** support: the sample's most common level and quality for it. */
   gem?: { level: number; quality: number };
   /** tree: node ids the sample has it on, most common first. */
   nodeIds?: number[];
+  /** tree, PoE2: the weapon set the sample allocates it in (absent: the main tree). */
+  weaponSet?: 1 | 2;
+  /** attribute (PoE2): an attribute node both allocate, the sample's attribute on it and yours. */
+  attribute?: { node: number; value: AttributeKey; yours: AttributeKey };
   /** mastery: the mastery name and effect text. */
   mastery?: { name: string; effect: string };
   /** settings: the sample's value, the loaded build's (null: unset with no default), and whether it is a fight assumption. */
@@ -142,8 +152,15 @@ export function sampleSummary(builds: SampleEntry[]): Record<string, unknown> {
 // ---------------------------------------------------------------------------
 
 const GEAR_SLOTS = new Set(['Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Belt', 'Weapon 1', 'Weapon 2']);
+/** PoE2 adds the limb slots (pooled as "Arm" / "Leg"). */
+const POE2_GEAR_SLOTS = new Set([...GEAR_SLOTS, 'Arm 1', 'Arm 2', 'Leg 1', 'Leg 2']);
+/** Slots of one kind pooled into one gap: both rings, PoE2's two arms and two legs. */
+const POOLED_RE = /^(Ring|Arm|Leg) \d$/;
 const FLASK_RE = /^Flask [1-5]$/;
-const JEWEL_RE = /^Tree jewel \d+$| Abyssal Socket \d+$/;
+/** PoE2 charm slots: active state as flask slots. */
+const CHARM_RE = /^Charm \d+$/;
+/** Passive-tree sockets, PoE1 abyssal sockets and PoE2 gear jewel sockets. */
+const JEWEL_RE = /^Tree jewel \d+$| Abyssal Socket \d+$| Jewel Socket \d+$/;
 const CLUSTER_RE = /Cluster Jewel$/;
 const ABYSS_RE = /Eye Jewel$/;
 const CLUSTER_SKILL_RE = /^(?:\{[a-z]+\})*(Added Small Passive Skills grant: .*)$/;
@@ -168,14 +185,27 @@ export function itemKey(item: SnapshotItem): string {
   return base;
 }
 
-type ItemGroup = { kind: 'item' | 'flask' | 'jewel'; slot?: string };
+type ItemGroup = { kind: 'item' | 'flask' | 'charm' | 'jewel'; slot?: string };
 
-/** Which gap group an item belongs to (gear slot, flask, jewel), or null. A sample's flask counts only in an active slot; the loaded build has the flasks it holds. */
-function itemGroup(item: SnapshotItem, inactiveFlasks = false): ItemGroup | null {
+const isUnique = (item: SnapshotItem): boolean => {
+  const rarity = (item.rarity ?? '').toUpperCase();
+  return rarity === 'UNIQUE' || rarity === 'RELIC';
+};
+
+/**
+ * Which gap group an item belongs to (gear slot, flask, charm, jewel), or
+ * null. A sample's flask or charm counts only in an active slot; the loaded
+ * build has the flasks and charms it holds.
+ */
+function itemGroup(item: SnapshotItem, game: Game, inactiveFlasks = false): ItemGroup | null {
   const slot = activeSlot(item);
   if (slot === null || item.hidden) return null;
-  if (GEAR_SLOTS.has(slot)) return { kind: 'item', slot: slot.startsWith('Ring ') ? 'Ring' : slot };
-  if (FLASK_RE.test(slot)) return item.flaskActive === false && !inactiveFlasks ? null : { kind: 'flask' };
+  if ((game === 'poe2' ? POE2_GEAR_SLOTS : GEAR_SLOTS).has(slot)) {
+    const pooled = POOLED_RE.exec(slot);
+    return { kind: 'item', slot: pooled ? pooled[1] : slot };
+  }
+  const flask = FLASK_RE.test(slot);
+  if (flask || CHARM_RE.test(slot)) return item.flaskActive === false && !inactiveFlasks ? null : { kind: flask ? 'flask' : 'charm' };
   if (JEWEL_RE.test(slot)) return { kind: 'jewel' };
   return null;
 }
@@ -188,20 +218,29 @@ interface ItemTally {
   builds: Set<string>;
   copies: Map<string, ItemCopy & { uses: number }>;
   abyss: boolean;
+  unique: boolean;
   base?: string;
 }
 
-function tallyItems(builds: SampleEntry[]): Map<string, ItemTally> {
+function tallyItems(builds: SampleEntry[], game: Game): Map<string, ItemTally> {
   const tallies = new Map<string, ItemTally>();
   for (const b of builds) {
     for (const item of b.snapshot.items) {
-      const group = itemGroup(item);
+      const group = itemGroup(item, game);
       if (!group) continue;
       const key = itemKey(item);
       const id = `${groupId(group)}|${key}`;
       let t = tallies.get(id);
       if (!t) {
-        t = { group, key, builds: new Set(), copies: new Map(), abyss: ABYSS_RE.test(item.base ?? ''), ...(item.base ? { base: item.base } : {}) };
+        t = {
+          group,
+          key,
+          builds: new Set(),
+          copies: new Map(),
+          abyss: ABYSS_RE.test(item.base ?? ''),
+          unique: isUnique(item),
+          ...(item.base ? { base: item.base } : {}),
+        };
         tallies.set(id, t);
       }
       t.builds.add(b.id);
@@ -215,10 +254,10 @@ function tallyItems(builds: SampleEntry[]): Map<string, ItemTally> {
   return tallies;
 }
 
-function loadedItemIds(loaded: BuildSnapshot): Map<string, SnapshotItem> {
+function loadedItemIds(loaded: BuildSnapshot, game: Game): Map<string, SnapshotItem> {
   const out = new Map<string, SnapshotItem>();
   for (const item of loaded.items) {
-    const group = itemGroup(item, true);
+    const group = itemGroup(item, game, true);
     if (group) out.set(`${groupId(group)}|${itemKey(item)}`, item);
   }
   return out;
@@ -270,17 +309,29 @@ function mostCommon<T>(values: T[]): T | undefined {
 // Tree
 // ---------------------------------------------------------------------------
 
-type TreeKey = { kind: 'keystone' | 'notable' | 'ascendancy' | 'mastery'; name: string; mastery?: { name: string; effect: string } };
+type TreeKey = {
+  kind: 'keystone' | 'notable' | 'ascendancy' | 'mastery';
+  name: string;
+  mastery?: { name: string; effect: string };
+  /** PoE2: the weapon set it is allocated in (absent: the main tree); a node in each place is a gap of its own. */
+  weaponSet?: 1 | 2;
+};
 
+/** The node as a tree gap, or null (normal nodes, starts, and PoE2 passives an item grants: the item brings them). */
 function treeKey(n: SnapshotNode): TreeKey | null {
-  if (!n.name) return null;
-  if (n.type === 'Keystone' && !n.ascendancy) return { kind: 'keystone', name: n.name };
-  if (n.type === 'Notable') return n.ascendancy ? { kind: 'ascendancy', name: n.name } : { kind: 'notable', name: n.name };
+  if (!n.name || n.granted) return null;
+  const ws = n.weaponSet ? { weaponSet: n.weaponSet } : {};
+  if (n.type === 'Keystone' && !n.ascendancy) return { kind: 'keystone', name: n.name, ...ws };
+  if (n.type === 'Notable') return n.ascendancy ? { kind: 'ascendancy', name: n.name } : { kind: 'notable', name: n.name, ...ws };
   if (n.type === 'Mastery' && n.effect) return { kind: 'mastery', name: `${n.name}: ${n.effect}`, mastery: { name: n.name, effect: n.effect } };
   return null;
 }
 
-const treeId = (k: TreeKey): string => `${k.kind}|${lower(k.name)}`;
+/** The node's identity without its place on the tree. */
+const placeless = (k: TreeKey): string => `${k.kind}|${lower(k.name)}`;
+const treeId = (k: TreeKey): string => `${placeless(k)}${k.weaponSet ? `|ws${k.weaponSet}` : ''}`;
+const placeText = (ws: 1 | 2 | undefined): string => (ws ? `weapon set ${ws}` : 'the main tree');
+const ATTRIBUTE_NAMES: Record<AttributeKey, string> = { str: 'Strength', dex: 'Dexterity', int: 'Intelligence' };
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -337,12 +388,15 @@ export interface ShareOptions {
   categories: ReadonlySet<GapCategory>;
   minShare: number;
   configMeta: Map<string, ConfigVarMetadata>;
+  /** The loaded build's game (default PoE1): PoE2 adds limb slots, charms, gear jewel sockets, weapon sets and attribute choices. */
+  game?: Game;
 }
 
 /** Every gap of the loaded build against the (filtered) sample, unmeasured, plus its uncommon choices. */
 export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts: ShareOptions): SampleShares {
   const n = builds.length;
   const { minShare } = opts;
+  const game = opts.game ?? 'poe1';
   const atLeast = (count: number, of: number): boolean => of > 0 && count / of >= minShare - EPS;
   const candidates: GapCandidate[] = [];
   const uncommon: SampleShares['uncommon'] = {};
@@ -350,11 +404,11 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
 
   // ---- gear (slots, flasks, jewels)
   if (opts.categories.has('gear')) {
-    const tallies = tallyItems(builds);
-    const have = loadedItemIds(loaded);
+    const tallies = tallyItems(builds, game);
+    const have = loadedItemIds(loaded, game);
     for (const [id, t] of tallies) {
       if (have.has(id) || !atLeast(t.builds.size, n)) continue;
-      const max = t.group.kind === 'item' ? GEAR_COPIES : t.group.kind === 'flask' ? FLASK_COPIES : JEWEL_COPIES;
+      const max = { item: GEAR_COPIES, flask: FLASK_COPIES, charm: CHARM_COPIES, jewel: JEWEL_COPIES }[t.group.kind];
       const copies = [...t.copies.values()].sort((a, b) => b.uses - a.uses).slice(0, max).map(({ uses: _u, ...c }) => c);
       candidates.push({
         category: 'gear',
@@ -365,6 +419,7 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
         count: t.builds.size,
         copies,
         ...(t.group.kind === 'jewel' && t.abyss ? { abyss: true } : {}),
+        ...(t.group.kind === 'jewel' && game === 'poe2' && !t.unique ? { gearSocket: true } : {}),
         ...(t.base ? { base: t.base } : {}),
         ...(copies.length === 0 ? { unmeasured: 'not measured: the sample has no item text for it' } : {}),
       });
@@ -453,8 +508,18 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
     const ascBuilds = yourAsc ? builds.filter((b) => lower(b.snapshot.info.ascendancy) === yourAsc) : [];
     const ascIds = new Set(ascBuilds.map((b) => b.id));
     const tally = new Map<string, { key: TreeKey; builds: Set<string>; ids: Map<number, number> }>();
+    // PoE2 attribute choices, on the attribute nodes the loaded build allocates too (by node and attribute).
+    const yourAttributes = new Map<number, AttributeKey>();
+    for (const node of loaded.tree.nodes) if (node.attribute && !node.granted) yourAttributes.set(node.id, node.attribute);
+    const attributeTally = new Map<string, { node: number; value: AttributeKey; builds: Set<string> }>();
     for (const b of builds) {
       for (const node of b.snapshot.tree.nodes) {
+        if (node.attribute && !node.granted && yourAttributes.has(node.id)) {
+          const k = `${node.id}|${node.attribute}`;
+          let a = attributeTally.get(k);
+          if (!a) attributeTally.set(k, (a = { node: node.id, value: node.attribute, builds: new Set() }));
+          a.builds.add(b.id);
+        }
         const key = treeKey(node);
         if (!key || (key.kind === 'ascendancy' && !ascIds.has(b.id))) continue;
         const id = treeId(key);
@@ -465,13 +530,20 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
       }
     }
     const yours = new Map<string, TreeKey>();
+    // PoE2: where (main tree / weapon set) the loaded build has each node.
+    const yourPlaces = new Map<string, 1 | 2 | undefined>();
     for (const node of loaded.tree.nodes) {
       const key = treeKey(node);
-      if (key) yours.set(treeId(key), key);
+      if (!key) continue;
+      yours.set(treeId(key), key);
+      yourPlaces.set(placeless(key), key.weaponSet);
     }
     for (const [id, t] of tally) {
       const of = t.key.kind === 'ascendancy' ? ascBuilds.length : n;
       if (yours.has(id) || !atLeast(t.builds.size, of)) continue;
+      const ws = t.key.weaponSet;
+      // The sample has it in another place than the loaded build (a node is allocated in one place only).
+      const elsewhere = yourPlaces.has(placeless(t.key));
       candidates.push({
         category: 'tree',
         kind: t.key.kind,
@@ -480,6 +552,27 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
         count: t.builds.size,
         nodeIds: [...t.ids.entries()].sort((a, b) => b[1] - a[1]).map(([nodeId]) => nodeId),
         ...(t.key.mastery ? { mastery: t.key.mastery } : {}),
+        ...(ws ? { weaponSet: ws } : {}),
+        ...(elsewhere
+          ? {
+              unmeasured:
+                `not measured: your build has it on ${placeText(yourPlaces.get(placeless(t.key)))} and the sample on ${placeText(ws)}; ` +
+                `Path of Building allocates a node in one place only (to move it: deallocate_nodes, then allocate_nodes${ws ? ` with weaponSet ${ws}` : ''})`,
+            }
+          : {}),
+      });
+    }
+    for (const a of attributeTally.values()) {
+      const yourValue = yourAttributes.get(a.node)!;
+      if (a.value === yourValue || !atLeast(a.builds.size, n)) continue;
+      candidates.push({
+        category: 'tree',
+        kind: 'attribute',
+        name: `${ATTRIBUTE_NAMES[a.value]} (attribute node ${a.node})`,
+        share: roundShare(a.builds.size / n),
+        count: a.builds.size,
+        nodeIds: [a.node],
+        attribute: { node: a.node, value: a.value, yours: yourValue },
       });
     }
     if (!yourAsc) notes.push('The loaded build has no ascendancy: ascendancy notables are not compared.');
@@ -492,7 +585,7 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
     for (const [id, key] of yours) {
       if (key.kind === 'ascendancy') continue;
       const share = (tally.get(id)?.builds.size ?? 0) / n;
-      if (share < UNCOMMON_SHARE) list.push({ name: key.name, share: roundShare(share) });
+      if (share < UNCOMMON_SHARE) list.push({ name: key.weaponSet ? `${key.name} (weapon set ${key.weaponSet})` : key.name, share: roundShare(share) });
     }
     uncommon.tree = list;
   }

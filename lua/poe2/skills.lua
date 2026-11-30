@@ -32,6 +32,8 @@
 --   gameCompat.updateSocketGroups / refreshGemAssignments: PoB-PoE2's gem
 --     assignment bookkeeping after every skills change the bridge makes.
 --   gameCompat.skillWarnings: PoB-PoE2's lineage and skill slot warnings.
+--   gameCompat.snapshotGem: compareSnapshot gems (compare_builds, community
+--     samples): the stat set an active gem with several uses, by its label.
 --   gameCompat.BREAKDOWN_STATS: Spirit in get_skill_breakdown.
 return function(ctx)
 	local gameCompat = ctx.gameCompat
@@ -124,6 +126,16 @@ return function(ctx)
 		end
 		local spirit = spiritAt(effect, gem.level)
 		if spirit then row.spiritReservation = spirit end
+	end
+
+	function gameCompat.snapshotGem(gem, row)
+		local gemData = gem.gemData
+		local effect = (gemData and gemData.grantedEffect) or gem.grantedEffect
+		if not effect or effect.support then return end
+		local labels = statSetLabels(effect)
+		if not (labels and #labels > 1) then return end
+		local index = (type(gem.statSet) == "table" and gem.statSet[effect.id]) or 1
+		row.statSet = labels[index] or tostring(index)
 	end
 
 	-- ------------------------------------------------------------------

@@ -3,11 +3,13 @@
  * on the loaded build (src/community-gaps.ts runs them through the probe
  * engine). Reads the loaded build once (compareSnapshot with `gapContext`:
  * the weapon set in use and the allocated passive-tree sockets' kinds, plus
- * list_valid_slots' flask and abyssal-socket data); nothing here changes it.
+ * list_valid_slots' flask, charm (PoE2), abyssal-socket (PoE1) and gear
+ * jewel socket (PoE2) data); nothing here changes it.
  */
 import type { BuildSession, NamedProbeVariant, SlotInfo } from './build-session.js';
 import { activeSlot, type GapCandidate, type ItemCopy, mainGroupIndex, type SampleEntry } from './community-gaps-shares.js';
 import { type BuildSnapshot, normalizeSnapshot, type RawSnapshot } from './compare-builds.js';
+import type { Game } from './game.js';
 import type { ProbeGemChange, ProbeVariantResult } from './probe.js';
 import { UserError } from './validation.js';
 
@@ -26,7 +28,7 @@ export interface Probe {
   replaces?: string;
   /** Weapon 1: the source build's off-hand put in Weapon 2 with it ("empty": Weapon 2 left or made empty), and where it is in that build. */
   offHand?: { name: string; slot?: string };
-  /** Flask slot turned on for the what-if. */
+  /** Flask or charm slot turned on for the what-if. */
   activated?: boolean;
   /** classifyProbe: a full recalculation. */
   fallback?: boolean;
@@ -59,15 +61,20 @@ export interface TreeSocket {
 }
 
 export interface LoadedContext {
+  game: Game;
   snapshot: BuildSnapshot;
   /** PoB's weapon set in use (`useSecondWeaponSet`). */
   weaponSet: 1 | 2;
   /** Items by their actual slot name. */
   bySlot: Map<string, string>;
   flaskSlots: SlotInfo[];
+  /** PoE2 charm slots ("Charm N"), with their active state. */
+  charmSlots: SlotInfo[];
   treeSockets: TreeSocket[];
-  /** First empty abyssal socket the build's items have (of the weapon set in use). */
+  /** PoE1: first empty abyssal socket the build's items have (of the weapon set in use). */
   abyssSocket?: string;
+  /** PoE2: first empty gear jewel socket the build's items have (of the weapon set in use). */
+  gearJewelSocket?: string;
 }
 
 /** "Weapon 1" / "Weapon 2" as the weapon set in use names them. */
@@ -84,14 +91,18 @@ export async function loadedContext(session: BuildSession): Promise<LoadedContex
   const slots = await session.getValidSlots();
   // Abyssal sockets of the weapon set not in use count for nothing.
   const inUse = (parent: string): boolean => !parent.startsWith('Weapon') || parent.includes(' Swap') === (weaponSet === 2);
-  const abyss = slots.find((s) => s.parentSlot !== undefined && !s.occupied && inUse(s.parentSlot));
+  // Item sockets: PoE1's abyssal sockets, PoE2's gear jewel sockets.
+  const socket = slots.find((s) => s.parentSlot !== undefined && !s.occupied && inUse(s.parentSlot));
+  const game = session.game;
   return {
+    game,
     snapshot,
     weaponSet,
     bySlot: new Map(snapshot.items.map((i) => [i.slot, i.name ?? i.base ?? '?'])),
     flaskSlots: slots.filter((s) => /^Flask [1-5]$/.test(s.slot)),
+    charmSlots: slots.filter((s) => /^Charm \d+$/.test(s.slot)),
     treeSockets: Array.isArray(raw.sockets) ? raw.sockets : [],
-    ...(abyss ? { abyssSocket: abyss.slot } : {}),
+    ...(socket ? (game === 'poe2' ? { gearJewelSocket: socket.slot } : { abyssSocket: socket.slot }) : {}),
   };
 }
 
@@ -110,16 +121,19 @@ export function clusterSize(base: string | undefined): number | null {
 /**
  * Where a sample jewel is measured, by PoB's own socket rules
  * (ItemsTab:IsItemValidForSlot): an abyss jewel in an empty abyssal socket
- * first (calculator path), else an empty allocated tree socket; a cluster
- * jewel only in an empty allocated cluster socket that takes its size; any
- * other jewel in an empty allocated non-charm socket (plain sockets first).
+ * first (calculator path), and on PoE2 a non-unique jewel in an empty gear
+ * jewel socket first, else an empty allocated tree socket; a cluster jewel
+ * only in an empty allocated cluster socket that takes its size; any other
+ * jewel in an empty allocated non-charm socket (plain sockets first).
  */
 export function chooseJewelSocket(
-  jewel: { abyss?: boolean; base?: string },
+  jewel: { abyss?: boolean; gearSocket?: boolean; base?: string },
   treeSockets: TreeSocket[],
   abyssSocket: string | undefined,
+  gearJewelSocket?: string,
 ): { slot: string } | { note: string } {
   if (jewel.abyss && abyssSocket) return { slot: abyssSocket };
+  if (jewel.gearSocket && gearJewelSocket) return { slot: gearJewelSocket };
   const empty = treeSockets.filter((s) => !s.occupied && !s.charm).sort((a, b) => a.id - b.id);
   const size = clusterSize(jewel.base);
   if (size !== null) {
@@ -133,9 +147,14 @@ export function chooseJewelSocket(
   return {
     note: jewel.abyss
       ? 'not measured: the build has no empty abyssal socket or empty allocated passive-tree jewel socket'
-      : 'not measured: the build has no empty allocated passive-tree jewel socket',
+      : jewel.gearSocket
+        ? 'not measured: the build has no empty gear jewel socket or empty allocated passive-tree jewel socket'
+        : 'not measured: the build has no empty allocated passive-tree jewel socket',
   };
 }
+
+/** Pooled gear slots ("Ring", PoE2 "Arm" / "Leg") and the slots they stand for. */
+const POOLED_SLOTS: Record<string, string[]> = { Ring: ['Ring 1', 'Ring 2'], Arm: ['Arm 1', 'Arm 2'], Leg: ['Leg 1', 'Leg 2'] };
 
 // ---------------------------------------------------------------------------
 // Variants per gap
@@ -149,7 +168,7 @@ function itemProbes(row: Row, ctx: LoadedContext, samples: Map<string, SampleEnt
   };
   const replaces = (slot: string): { replaces?: string } => (ctx.bySlot.has(slot) ? { replaces: ctx.bySlot.get(slot) } : {});
   if (c.kind === 'item') {
-    const slots = c.slot === 'Ring' ? ['Ring 1', 'Ring 2'] : [c.slot === 'Weapon 1' || c.slot === 'Weapon 2' ? weaponSlot(ctx.weaponSet, c.slot) : c.slot!];
+    const slots = POOLED_SLOTS[c.slot!] ?? [c.slot === 'Weapon 1' || c.slot === 'Weapon 2' ? weaponSlot(ctx.weaponSet, c.slot) : c.slot!];
     for (const copy of copies) {
       for (const slot of slots) {
         const items: NonNullable<NamedProbeVariant['items']> = [{ slot, itemText: copy.text }];
@@ -169,10 +188,11 @@ function itemProbes(row: Row, ctx: LoadedContext, samples: Map<string, SampleEnt
         add({ variant: { items }, copy, slot, ...replaces(slot), ...(offHand ? { offHand } : {}) });
       }
     }
-  } else if (c.kind === 'flask') {
-    if (ctx.flaskSlots.length === 0) row.note = 'not measured: the build has no flask slots';
+  } else if (c.kind === 'flask' || c.kind === 'charm') {
+    const slots = c.kind === 'flask' ? ctx.flaskSlots : ctx.charmSlots;
+    if (slots.length === 0) row.note = `not measured: the build has no ${c.kind} slots`;
     for (const copy of copies) {
-      for (const s of ctx.flaskSlots) {
+      for (const s of slots) {
         const activate = s.active === false;
         add({
           variant: { items: [{ slot: s.slot, itemText: copy.text }], ...(activate ? { flasks: [{ slot: s.slot, active: true }] } : {}) },
@@ -184,7 +204,7 @@ function itemProbes(row: Row, ctx: LoadedContext, samples: Map<string, SampleEnt
       }
     }
   } else {
-    const socket = chooseJewelSocket(c, ctx.treeSockets, ctx.abyssSocket);
+    const socket = chooseJewelSocket(c, ctx.treeSockets, ctx.abyssSocket, ctx.gearJewelSocket);
     if ('note' in socket) {
       row.note = socket.note;
       return;
@@ -223,10 +243,16 @@ async function supportProbes(row: Row, ctx: LoadedContext, session: BuildSession
   }
 }
 
+/**
+ * The variant that measures a tree gap: allocate the node (by name, or by the
+ * sample's node id), PoE2 in the sample's weapon set; a mastery with its
+ * effect; PoE2 an attribute node switched to the sample's attribute.
+ */
 export function treeVariant(c: GapCandidate, byId: boolean): NamedProbeVariant {
   const id = c.nodeIds?.[0];
+  if (c.attribute) return { attributes: [{ node: c.attribute.node, attribute: c.attribute.value }] };
   if (c.mastery) return { masteries: [{ node: byId && id !== undefined ? id : c.mastery.name, effect: c.mastery.effect }] };
-  return { allocate: [byId && id !== undefined ? id : c.name] };
+  return { allocate: [byId && id !== undefined ? id : c.name], ...(c.weaponSet ? { weaponSet: c.weaponSet } : {}) };
 }
 
 export async function planRow(row: Row, ctx: LoadedContext, session: BuildSession, samples: Map<string, SampleEntry>): Promise<void> {
@@ -235,7 +261,7 @@ export async function planRow(row: Row, ctx: LoadedContext, session: BuildSessio
     row.note = c.unmeasured;
     return;
   }
-  if (c.kind === 'item' || c.kind === 'flask' || c.kind === 'jewel') itemProbes(row, ctx, samples);
+  if (c.kind === 'item' || c.kind === 'flask' || c.kind === 'charm' || c.kind === 'jewel') itemProbes(row, ctx, samples);
   else if (c.kind === 'support') await supportProbes(row, ctx, session);
   else if (c.kind === 'config') row.probes.push({ row, variant: { config: { [c.config!.key]: c.config!.value as string | number | boolean } } });
   else row.probes.push({ row, variant: treeVariant(c, false) });

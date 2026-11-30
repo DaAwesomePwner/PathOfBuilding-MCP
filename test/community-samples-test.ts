@@ -57,7 +57,7 @@ import type { Game } from '../src/game.js';
 import { TemporaryEngineError } from '../src/compare-builds.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { LuaBridge } from '../src/lua-bridge.js';
-import { buildIdFor, SAMPLE_SNAPSHOT_FORMAT, SampleStore } from '../src/sample-store.js';
+import { buildIdFor, SAMPLE_SNAPSHOT_FORMAT, SampleStore, sampleSnapshotFormat } from '../src/sample-store.js';
 import { UserError } from '../src/validation.js';
 import { setupTestEnv, skipOrFail } from './_skip.js';
 
@@ -308,7 +308,7 @@ async function main(): Promise<void> {
       await allDead('after PoE2 add');
       const saved2 = JSON.parse(readFileSync(p2File, 'utf8')) as { version: number; game: string; builds: Array<{ snapshot: { pobVersion: string; format: number; data: { items: Array<{ slot: string; text?: string }> } } }> };
       assert(saved2.version === 2 && saved2.game === 'poe2' && saved2.builds.length === 1, `PoE2 file: ${JSON.stringify({ v: saved2.version, g: saved2.game })}`);
-      assert(saved2.builds[0].snapshot.pobVersion === (engine2.pobVersion() ?? 'unknown') && saved2.builds[0].snapshot.format === SAMPLE_SNAPSHOT_FORMAT, 'PoE2 snapshot version / format');
+      assert(saved2.builds[0].snapshot.pobVersion === (engine2.pobVersion() ?? 'unknown') && saved2.builds[0].snapshot.format === sampleSnapshotFormat('poe2'), 'PoE2 snapshot version / format');
       assert(saved2.builds[0].snapshot.data.items.length > 0 && saved2.builds[0].snapshot.data.items.every((i) => typeof i.text === 'string'), 'PoE2 snapshot items carry their text');
       // Duplicate and cross-game adds start no engine.
       const dup = await add2({ sample: P2, builds: [{ source: poe2Xml }, { source: fixtureXml }] });
