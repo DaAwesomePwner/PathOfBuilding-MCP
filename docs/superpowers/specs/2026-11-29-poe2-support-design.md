@@ -10,8 +10,8 @@ fallout), `0f913963` (T5, game-aware samples, PoE2 CI install), `2c083593`
 `40e39fe1` (T6, items, slots, charms), `1fb47d9e` / `c8f20c0f` (T7 / T7c,
 skills and gems, charm-limit refusals for search tools), `71d7cad2` (T8, item
 data and trade), `8ac5a8a4` (T9, presets, diagnostics, get_stats, upgrades,
-stat weights), then T10 (`compare_builds` and `community_gap_report` on PoE2)
-and T11 (documentation). Phase 5 (PoB-PoE2 1.0) is open: see
+stat weights), then `ed76a108` (T10, `compare_builds` and `community_gap_report` on PoE2)
+and `6fa8ad6c` (T11, documentation). Phase 5 (PoB-PoE2 1.0) is open: see
 `docs/backlog.md`. Where the code and this text differ, the code and
 `CLAUDE.md` describe what was built; the clarifications made while building
 are folded in below (marked *Clarified*).

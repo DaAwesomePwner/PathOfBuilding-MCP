@@ -2,7 +2,7 @@
 
 ## "Path of Building is not configured yet" (PoB not found)
 
-The server could not find your Path of Building install (this message is the PoE1 engine's; for Path of Exile 2 see the next section). It **keeps running** anyway: `configure_pob_path`, `get_engine_info`, `list_scenarios`, `list_samples` and `remove_sample_builds` work without an engine, and every other tool returns this error. The message lists every location that was probed (env var, saved config, `%APPDATA%`, the installer's registry key, …).
+The server could not find your Path of Building install (this message is the PoE1 engine's; for Path of Exile 2 see the next section). It **keeps running** anyway: `configure_pob_path`, `get_engine_info`, `reload_engine`, `list_scenarios`, `list_samples` and `remove_sample_builds` work without an engine, and every other tool returns this error. The message lists every location that was probed (env var, saved config, `%APPDATA%`, the installer's registry key, …).
 
 **Fix (no restart needed):** tell the assistant where PoB is installed. It calls `configure_pob_path({ pobPath })`, which validates the folder, starts the engine, reports the PoB version and saves the path to the config file:
 
