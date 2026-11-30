@@ -392,7 +392,7 @@ async function main(): Promise<void> {
     assert((await text('export_build', { format: 'xml' })) === mBefore, 'refusals changed the build');
     log('PASS: masteries and mainSkill');
 
-    log('Test 16: PoE2-only tree arguments on a PoE1 build');
+    log('Test 16: PoE2-only tree and stat set arguments on a PoE1 build');
     const poe2Only = async (name: string, args: Record<string, unknown>, pattern: RegExp): Promise<void> => {
       const r = (await client.callTool({ name, arguments: args })) as { isError?: boolean; content?: ToolTextContent[] };
       const msg = r.content?.[0]?.text ?? '';
@@ -404,6 +404,11 @@ async function main(): Promise<void> {
     await poe2Only('find_best_next_nodes', { weaponSet: 2 }, /PoE2 only/);
     await poe2Only('simulate_passive_change', { weaponSet: 1 }, /PoE2 only/);
     await poe2Only('set_attribute_nodes', { nodes: [{ node: 2841, attribute: 'str' }] }, /set_attribute_nodes is PoE2 only/);
+    // Stat sets (PoE2 skills).
+    await poe2Only('set_main_skill', { group: 1, statSet: 1 }, /statSet is PoE2 only/);
+    await poe2Only('create_socket_group', { gems: [{ name: 'Vortex', statSet: 1 }] }, /statSet is PoE2 only/);
+    const statSetRes = JSON.parse(await text('evaluate_changes', { variants: [{ mainSkill: { group: 1, statSet: 'x' } }] })) as { results: Array<{ error?: string }> };
+    assert(/statSet is PoE2 only/.test(statSetRes.results[0].error ?? ''), `evaluate_changes mainSkill.statSet on PoE1: ${JSON.stringify(statSetRes.results)}`);
     assert((await text('export_build', { format: 'xml' })) === mBefore, 'PoE2-only refusals changed the build');
     log('PASS: PoE2-only arguments refused');
   } finally {

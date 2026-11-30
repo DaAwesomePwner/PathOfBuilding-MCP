@@ -12,7 +12,9 @@
 --      slot emptied for an `unequip` entry), `modLines` (custom-modifier
 --      lines read from a copy of the config mod list; see applyModLines);
 --      `mainSkill` (build.mainSocketGroup and the group's mainActiveSkill,
---      which the calculator reads, set after every other change);
+--      which the calculator reads, set after every other change; PoE2: its
+--      `statSet`, a new statSet table on the skill's gem, the original put
+--      back after);
 --      `flasks` (a flask slot's active flag, what PoB's activate check box
 --      sets: slot.active, which CalcSetup reads when it builds the
 --      calculator's env, and the item set entry; set after the items);
