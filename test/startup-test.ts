@@ -22,7 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EngineManager, EngineNotReadyError } from '../src/engine-manager.js';
-import { decodeBuildCode, LuaBridge } from '../src/lua-bridge.js';
+import { decodeBuildCode, encodeBuildCode, LuaBridge } from '../src/lua-bridge.js';
 import { resolveAllPaths } from '../src/paths.js';
 import { UserError } from '../src/validation.js';
 import { skipOrFail } from './_skip.js';
@@ -771,6 +771,12 @@ async function part2(): Promise<void> {
     assert.equal((r as ToolResult).isError, true, 'engine tool should error while unconfigured');
     assert.match(textOf(r), /configure_pob_path/);
     assert.match(textOf(r), /no-such-pob-dir/);
+    // load_build decodes its source before the readiness check; a valid build code still gets the not-configured error.
+    const code = encodeBuildCode(readFileSync(path.join(testDir, 'fixtures', 'OccVortex.xml'), 'utf8'));
+    const lb = await client.callTool({ name: 'load_build', arguments: { source: code } });
+    assert.equal((lb as ToolResult).isError, true, 'load_build should error while unconfigured');
+    assert.match(textOf(lb), /^Path of Building is not configured yet/, textOf(lb));
+    assert.match(textOf(lb), /configure_pob_path/);
     const info = JSON.parse(textOf(await client.callTool({ name: 'get_engine_info', arguments: {} })));
     assert.equal(info.status, 'unconfigured');
     const scen = await client.callTool({ name: 'list_scenarios', arguments: {} });

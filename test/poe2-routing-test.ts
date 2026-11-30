@@ -82,18 +82,26 @@ async function rejectsWith(p: Promise<unknown>, cls: Function, ...needles: RegEx
 /** In-process stand-in for LuaBridge (no LuaJIT), as in startup-test. */
 class FakeBridge {
   static instances: FakeBridge[] = [];
+  /** A PoB folder whose engine fails to start, after a short delay (a configure_pob_path that fails). */
+  static failStartFor: string | null = null;
+  readonly pobPath: string;
   running = false;
   disposed = false;
   crashCount: number;
   xml: string | null = null;
   readonly game: string;
-  constructor(_paths: unknown, opts: { initialCrashCount: number; game: string }) {
+  constructor(paths: unknown, opts: { initialCrashCount: number; game: string }) {
+    this.pobPath = (paths as { pobPath: string }).pobPath;
     this.crashCount = opts.initialCrashCount;
     this.game = opts.game;
     FakeBridge.instances.push(this);
   }
   async start() {
     if (this.disposed) throw new UserError('engine replaced — retry');
+    if (FakeBridge.failStartFor === this.pobPath) {
+      await sleep(80);
+      throw new Error('Lua bridge exited during init (code=1)');
+    }
     this.running = true;
   }
   isRunning() {
@@ -308,6 +316,25 @@ async function part1Registry(luajit: string): Promise<void> {
   assert.doesNotMatch(t4, /pass game:/);
   await reg3.shutdown();
   await reg4.shutdown();
+
+  // Resolution asked for while configure_pob_path holds the gate is not marked done:
+  // after that configure fails, the env var is still tried.
+  const bad = makeFakePoB('2.70.0');
+  FakeBridge.failStartFor = path.resolve(bad);
+  const reg5 = fakeRegistry({ POB_PATH: poe1, POB2_PATH: missing2, POB_MCP_CONFIG_DIR: tmp('cfg-') }, luajit);
+  const m5 = reg5.get('poe1');
+  const failing = m5.configure(bad, luajit);
+  await sleep(20);
+  // While configure holds the gate its own paths are being tried; resolution must not be marked done here.
+  m5.isConfigured();
+  assert.equal((await m5.info()).status, 'starting');
+  await rejectsWith(failing, UserError, /failed to start/, /nothing was saved/);
+  FakeBridge.failStartFor = null;
+  assert.equal(m5.isConfigured(), true, 'POB_PATH is resolved after the failed configure');
+  await m5.ensureReady();
+  assert.equal((await m5.info()).pobPath, path.resolve(poe1));
+  assert.equal((await m5.info()).pobPathSource, 'env');
+  await reg5.shutdown();
   log('PASS 1c');
 }
 
@@ -334,6 +361,7 @@ async function part1Registrar(luajit: string): Promise<void> {
   tools.engine('swap_item', { description: 'Swap.', inputSchema: { slot: z.string().optional() } }, dummy('swap_item'));
   tools.engine('undo_last_change', { description: 'Undo.', inputSchema: {} }, dummy('undo_last_change', true));
   tools.engine('new_build', { description: 'New.', inputSchema: {} }, dummy('new_build'));
+  tools.engine('snapshot_and_compare', { description: 'Snapshot.', inputSchema: {} }, dummy('snapshot_and_compare'));
   tools.engine('export_build', { description: 'Export.', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: '<xml/>' }] }));
   tools.engine<{ source: string }>(
     'load_build',
@@ -358,6 +386,10 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.match(listed.get('list_scenarios')!.description!, /^\[PoE1\+PoE2\] Scenarios\./);
   const gameProp = (listed.get('swap_item')!.inputSchema.properties as Record<string, { enum?: string[] }>).game;
   assert.deepEqual(gameProp?.enum, ['poe1', 'poe2'], 'engine tools get an optional game argument');
+  assert.match(
+    (gameProp as { description?: string }).description ?? '',
+    /default: the active game \(set by load_build \/ new_build \/ reset_build, and by build-changing calls given an explicit game\), else PoE1/,
+  );
   assert.ok(!(listed.get('swap_item')!.inputSchema.required ?? []).includes('game'));
   assert.equal((listed.get('list_scenarios')!.inputSchema.properties as Record<string, unknown> | undefined)?.game, undefined, 'plain tools do not');
 
@@ -375,6 +407,10 @@ async function part1Registrar(luajit: string): Promise<void> {
   r = await call('swap_item', { game: 'poe2', slot: 'Ring 1' });
   assert.equal((r as ToolResult).isError, true);
   assert.match(textOf(r), /swap_item is PoE1 only, so it cannot run with game: 'poe2' — pass game: 'poe1'/);
+  assert.equal(reg.activeGame(), null);
+  // Not build-changing (no readOnlyHint, but the build is untouched): no switch, no game in the reply.
+  r = await call('snapshot_and_compare', { game: 'poe1' });
+  assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok' });
   assert.equal(reg.activeGame(), null);
   // Build-changing tool with explicit game: active game switches at call entry, even when the call fails.
   r = await call('undo_last_change', { game: 'poe2' });

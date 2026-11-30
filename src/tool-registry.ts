@@ -5,6 +5,7 @@ import type { BuildSession } from './build-session.js';
 import type { EngineManager } from './engine-manager.js';
 import type { EngineRegistry } from './engine-registry.js';
 import { Game, GAME_INFO, TOOL_GAME_TAGS, ToolGames, toolSupports } from './game.js';
+import { startTimer } from './timing.js';
 import { UserError } from './validation.js';
 
 type TextContent = { type: 'text'; text: string };
@@ -185,8 +186,42 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   search_trade_mods: 'poe1',
 };
 
-/** Engine tools whose reply always carries `game`, besides every tool that can change a build. */
-const REPLY_CARRIES_GAME = new Set(['load_build', 'new_build', 'reset_build', 'undo_last_change', 'export_build']);
+/**
+ * Tools that change a build: given an explicit `game` they make it the active
+ * game at call entry, and their replies carry `game`. Every tool without
+ * readOnlyHint is either here or in NOT_BUILD_CHANGING (server-test checks).
+ */
+export const BUILD_CHANGING_TOOLS: ReadonlySet<string> = new Set([
+  'load_build',
+  'reset_build',
+  'new_build',
+  'undo_last_change',
+  'swap_item',
+  'unequip_item',
+  'set_config',
+  'convert_tree_to_latest',
+  'allocate_nodes',
+  'deallocate_nodes',
+  'apply_changes',
+  'create_socket_group',
+  'delete_socket_group',
+  'set_main_skill',
+  'set_character_level',
+  'set_ascendancy',
+  'set_flask_active',
+]);
+
+/** Tools without readOnlyHint that change no build (engine, sample files, stat snapshots). */
+export const NOT_BUILD_CHANGING: ReadonlySet<string> = new Set([
+  'configure_pob_path',
+  'reload_engine',
+  'snapshot_and_compare',
+  'add_sample_builds',
+  'remove_sample_builds',
+]);
+
+/** Engine tools whose reply always carries `game`, besides the build-changing ones. */
+const REPLY_CARRIES_GAME = new Set(['export_build']);
 /** Tools that make their game the active game when they succeed (load_build's game comes from the build). */
 const SETS_ACTIVE_ON_SUCCESS = new Set(['load_build', 'new_build', 'reset_build']);
 
@@ -194,11 +229,13 @@ const SETS_ACTIVE_ON_SUCCESS = new Set(['load_build', 'new_build', 'reset_build'
 export const gameArgument = z
   .enum(['poe1', 'poe2'])
   .optional()
-  .describe("Which game's engine; default: the active game (that of the last load_build / new_build).");
+  .describe(
+    "Which game's engine; default: the active game (set by load_build / new_build / reset_build, and by build-changing calls given an explicit game), else PoE1.",
+  );
 
-/** True when the tool can change a build (no readOnlyHint): an explicit `game` on it makes that game active. */
+/** True when the tool changes a build: an explicit `game` on it makes that game active. */
 export function changesBuild(name: string): boolean {
-  return TOOL_ANNOTATIONS[name]?.readOnlyHint !== true;
+  return BUILD_CHANGING_TOOLS.has(name);
 }
 
 /** Refusal of a game-only tool for a game it does not support. */
@@ -272,6 +309,8 @@ export interface EngineToolOptions<TArgs> {
    * rule (explicit, else active, else PoE1).
    */
   route?: (args: TArgs, explicit: Game | undefined) => Promise<{ game?: Game; args: TArgs }>;
+  /** POB_TIMING label timing the whole call, `route` included. */
+  timing?: string;
 }
 
 export interface ToolRegistrar {
@@ -340,7 +379,14 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry):
     engine: (name, schema, handler, options) => {
       if ('game' in schema.inputSchema) throw new Error(`${name}: engine tools get their \`game\` argument from the registrar`);
       const withArg: ToolSchema = { ...schema, inputSchema: { ...schema.inputSchema, game: gameArgument } };
-      register(name, withArg, (args) => runEngine(name, args, handler, options));
+      register(name, withArg, async (args) => {
+        const stop = options?.timing ? startTimer(options.timing) : null;
+        try {
+          return await runEngine(name, args, handler, options);
+        } finally {
+          stop?.();
+        }
+      });
     },
     plain: (name, schema, handler) => register(name, schema, (args) => handler(args as never)),
   };

@@ -124,7 +124,7 @@ export class EngineManager {
   private prompted = false;
   private promptMessage: string | undefined;
   private initDone = false;
-  /** resolvePaths ran (it never runs over paths configure_pob_path set). */
+  /** resolvePaths resolved the paths (or found none); never set while configure_pob_path held the gate or set them. */
   private resolveDone = false;
   private unconfiguredNote: (() => string | undefined) | null = null;
   /** Saved luajitPath values already reported as invalid (warn once each). */
@@ -181,11 +181,16 @@ export class EngineManager {
     return msg.unconfigured(this.resolveError, [extra, note].filter(Boolean).join('\n') || undefined, this.game);
   }
 
-  /** Path resolution, once (configure_pob_path sets the paths itself). */
+  /**
+   * Path resolution, once (configure_pob_path sets the paths itself). While
+   * configure_pob_path holds the gate, or after it set the paths, nothing is
+   * resolved and nothing is marked done, so after a failed configure the env
+   * var / saved config / auto-detect are still tried.
+   */
   private resolvePaths(): void {
     if (this.resolveDone) return;
+    if (this.paths || this.gate.busy) return; // configure_pob_path ran or is running
     this.resolveDone = true;
-    if (this.paths || this.gate.busy) return; // configure_pob_path already ran
     const saved = this.loadVettedConfig();
     const opts: ResolveOptions = {
       game: this.game,
@@ -328,6 +333,7 @@ export class EngineManager {
    */
   async run<T>(fn: (session: BuildSession) => Promise<T>): Promise<T> {
     this.init(); // no-op after the first call
+    this.resolvePaths(); // no-op once resolved; retries resolution an earlier configure_pob_path held off
     if (!this.paths && !this.gate.busy) await this.promptOnce();
     const release = await this.gate.enterShared();
     try {

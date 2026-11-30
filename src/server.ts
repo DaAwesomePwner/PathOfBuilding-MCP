@@ -30,7 +30,6 @@ import { createPathPrompt, registerEngineTools } from './engine-tools.js';
 import { EngineRegistry } from './engine-registry.js';
 import { routeLoadBuild } from './build-source.js';
 import type { BuildInfo, Stats } from './lua-bridge.js';
-import { startTimer } from './timing.js';
 import { registerTradeTools } from './trade-search.js';
 import { registerStatWeights } from './stat-weights.js';
 import { createToolRegistrar } from './tool-registry.js';
@@ -168,23 +167,19 @@ tools.engine<{ source: string }>(
     },
   },
   async ({ source }, session) => {
-    const stop = startTimer('tool.load_build');
-    try {
-      // Already validated, downloaded and decoded by routeLoadBuild (before the gate).
-      const info = await session.loadBuild(source);
-      return {
-        status: 'loaded',
-        class: info.class,
-        ascendancy: info.ascendancy,
-        level: info.level,
-        mainSkill: info.mainSkill,
-        ...(info.engineRestart ? { engineRestart: info.engineRestart } : {}),
-      };
-    } finally {
-      stop();
-    }
+    // Already validated, downloaded and decoded by routeLoadBuild (before the gate).
+    const info = await session.loadBuild(source);
+    return {
+      status: 'loaded',
+      class: info.class,
+      ascendancy: info.ascendancy,
+      level: info.level,
+      mainSkill: info.mainSkill,
+      ...(info.engineRestart ? { engineRestart: info.engineRestart } : {}),
+    };
   },
-  { route: routeLoadBuild },
+  // The timing covers the whole call: the download / decode in route, then the load.
+  { route: routeLoadBuild, timing: 'tool.load_build' },
 );
 
 tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: string; level?: number; treeVersion?: string }>(
@@ -1115,7 +1110,8 @@ tools.engine<{ format?: 'summary' | 'xml' | 'code' }>(
   'export_build',
   {
     description:
-      'Export the current build state. Format "summary" returns a human-readable stat summary (default), "xml" returns raw PoB XML, and "code" returns a base64-deflated PoB import code.',
+      'Export the current build state. Format "summary" returns a human-readable stat summary (default), "xml" returns raw PoB XML, and "code" returns a base64-deflated PoB import code. ' +
+      'The first content part is the summary / XML / code; a second part carries {"game": ...}.',
     inputSchema: {
       format: z.enum(['summary', 'xml', 'code']).optional().describe('Export format. Defaults to "summary".'),
     },

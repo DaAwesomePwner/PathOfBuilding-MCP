@@ -639,7 +639,7 @@ export class LuaBridge {
           // disagree: a failed startup (killed, a strike), never a usable engine.
           ready.reject(
             new Error(
-              `The Lua bridge reports ${typeof reported === 'string' && reported in GAME_INFO ? GAME_INFO[reported as Game].label : JSON.stringify(reported)} ` +
+              `The Lua bridge reports ${typeof reported === 'string' && Object.prototype.hasOwnProperty.call(GAME_INFO, reported) ? GAME_INFO[reported as Game].label : JSON.stringify(reported)} ` +
                 `but this engine is for ${GAME_INFO[this.game].label} (${this.pobPath}): the install's game and the bridge's detection disagree.`,
             ),
           );
