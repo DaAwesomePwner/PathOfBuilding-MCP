@@ -310,6 +310,9 @@ return function(ctx)
 	-- value the weights are measured from is taken again with it (as StartQuery
 	-- takes it), and charm slot mods are left out of the weighed mod lists
 	-- (a copy, for this call; the bridge puts the generator's lists back).
+	-- The tester item keepCharmSlots gave charm slot lines, for beforeFinish.
+	local testerCharmLines = nil
+
 	local function keepCharmSlots(gen, slot)
 		local context = gen.calcContext
 		local committed = build.itemsTab.items[slot.selItemId or 0]
@@ -319,6 +322,7 @@ return function(ctx)
 		if #lines > 0 and tester then
 			tester.implicitModLines = lines
 			tester:BuildAndParseRaw()
+			testerCharmLines = tester
 			local output = context.calcFunc({ repSlotName = slot.slotName, repItem = tester })
 			context.baseStatValue = gen.WeightedRatioOutputs(context.baseOutput, output, context.options.statWeights) * 1000
 		end
@@ -345,6 +349,17 @@ return function(ctx)
 			}
 		end
 		if info.slot and not info.slot.nodeId and not info.slot.parentSlot then keepCharmSlots(gen, info.slot) end
+	end
+
+	-- FinishQuery copies the committed item's implicit and explicit lines onto
+	-- the tester (as explicits) to measure the current item for PoB's default
+	-- minimum weighted sum: the charm slot lines keepCharmSlots gave the
+	-- tester as implicits would then be on it twice, so they are dropped first
+	-- (the base value they were measured into is kept).
+	function tradeCompat.beforeFinish(gen)
+		local tester = testerCharmLines
+		testerCharmLines = nil
+		if tester and gen.calcContext and gen.calcContext.testItem == tester then tester.implicitModLines = { } end
 	end
 
 	-- The JSON string PoB hands the callback, without its empty "and" group
@@ -477,10 +492,10 @@ return function(ctx)
 		-- are active than the build counts (lua/poe2/items.lua).
 		local block = gameCompat.whatIfBlock()
 		if block then userError("Cannot build a weighted trade search: " .. block) end
-		resultNotes = nil
+		resultNotes, testerCharmLines = nil, nil
 		local ok, result = pcall(tradeQuery, cmd)
 		local notes = resultNotes
-		resultNotes = nil
+		resultNotes, testerCharmLines = nil, nil
 		if not ok then error(result, 0) end
 		result.notes = notes
 		return result

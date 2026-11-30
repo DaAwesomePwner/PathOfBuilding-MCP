@@ -86,9 +86,17 @@ export function applyWeightFilters(args: TradeSearchArgs, raw: TradeQueryRaw): W
   if (kept.length === 0) {
     // PoE2 (raw.maxFilters): flask and charm mods change none of the stats PoB weighs (recovery, charges, guard, ...).
     if (raw.maxFilters !== undefined && (raw.flaskType === 'life' || raw.flaskType === 'mana' || raw.flaskType === 'charm')) {
-      throw new UserError(`Path of Exile 2 ${raw.flaskType === 'charm' ? 'charm' : 'flask'} mods (recovery, charges, duration, guard, ...) ` +
-        `move none of the stats Path of Building weighs, so no weighted search can rank them for ${args.slot}. Weigh the mods you want ` +
-        `yourself: weightAdjustments with their ids from search_trade_mods (slot "${args.slot}"), or requiredMods.`);
+      const what = `Path of Exile 2 ${raw.flaskType === 'charm' ? 'charm' : 'flask'} mods (recovery, charges, duration, guard, ...)`;
+      if ((args.weightAdjustments?.length ?? 0) > 0) {
+        // The caller already weighs mods: none of theirs has a non-zero weight (weight 0 removes a filter).
+        throw new UserError(`${what} move none of the stats Path of Building weighs, and the weightAdjustments given leave no ` +
+          `filter with a non-zero weight for ${args.slot} (weight 0 removes a filter): give the mods you want a non-zero weight ` +
+          `(ids from search_trade_mods, slot "${args.slot}"), or use requiredMods.`);
+      }
+      const given = args.statWeights !== undefined ? ` (${args.statWeights.map((w) => w.stat).join(', ')})` : '';
+      throw new UserError(`${what} move none of the ${given ? 'statWeights given' : 'stats Path of Building weighs'}${given}, so no ` +
+        `weighted search can rank them for ${args.slot}. Weigh the mods you want yourself: weightAdjustments with their ids from ` +
+        `search_trade_mods (slot "${args.slot}"), or requiredMods.`);
     }
     const what = args.unique === 'Megalomaniac' ? 'no cluster notables' : 'no mods';
     throw new UserError(`Path of Building found ${what} that raise the chosen stat weights for ${args.unique ?? args.slot}; ` +

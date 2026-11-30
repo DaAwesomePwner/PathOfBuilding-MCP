@@ -523,8 +523,8 @@ async function part2(): Promise<void> {
     assert.match(textOf(r), /^Path of Building is not configured yet/);
     assert.match(textOf(r), /Path of Building for Path of Exile 2 is configured: .*pass game: 'poe2'/);
     // A PoE1-only tool refuses PoE2 before any engine work.
-    r = await client.callTool({ name: 'diagnose_build', arguments: { game: 'poe2' } });
-    assert.match(textOf(r), /diagnose_build is PoE1 only, so it cannot run with game: 'poe2'/);
+    r = await client.callTool({ name: 'community_gap_report', arguments: { game: 'poe2', sample: 'x' } });
+    assert.match(textOf(r), /community_gap_report is PoE1 only, so it cannot run with game: 'poe2'/);
 
     r = await client.callTool({ name: 'get_stats', arguments: { game: 'poe2', categories: ['defense', 'attributes'] } });
     if (bridgeReportsGame) {

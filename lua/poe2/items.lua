@@ -154,6 +154,18 @@ return function(ctx)
 		return active, limit
 	end
 
+	-- The charm slots an equipped item adds to the CharmLimit CalcPerform
+	-- reads: CalcSetup's own `item.charmLimit` ("Charm Slots: N") plus the
+	-- item's CharmLimit BASE mods ("Has N Charm Slots"), as the modDB sums them.
+	function slotChecks.itemCharmSlots(item)
+		if type(item) ~= "table" then return 0 end
+		local n = type(item.charmLimit) == "number" and item.charmLimit or 0
+		for _, mod in ipairs(item.modList or (item.slotModList and item.slotModList[1]) or { }) do
+			if mod.name == "CharmLimit" and mod.type == "BASE" and type(mod.value) == "number" then n = n + mod.value end
+		end
+		return n
+	end
+
 	function gameCompat.whatIfBlock()
 		local o = committedOverflow()
 		if not o then return nil end

@@ -30,6 +30,7 @@ import { createPathPrompt, registerEngineTools } from './engine-tools.js';
 import { attributeArg, attributesArg, attributeSchema, registerPoE2TreeTools, weaponSetArg, weaponSetSchema } from './poe2-tree.js';
 import { CHARM_LIMIT_REFUSAL_NOTE, treeOptionsOf, type AttributeChoice, type AttributeKey } from './probe.js';
 import { EngineRegistry } from './engine-registry.js';
+import { GAMES, type Game } from './game.js';
 import { routeLoadBuild } from './build-source.js';
 import type { BuildInfo, Stats } from './lua-bridge.js';
 import { registerTradeTools } from './trade-search.js';
@@ -37,6 +38,7 @@ import { registerStatWeights } from './stat-weights.js';
 import { createToolRegistrar } from './tool-registry.js';
 import { DEFAULT_LINK_POOL, EXHAUSTIVE_BUDGET, MAX_COMBINATIONS } from './link-search.js';
 import { POE2_MAX_LINK_SLOTS } from './poe2-skills.js';
+import { POE2_STAT_CATEGORIES, RESOURCE_STATS } from './poe2-stats.js';
 import { DEFAULT_MAX_POINTS, MAX_MAX_POINTS, MAX_SEARCH_FALLBACKS } from './tree-search.js';
 import { UserError, validateBuildSource, validateItemText, validateSlot } from './validation.js';
 
@@ -44,7 +46,7 @@ import { UserError, validateBuildSource, validateItemText, validateSlot } from '
 // Stat categories
 // ---------------------------------------------------------------------------
 
-const STAT_CATEGORIES: Record<string, string[]> = {
+const POE1_STAT_CATEGORIES: Record<string, string[]> = {
   offense: [
     'CombinedDPS', 'TotalDPS', 'CombinedAvg', 'AverageDamage', 'Speed', 'HitSpeed',
     'CritChance', 'CritMultiplier', 'HitChance', 'Accuracy',
@@ -76,23 +78,27 @@ const STAT_CATEGORIES: Record<string, string[]> = {
   movement: [
     'EffectiveMovementSpeedMod', 'MovementSpeedMod',
   ],
+  resources: RESOURCE_STATS,
 };
 
-const ALL_CATEGORIES = Object.keys(STAT_CATEGORIES);
+/** Each game's categories (the same names; PoE2's keys in poe2-stats.ts). */
+export const STAT_CATEGORIES: Record<Game, Record<string, string[]>> = { poe1: POE1_STAT_CATEGORIES, poe2: POE2_STAT_CATEGORIES };
+const CATEGORY_NAMES = ['offense', 'defense', 'sustain', 'charges', 'attributes', 'movement', 'resources'] as const;
+type StatCategory = (typeof CATEGORY_NAMES)[number];
 
 /** The union of the PoB output keys of the given categories (all categories when none are given). */
-function statKeysForCategories(categories?: string[]): string[] {
-  const cats = categories && categories.length > 0 ? categories : ALL_CATEGORIES;
+function statKeysForCategories(game: Game, categories?: string[]): string[] {
+  const cats = categories && categories.length > 0 ? categories : CATEGORY_NAMES;
   const keys = new Set<string>();
-  for (const cat of cats) for (const key of STAT_CATEGORIES[cat] ?? []) keys.add(key);
+  for (const cat of cats) for (const key of STAT_CATEGORIES[game][cat] ?? []) keys.add(key);
   return [...keys];
 }
 
-function categorizeStats(stats: Stats, categories?: string[]): Record<string, Record<string, unknown>> {
-  const cats = categories && categories.length > 0 ? categories : ALL_CATEGORIES;
+function categorizeStats(game: Game, stats: Stats, categories?: string[]): Record<string, Record<string, unknown>> {
+  const cats = categories && categories.length > 0 ? categories : CATEGORY_NAMES;
   const result: Record<string, Record<string, unknown>> = {};
   for (const cat of cats) {
-    const keys = STAT_CATEGORIES[cat];
+    const keys = STAT_CATEGORIES[game][cat];
     if (!keys) continue;
     const bucket: Record<string, unknown> = {};
     for (const key of keys) {
@@ -228,17 +234,18 @@ tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: st
 );
 
 tools.engine<{
-  categories?: Array<'offense' | 'defense' | 'sustain' | 'charges' | 'attributes' | 'movement'>;
+  categories?: StatCategory[];
   stats?: string[];
 }>(
   'get_stats',
   {
     description:
-      'Get calculated stats for the currently loaded build, organized by category. Categories: offense, defense, sustain, charges, attributes, movement. Returns only non-zero stats. ' +
+      'Get calculated stats for the currently loaded build, organized by category. Categories: offense, defense, sustain, charges, attributes, movement, resources (unreserved Life / Mana, Spirit, Rage). Returns only non-zero stats. ' +
+      "Each game has its own keys per category (Path of Exile 2: deflection, evade chances, stun / ailment thresholds, per-type maximum hits, missing resistance to the cap, Spirit; no spell suppression or dodge). " +
       'Pass `stats` instead to read exactly those Path of Building output keys (any key PoB calculates, e.g. ["CombinedDPS","Life","CritChance"]): the result is then `{ stats: { key: value } }` with null for a key PoB does not have, and `categories` is ignored.',
     inputSchema: {
       categories: z
-        .array(z.enum(['offense', 'defense', 'sustain', 'charges', 'attributes', 'movement']))
+        .array(z.enum(CATEGORY_NAMES))
         .optional()
         .describe('Optional category filter. Omit for all categories.'),
       stats: z
@@ -249,15 +256,15 @@ tools.engine<{
         .describe('Exact PoB output stat keys to return (unknown keys come back as null).'),
     },
   },
-  async ({ categories, stats: keys }, session) => {
+  async ({ categories, stats: keys }, session, { game }) => {
     if (keys) {
       const { base } = await session.probe({ stats: [...new Set(keys)], variants: [] });
       return { stats: base };
     }
     // The bridge's default stat list covers only a few keys; read every key of the
     // requested categories through the probe's base read (no recalc, build untouched).
-    const { base } = await session.probe({ stats: statKeysForCategories(categories), variants: [] });
-    return categorizeStats(base as Stats, categories);
+    const { base } = await session.probe({ stats: statKeysForCategories(game, categories), variants: [] });
+    return categorizeStats(game, base as Stats, categories);
   },
 );
 
@@ -335,7 +342,9 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
 
 function summarizeStatDiff(result: StatDiffResult): unknown {
   const summary: Record<string, Record<string, { before: unknown; after: unknown; delta: number }>> = {};
-  for (const [cat, keys] of Object.entries(STAT_CATEGORIES)) {
+  // The PoE1 categories as before resources was added (every tool's diff summary keeps its shape).
+  for (const [cat, keys] of Object.entries(POE1_STAT_CATEGORIES)) {
+    if (cat === 'resources') continue;
     const bucket: Record<string, { before: unknown; after: unknown; delta: number }> = {};
     for (const key of keys) {
       const d = result.diff[key];
@@ -977,7 +986,7 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
   {
     description:
       "Find the best support gem combination for an active skill in the main skill group (its gems are replaced by the active skill, the locked `constraints` and the candidates, each at its natural maximum level capped at 20, e.g. 3 for Empower, and quality 20), evaluated through Path of Building's own calculator; the build never changes. Every support PoB's own compatibility check lets support the skill (after the locked supports add their skill types; Awakened gems left out) is scored alone, then combinations of the best `topN` are searched: exhaustively when they fit the budget (" + EXHAUSTIVE_BUDGET + " combinations), otherwise exhaustively over the best singles the budget allows and then improved by pairwise swaps with the rest of the pool (at most " + MAX_COMBINATIONS + " combinations in all). About 1-3 seconds for a 6-link. Returns `bestCombination`, `bestDPS`, `baselineDPS` (the build as it is) and `dpsDelta`, `bestGroup` (the evaluated group with levels), the `mainGroup` replaced, `singleSupportDPS` (the pool), `topAlternatives`, and `search` (method, supports and combinations evaluated, skipped supports). " +
-      "Path of Exile 2: the links are the support gems socketed in the skill gem, so `availableSlots` is at most " + POE2_MAX_LINK_SLOTS + " (the skill gem and 5 supports); supports go in at their one level and quality 0, the active skill gem of the main group is kept as it is (level, quality, stat sets, corruption); Path of Building applies one support of a family per group, so locked supports of one family are refused and the search never combines two of a family (the pool keeps the best of each, and each member of the best combination is also tried as the other tiers / members of its family: `search.familySwapsEvaluated`); a meta gem is refused as `activeSkill`; `lineageConflict` lists lineage supports of `bestGroup` that another group also uses (Path of Building allows one of each)." +
+      "Path of Exile 2: the links are the support gems socketed in the skill gem, so `availableSlots` is at most " + POE2_MAX_LINK_SLOTS + " (the skill gem and 5 supports); supports go in at their one level and quality 0, the active skill gem of the main group is kept as it is (level, quality, stat sets, corruption; a disabled one is evaluated enabled: the group is rebuilt with it at its level, quality and stat set, corruption left out, and `note` says so, while the baseline stays the build as it is); Path of Building applies one support of a family per group, so locked supports of one family are refused and the search never combines two of a family (the pool keeps the best of each, and each member of the best combination is also tried as the other tiers / members of its family: `search.familySwapsEvaluated`); a meta gem is refused as `activeSkill`; `lineageConflict` lists lineage supports of `bestGroup` that another group also uses (Path of Building allows one of each)." +
         ' ' + CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       activeSkill: z.string().min(1).describe('Active skill gem name (e.g. "Vortex").'),
@@ -1037,15 +1046,22 @@ tools.engine<{ options: Record<string, boolean | number | string> }>(
   },
 );
 
-tools.plain<Record<string, never>>(
+tools.plain<{ game?: Game }>(
   'list_scenarios',
   {
     description:
-      'List the named combat scenarios understood by `simulate_scenario` and `compare_scenarios`. Each entry returns the underlying config option overrides applied.',
-    inputSchema: {},
+      'List the named combat scenarios understood by `simulate_scenario` and `compare_scenarios`. Each entry returns the underlying config option overrides applied. ' +
+      "Each game has its own presets (Path of Exile 2: charms instead of Fortification, no delirium, and boss_debuffed); `game` lists one game's (`{ game, count, scenarios }`), without it both games' are listed, each entry with its `game`. Needs no engine.",
+    inputSchema: {
+      game: z.enum(['poe1', 'poe2']).optional().describe("Only this game's presets (default: both games')."),
+    },
   },
-  async () => {
-    const scenarios = BuildSession.listScenarios();
+  async ({ game }) => {
+    if (game) {
+      const scenarios = BuildSession.listScenarios(game);
+      return { game, count: scenarios.length, scenarios };
+    }
+    const scenarios = GAMES.flatMap((g) => BuildSession.listScenarios(g).map((s) => ({ game: g, ...s })));
     return { count: scenarios.length, scenarios };
   },
 );
@@ -1054,11 +1070,12 @@ tools.engine<{ scenario: string }>(
   'simulate_scenario',
   {
     description:
-      "Apply a named combat scenario preset (e.g. 'mapping', 'pinnacle_boss') as set_config would and return the stat diff vs the current config, evaluated through Path of Building's own calculator in milliseconds; the build never changes.",
+      "Apply a named combat scenario preset (e.g. 'mapping', 'pinnacle_boss') as set_config would and return the stat diff vs the current config, evaluated through Path of Building's own calculator in milliseconds; the build never changes. " +
+      "The preset is the game's own (see `list_scenarios`): Path of Exile 2 has no delirium and adds boss_debuffed; a name of the other game only is refused.",
     inputSchema: {
       scenario: z
         .enum(SCENARIO_NAMES)
-        .describe('Scenario preset name (see `list_scenarios`).'),
+        .describe("Scenario preset name of the build's game (see `list_scenarios`)."),
     },
   },
   async ({ scenario }, session) => {
@@ -1101,7 +1118,8 @@ tools.engine<{ buffs: Record<string, boolean | number | string> }>(
   'toggle_buffs',
   {
     description:
-      "Toggle individual buffs / charges (as config options) and return the stat impact, evaluated through Path of Building's own calculator in milliseconds; the build never changes. Friendly aliases: powerCharges, frenzyCharges, enduranceCharges, onslaught, fortify, flasks (the \"while using a flask\" condition, not which flask slots are active: see set_flask_active / evaluate_changes `flasks`), unholyMight; raw PoB config keys also accepted.",
+      "Toggle individual buffs / charges (as config options) and return the stat impact, evaluated through Path of Building's own calculator in milliseconds; the build never changes. Friendly aliases: powerCharges, frenzyCharges, enduranceCharges, onslaught, fortify, flasks (the \"while using a flask\" condition, not which flask slots are active: see set_flask_active / evaluate_changes `flasks`), unholyMight; raw PoB config keys also accepted. " +
+      'Path of Exile 2 (no fortify): also charms (the "while using a charm" condition), shocked / chilled (you), enemyShocked, enemyChilled, enemyFrozen, electrocuted, armourBreak (brokenArmour: the amount), fireExposure, coldExposure, lightningExposure, enemyDazed, enemyHeavyStunned, enemyIntimidated, enemyCrushed, elusive, tailwind, rage, fullLife, enemyFullLife.',
     inputSchema: {
       buffs: z
         .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
@@ -1122,7 +1140,8 @@ tools.engine<{ focus?: 'defense' | 'offense' | 'qol' | 'balance' }>(
   'diagnose_build',
   {
     description:
-      'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found.',
+      'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found. ' +
+      'Path of Exile 2: resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical, a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
     inputSchema: {
       focus: z
         .enum(['defense', 'offense', 'qol', 'balance'])
@@ -1144,8 +1163,10 @@ tools.engine<{ slot?: string; modSlots?: number }>(
       `An inactive flask slot, or a flask that adds nothing to DPS or EHP (recovery and movement speed are part of neither), is listed unranked (priority null, with a note); at most ${MAX_SUGGEST_TREE_JEWELS} passive-tree jewel sockets are measured per call (each takes a full recalculation, ~0.3-0.5 s), the others are listed unmeasured (priority and contributions null, with a note). Empty jewel and abyssal sockets and empty Wickerman slots are listed unranked after the measured slots (priority null, with a note) and get suggestedMods / suggestedViscera only when asked for with \`slot\`; empty gear and flask slots lead the ranking. ` +
       `The first modSlots slots Path of Building's trade query generator supports (default ${DEFAULT_MOD_SLOTS}; the given slot when \`slot\` is set) get suggestedMods: the mods it weighs highest for that slot on this build ({mod, weight}: weight = stat-score gain per 1 point of the mod, FullDPS 1 + TotalEHP 0.5; listed by a typical roll's gain), about 0.5-1 s a slot. ` +
       'Grafts and tinctures are weighed from Path of Building\'s graft / tincture mods (its trade data has no category for them); Wickerman slots get suggestedViscera instead ({name, score}: the best Viscera parts for the slot, as generate_trade_search ranks them, about 2 s). Empty flask and graft slots get a modsError instead. ' +
-      'A slot that cannot be measured is listed last with an `error`. Returns `suggestions` (ranked slots first, highest priority first, empty gear / flask slots before equipped ones; then unranked equipped slots; then empty jewel / abyssal sockets; then errors): slot, kind (gear / flask / treeJewel / abyssal / treeGated), parentSlot (abyssal), active (flask), currentItemName, empty, dpsContribution, ehpContribution, priority (0-100), note, suggestedMods / suggestedViscera / modsError; ' +
-      'list_equipped_items / get_item_in_slot give the items themselves, generate_trade_search the full weighted search, stat_weights the worth of any mod line.',
+      'A slot that cannot be measured is listed last with an `error`. Returns `suggestions` (ranked slots first, highest priority first, empty gear / flask slots before equipped ones; then unranked equipped slots; then empty jewel / abyssal sockets; then errors): slot, kind (gear / flask / treeJewel / abyssal / treeGated; PoE2 also charm / jewel / limb), parentSlot (abyssal, jewel), active (flask, charm), currentItemName, empty, dpsContribution, ehpContribution, priority (0-100), note, suggestedMods / suggestedViscera / modsError; ' +
+      'list_equipped_items / get_item_in_slot give the items themselves, generate_trade_search the full weighted search, stat_weights the worth of any mod line. ' +
+      'Path of Exile 2: charm slots are kind charm (an inactive one is not measured, as flasks; an empty one past the free charm slots is unranked with a note), gear jewel sockets kind jewel (like abyssal sockets), Transcendent Limb slots kind limb (an empty one unranked; no mods to weigh); emptying an item that gives charm slots (the belt) is measured with the active charms past the slots left turned off (noted); suggested mods come from the PoE2 trade query generator of Path of Building, and flask and charm slots get a modsError (their mods move none of the weighed stats on most builds) unless asked for with `slot`. ' +
+      CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       slot: z.string().optional().describe('Focus on one slot (e.g. "Body Armour", "Flask 2", "Jewel 26725", "Belt Abyssal Socket 1"). Omit for all slots.'),
       modSlots: z.number().int().min(0).max(10).optional()

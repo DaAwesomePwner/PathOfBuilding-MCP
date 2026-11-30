@@ -190,8 +190,8 @@ async function main(): Promise<void> {
       `registered tools and TOOL_GAMES differ: ${names.filter((n) => !(n in TOOL_GAMES))} / ${Object.keys(TOOL_GAMES).filter((n) => !names.includes(n))}`,
     );
     // Tools without an engine (and without a game argument of their own).
-    // list_samples is a plain tool whose own optional `game` filters the list.
-    const noGameArg = new Set(['list_scenarios', 'remove_sample_builds']);
+    // list_samples and list_scenarios are plain tools whose own optional `game` filters the list.
+    const noGameArg = new Set(['remove_sample_builds']);
     for (const t of tools.tools) {
       const tag = TOOL_GAME_TAGS[TOOL_GAMES[t.name]];
       assert(t.description?.startsWith(`${tag} `), `${t.name}: description does not start with ${tag}`);
