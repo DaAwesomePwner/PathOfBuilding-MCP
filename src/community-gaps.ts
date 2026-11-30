@@ -392,6 +392,7 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
         'supports replace each support of your main group (and are added when it has fewer than 6 gems) at the sample\'s usual level / quality. ' +
         'Ranking: `rankBy` (stat key, default CombinedDPS) or `objective` {weights, mode} as evaluate_changes (not both). `filter` {ascendancy, mainSkill, minLevel} narrows the sample first. ' +
         `At most ${MAX_GAP_VARIANTS} what-ifs (${MAX_GAP_FALLBACKS} full recalculations) per call; gaps past that are listed unmeasured (note "${BUDGET_NOTE}"). ` +
+        "The sample must hold builds of the loaded build's game (list_samples shows each sample's `game`); a sample of the other game is refused. " +
         'Stale sample builds (read with another PoB version) are read again first in a short-lived second engine. ' +
         'Returns { sample: {name, size, used, filter, mainSkillMatched, ascendancies, mainSkills, levelMedian}, rankBy | objective, base, gear, tree, gems, settings, more (rows cut by maxPerCategory), ' +
         'uncommon: {gear, tree, gems} (yours, used by < 10% of the sample), notes }. ' +

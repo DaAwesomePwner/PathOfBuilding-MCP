@@ -32,8 +32,12 @@ const NOW = '2026-11-27T00:00:00.000Z';
 function build(id: string, extra: Partial<SampleBuild> = {}): SampleBuild {
   return { id, source: 'code', code: `code-${id}`, addedAt: NOW, ...extra };
 }
-function emptyFile(name: string): SampleFile {
-  return { version: 1, name, createdAt: NOW, updatedAt: NOW, builds: [] };
+function emptyFile(name: string, game: 'poe1' | 'poe2' = 'poe1'): SampleFile {
+  return { version: 2, game, name, createdAt: NOW, updatedAt: NOW, builds: [] };
+}
+/** A file as the store wrote it before PoE2 support. */
+function v1Json(name: string, builds: SampleBuild[] = []): string {
+  return JSON.stringify({ version: 1, name, createdAt: NOW, updatedAt: NOW, builds });
 }
 async function rejects(p: Promise<unknown>, re?: RegExp): Promise<UserError> {
   try {
@@ -166,6 +170,8 @@ async function main(): Promise<void> {
     const cases: Array<[string, string]> = [
       ['broken', '{ not json'],
       ['schema', JSON.stringify({ version: 2, name: 'Schema', builds: [] })],
+      ['future', JSON.stringify({ ...emptyFile('Future'), version: 3 })],
+      ['badgame', JSON.stringify({ ...emptyFile('Badgame'), game: 'poe3' })],
       ['mismatch', JSON.stringify(emptyFile('Other Name'))],
       ['dupes', JSON.stringify({ ...emptyFile('Dupes'), builds: [build('aaaaaaaaaaaa'), build('aaaaaaaaaaaa')] })],
     ];
@@ -179,7 +185,7 @@ async function main(): Promise<void> {
       assert.ok(readFileSync(file).equals(Buffer.from(text)), `${name}: bytes unchanged`);
     }
     const listed = await store.list();
-    assert.equal(listed.length, 5);
+    assert.equal(listed.length, 7);
     const broken = listed.find((l) => l.name === 'broken');
     assert.ok(broken?.error?.includes(path.join(dir, 'broken.json')));
     assert.equal(listed.find((l) => l.name === 'Good')?.error, undefined);
@@ -266,7 +272,9 @@ async function main(): Promise<void> {
       ['bad id', (f) => ({ ...f, builds: [build('NOT-HEX')] })],
       ['bad source', (f) => ({ ...f, builds: [{ ...build('bbbbbbbbbbbb'), source: 'poe.ninja' as SampleBuild['source'] }] })],
       ['duplicate ids', (f) => ({ ...f, builds: [build('bbbbbbbbbbbb'), build('bbbbbbbbbbbb')] })],
-      ['wrong version', (f) => ({ ...f, version: 2 as unknown as 1 })],
+      ['wrong version', (f) => ({ ...f, version: 1 as unknown as 2 })],
+      ['wrong game', (f) => ({ ...f, game: 'poe3' as unknown as 'poe1' })],
+      ['changed game', (f) => ({ ...f, game: 'poe2' })],
     ];
     for (const [what, mutate] of bugs) {
       await assert.rejects(store.update('Valid', (f) => ({ file: mutate(f!), result: 0 })), plainError, `${what}: plain Error`);
@@ -342,6 +350,63 @@ async function main(): Promise<void> {
     assert.ok(!existsSync(stale), 'stale tmp removed');
     assert.ok(existsSync(fresh), 'recent tmp kept (a writer may still be running)');
     assert.ok(existsSync(other), 'unrelated files untouched');
+  }
+
+  // ---- game: v2 files, v1 files read as PoE1 and rewritten as v2 only when saved
+  {
+    const { store, dir } = freshStore();
+    mkdirSync(dir, { recursive: true });
+    // A new sample keeps the game it was created with, and the file says so.
+    await store.update('Two', () => ({ file: { ...emptyFile('Two', 'poe2'), builds: [build('aaaaaaaaaaaa')] }, result: 0 }), { create: true });
+    const two = JSON.parse(readFileSync(path.join(dir, 'two.json'), 'utf8')) as { version: number; game: string };
+    assert.equal(two.version, 2);
+    assert.equal(two.game, 'poe2');
+    assert.equal((await store.get('Two')).game, 'poe2');
+    // Its game cannot change afterwards (a bug of the caller, not a user error).
+    await assert.rejects(
+      store.update('Two', (f) => ({ file: { ...f!, game: 'poe1' }, result: 0 })),
+      (e: unknown) => e instanceof Error && !(e instanceof UserError) && /must keep the sample's game \(PoE2, got PoE1\)/.test(e.message)
+    );
+    assert.equal((await store.get('Two')).game, 'poe2');
+    // A v1 file reads as PoE1; reading, listing and finding leave its bytes alone.
+    const oldText = v1Json('Old Sample', [build('bbbbbbbbbbbb'), build('cccccccccccc')]);
+    const oldFile = path.join(dir, 'old-sample.json');
+    writeFileSync(oldFile, oldText);
+    const old = await store.get('Old Sample');
+    assert.equal(old.game, 'poe1');
+    assert.equal(old.version, 2);
+    assert.deepEqual(old.builds.map((b) => b.id), ['bbbbbbbbbbbb', 'cccccccccccc']);
+    assert.equal((await store.find('Old Sample'))?.game, 'poe1');
+    const rows = await store.list();
+    assert.deepEqual(rows.map((r) => [r.name, r.game, r.count]), [['Old Sample', 'poe1', 2], ['Two', 'poe2', 1]]);
+    const summarized = await store.listWith((f) => f.game);
+    assert.deepEqual(summarized.map((r) => r.summary), ['poe1', 'poe2']);
+    assert.equal(readFileSync(oldFile, 'utf8'), oldText, 'reading leaves a v1 file as it is');
+    // Saving rewrites it as v2 with game poe1, builds kept.
+    await store.update('Old Sample', (f) => ({ file: { ...f!, builds: f!.builds.slice(0, 1) }, result: 0 }));
+    const rewritten = JSON.parse(readFileSync(oldFile, 'utf8')) as { version: number; game: string; builds: Array<{ id: string }> };
+    assert.equal(rewritten.version, 2);
+    assert.equal(rewritten.game, 'poe1');
+    assert.deepEqual(rewritten.builds.map((b) => b.id), ['bbbbbbbbbbbb']);
+    // A failing update leaves a v1 file as it was.
+    const keep = v1Json('Keep V1', [build('dddddddddddd')]);
+    const keepFile = path.join(dir, 'keep-v1.json');
+    writeFileSync(keepFile, keep);
+    await rejects(add(store, 'Keep V1', ...Array.from({ length: MAX_SAMPLE_BUILDS }, (_, i) => build(hexId(i + 1)))), /at most 50 builds/);
+    assert.equal(readFileSync(keepFile, 'utf8'), keep, 'a refused update leaves a v1 file as it is');
+    // Caps are the same for both games.
+    for (let i = 0; i < MAX_SAMPLE_BUILDS; i++) {
+      await store.update('Cap Two', (f) => ({ file: { ...(f ?? emptyFile('Cap Two', 'poe2')), builds: [...(f?.builds ?? []), build(hexId(i))] }, result: 0 }), { create: true });
+    }
+    await rejects(
+      store.update('Cap Two', (f) => ({ file: { ...f!, builds: [...f!.builds, build('ffffffffffff')] }, result: 0 })),
+      /at most 50 builds/
+    );
+    // delete reports the game (nothing for a file that does not validate).
+    assert.equal(await store.delete('Two'), 'poe2');
+    assert.equal(await store.delete('Keep V1'), 'poe1');
+    writeFileSync(path.join(dir, 'broken.json'), '{ no');
+    assert.equal(await store.delete('Broken'), undefined);
   }
 
   console.log('sample-store tests passed');

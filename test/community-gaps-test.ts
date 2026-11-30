@@ -37,6 +37,9 @@
 //  12. compareSnapshot gapContext reads the weapon set in use (1, then 2 on
 //      the fixture switched to its second set): the Weapon 1 gap is measured
 //      in Weapon 1 Swap, its note naming Weapon 2 Swap.
+//  13. A sample of the other game (PoE2) than the loaded build's (PoE1) is a
+//      UserError naming both games, before anything is read or measured; the
+//      sample file and the build are untouched (also over MCP).
 //   9. Over MCP: the tool is listed read-only and replies compact JSON.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -122,6 +125,7 @@ Item Level: 84
 Has 1 Abyssal Socket
 +70 to maximum Life`;
 const SAMPLE = 'Vortex Gaps';
+const POE2_SAMPLE = 'PoE2 Gaps Sample';
 const MAIN_GROUP = 5;
 const SWIFT_INDEX = 3;
 
@@ -432,6 +436,27 @@ async function main(): Promise<void> {
     const evM = await run((s) => evaluateChanges(s, { variants: [mRow.apply as never], stats: ['CombinedDPS', 'TotalEHP', 'Life'] }));
     assert(evM.results[0].error === undefined && evM.results[0].delta!.CombinedDPS === mRow.delta, `mastery parity: ${JSON.stringify([mRow, evM.results[0]])}`);
     log('PASS');
+
+    log('Test 13: a sample of another game than the loaded build is refused');
+    const stamp = '2026-01-01T00:00:00.000Z';
+    await store.update(POE2_SAMPLE, () => ({
+      file: {
+        version: 2 as const, game: 'poe2' as const, name: POE2_SAMPLE, createdAt: stamp, updatedAt: stamp,
+        builds: [{ id: '123456789abc', source: 'code' as const, code: 'x', addedAt: stamp }],
+      },
+      result: null,
+    }), { create: true });
+    const sampleBytes = readFileSync(path.join(store.dir, 'poe2-gaps-sample.json'), 'utf8');
+    const gState = await liveState();
+    await expectUserError(report({ sample: POE2_SAMPLE }),
+      /Sample "PoE2 Gaps Sample" holds PoE2 \(Path of Exile 2\) builds, but the loaded build is PoE1 \(Path of Exile 1\): community_gap_report compares the loaded build with a sample of the same game/,
+      'PoE2 sample, PoE1 build');
+    assert(readFileSync(path.join(store.dir, 'poe2-gaps-sample.json'), 'utf8') === sampleBytes, 'the refusal changed the sample file');
+    assert((await liveState()) === gState, 'the refusal changed the build, undo depth or journal');
+    // list_samples tells the game, so the user can pick a fitting sample.
+    const gameRows = ((await listSamples(engine, store, { game: 'poe1' })) as { samples: Array<{ name: string; game: string }> }).samples;
+    assert(gameRows.length >= 1 && gameRows.every((x) => x.game === 'poe1' && x.name !== POE2_SAMPLE), `poe1 samples: ${JSON.stringify(gameRows)}`);
+    log('PASS');
   } finally {
     await engine.shutdown();
   }
@@ -456,6 +481,9 @@ async function main(): Promise<void> {
     const res = await client.callTool({ name: 'community_gap_report', arguments: { sample: SAMPLE, categories: ['settings'] } });
     const text = (res.content as Array<{ text: string }>)[0].text;
     assert(!res.isError && !text.includes('\n') && JSON.parse(text).settings.some((r: Row) => r.name === 'usePowerCharges'), `over MCP: ${text.slice(0, 300)}`);
+    const other = await client.callTool({ name: 'community_gap_report', arguments: { sample: POE2_SAMPLE } });
+    const otherText = (other.content as Array<{ text: string }>)[0].text;
+    assert(other.isError && /holds PoE2 \(Path of Exile 2\) builds, but the loaded build is PoE1/.test(otherText), `PoE2 sample over MCP: ${otherText.slice(0, 300)}`);
   } finally {
     await client.close();
   }
