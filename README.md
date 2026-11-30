@@ -60,7 +60,7 @@ claude mcp add --env POB_PATH="C:\Users\you\AppData\Roaming\Path of Building Com
 
 ## Configuration
 
-Paths are resolved per game in this order: **environment variable → saved config → auto-detect**. An install of the other game is never used: from an env var or the saved config it is refused with a message naming the right variable or `game`, and auto-detect skips it.
+Paths are resolved per game in this order: **environment variable → saved config → auto-detect**. An install of the other game is never used: from an env var it is refused with a message naming the right variable or `game`; a saved path of the other game, or one auto-detect finds, is skipped and the search goes on.
 
 | Env var              | Purpose | Default |
 |----------------------|---------|---------|
