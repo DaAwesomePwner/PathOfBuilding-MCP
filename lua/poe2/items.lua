@@ -34,8 +34,11 @@
 --     active charms than the limit is a user error, whatever it changes (its
 --     numbers could not be reproduced by the commit), also while the
 --     committed build is over the limit: turning a charm off in the same
---     variant lets it run. A committed change that leaves too many active
---     gets a note (swap_item,
+--     variant lets it run. Tools that search many what-ifs and cannot change
+--     the charm state (find_best_next_nodes, plan_passive_points,
+--     find_optimal_links, ...) are refused up front while the committed build
+--     is over the limit (gameCompat.whatIfBlock). A committed change that
+--     leaves too many active gets a note (swap_item,
 --     unequip_item, set_flask_active, apply_changes, set_config,
 --     allocate_nodes / deallocate_nodes).
 return function(ctx)
@@ -134,6 +137,13 @@ return function(ctx)
 	local function committedOverflow()
 		local env = build.calcsTab and build.calcsTab.mainEnv
 		return env and charmOverflow(env)
+	end
+
+	function gameCompat.whatIfBlock()
+		local o = committedOverflow()
+		if not o then return nil end
+		return overflowText(o, "") .. ", so no what-if on this build can be reproduced. Turn a charm off with "
+			.. "set_flask_active, or equip a belt with more charm slots, then try again"
 	end
 
 	function gameCompat.commitNote(note)

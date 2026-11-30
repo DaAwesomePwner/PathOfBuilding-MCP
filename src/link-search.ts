@@ -24,9 +24,12 @@
 // gems socketed in the skill gem. Supports go in at their one level and quality
 // 0. The active skill gem of the main group is kept as it is (every other gem
 // removed, then the supports added after it), so its level, quality, stat sets
-// and corruption stay and the evaluated group and the baseline agree; without
-// it in the main group it is added at its natural maximum capped at 20,
-// quality 0, stat set 1. Path of Building applies one support of a family per
+// and corruption stay and the evaluated group and the baseline agree; when
+// removing the other gems and adding the supports would take more gem changes
+// than the probe takes in one variant, the group is rebuilt (clear, add) with
+// the active gem at its level, quality and stat set, its corruption left out,
+// and the result says so in `note`; without it in the main group it is added
+// at its natural maximum capped at 20, quality 0, stat set 1. Path of Building applies one support of a family per
 // group, so locked supports must not share a family, pool supports sharing a
 // family with a locked one are left out, the pool keeps the best single of
 // each family, and no combination holds two of one. After the combination
@@ -92,6 +95,8 @@ export interface OptimalLinksResult {
   mainGroup: { index: number; gems: string[] };
   /** The main group as evaluated for bestDPS: the active skill, the locked supports, bestCombination, with levels. */
   bestGroup: Array<{ name: string; level: number; quality: number; statSet?: number; corruptLevel?: number }>;
+  /** PoE2: the main group was rebuilt instead of keeping its active gem as it is (see the header). */
+  note?: string;
   /** PoE2: lineage supports of bestGroup also socketed in another enabled group (Path of Building allows one of each). */
   lineageConflict?: Array<{ name: string; groups: number[] }>;
   /** The pool: the best single supports (active skill + locked supports + that one), best first. */
@@ -188,18 +193,25 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   const removals: ProbeGemChange[] = current
     ? main.gems.filter((g) => g.index !== current.index).map((g) => g.index).sort((a, b) => b - a).map((index) => ({ op: 'remove', group, index }))
     : [];
-  const keep = current !== undefined && removals.length + locked.length + opts.supportSlots <= MAX_GEM_CHANGES ? current : undefined;
-  if (keep?.level !== undefined) levelOf.set(active.name, keep.level);
+  // supportSlots counts the locked supports: the adds are at most supportSlots.
+  const keep = current !== undefined && removals.length + opts.supportSlots <= MAX_GEM_CHANGES ? current : undefined;
+  if (current?.level !== undefined) levelOf.set(active.name, current.level);
+  const rebuiltNote =
+    current !== undefined && keep === undefined
+      ? `The main group has ${main.gems.length} gems, more than one evaluation can remove, so it was rebuilt: ${active.name} keeps its level, quality and stat set` +
+        (current.corruptLevel ? ` but not its corruption level (${current.corruptLevel > 0 ? '+' : ''}${current.corruptLevel}), so the numbers can differ from the group as it is` : '')
+      : undefined;
+  const noteField = rebuiltNote ? { note: rebuiltNote } : {};
   const gemSpec = (name: string): { name: string; level: number; quality: number; statSet?: number; corruptLevel?: number } => {
     const level = levelOf.get(name) ?? MAX_GEM_LEVEL;
     if (!poe2) return { name, level, quality: GEM_QUALITY };
-    if (name !== active.name || !keep) return { name, level, quality: 0 };
+    if (name !== active.name || !current) return { name, level, quality: 0 };
     return {
       name,
       level,
-      quality: keep.quality ?? 0,
-      ...(keep.statSet !== undefined ? { statSet: keep.statSet } : {}),
-      ...(keep.corruptLevel !== undefined ? { corruptLevel: keep.corruptLevel } : {}),
+      quality: current.quality ?? 0,
+      ...(current.statSet !== undefined ? { statSet: current.statSet } : {}),
+      ...(keep?.corruptLevel !== undefined ? { corruptLevel: keep.corruptLevel } : {}),
     };
   };
   const addOf = (name: string): ProbeGemChange => {
@@ -264,6 +276,7 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
       ...lineageConflicts(locked),
       singleSupportDPS: [],
       topAlternatives: [{ combo: [], dps: r.dps }],
+      ...noteField,
       search: { method: 'exhaustive', supportsEvaluated: 0, poolSize: 0, exhaustiveOver: 0, combinationsEvaluated: 1 },
     };
   }
@@ -401,6 +414,7 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     ...lineageConflicts([...locked, ...winner.combo]),
     singleSupportDPS: ranked.slice(0, pool.length),
     topAlternatives,
+    ...noteField,
     search: {
       method,
       supportsEvaluated: eligible.length,

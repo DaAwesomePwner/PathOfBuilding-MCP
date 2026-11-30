@@ -244,6 +244,39 @@ async function test0FamilyPass(): Promise<void> {
   } };
   const poe1 = await findOptimalLinks(poe1Deps, { activeSkill: 'Act', supportSlots: 2, constraints: [] });
   assert(poe1.search.familySwapsEvaluated === undefined, 'no family pass on PoE1');
+  // A main group too big to keep the active gem within one variant's gem changes (19 removals + 2 adds > 20):
+  // rebuilt with the active gem's level, quality and stat set, and a note.
+  const big = Array.from({ length: 19 }, (_, i) => ({ index: i + 2, name: `X${i}`, isSupport: true, enabled: true, level: 1, quality: 0 }));
+  const rebuiltDeps = {
+    send: async <T>(command: object): Promise<T> => {
+      if ((command as { cmd: string }).cmd !== 'getSocketGroups') return deps.send<T>(command);
+      return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+        { index: 1, name: 'Act', isSupport: false, enabled: true, level: 18, quality: 7, statSet: 2, corruptLevel: 1 }, ...big,
+      ] }] } as T;
+    },
+    probe: async (request: ProbeRequest): Promise<ProbeResponse> => {
+      for (const v of request.variants) {
+        const gems = v.gems ?? [];
+        const act = gems[1];
+        assert(gems[0]?.op === 'clear' && act?.op === 'add' && act.name === 'Act' && act.level === 18 && act.quality === 7 && act.statSet === 2, `rebuilt group: ${JSON.stringify(gems)}`);
+      }
+      return { base: { CombinedDPS: 100 }, results: request.variants.map(() => ({ stats: { CombinedDPS: 100 } })) };
+    },
+  };
+  const rebuilt = await findOptimalLinks(rebuiltDeps, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  assert(/rebuilt: Act keeps its level, quality and stat set but not its corruption level \(\+1\)/.test(rebuilt.note ?? ''), `rebuilt note: ${rebuilt.note}`);
+  assert(rebuilt.bestGroup[0].level === 18 && rebuilt.bestGroup[0].statSet === 2 && rebuilt.bestGroup[0].corruptLevel === undefined, `rebuilt bestGroup: ${JSON.stringify(rebuilt.bestGroup[0])}`);
+  // 18 other gems + 2 adds = 20 changes: still kept (the locked supports count once).
+  const fits = await findOptimalLinks({ ...rebuiltDeps, send: async <T>(command: object): Promise<T> => {
+    if ((command as { cmd: string }).cmd !== 'getSocketGroups') return deps.send<T>(command);
+    return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+      { index: 1, name: 'Act', isSupport: false, enabled: true, level: 18, quality: 7, statSet: 2 }, ...big.slice(0, 17), { index: 19, name: 'B', isSupport: true, enabled: true, level: 1, quality: 0 },
+    ] }] } as T;
+  }, probe: async (request: ProbeRequest): Promise<ProbeResponse> => {
+    assert(request.variants.every((v) => v.gems?.[0]?.op === 'remove' && v.gems.length <= 20), 'kept within 20 changes');
+    return { base: { CombinedDPS: 100 }, results: request.variants.map(() => ({ stats: { CombinedDPS: 100 } })) };
+  } }, { activeSkill: 'Act', supportSlots: 2, constraints: ['B'], game: 'poe2' });
+  assert(fits.note === undefined, `no note when kept: ${fits.note}`);
   log('  ok');
 }
 

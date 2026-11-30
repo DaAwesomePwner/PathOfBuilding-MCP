@@ -14,7 +14,8 @@
 //   2. Charms: set_flask_active on charm slots (refusals, unchanged, undo,
 //      crash replay); compare_items `activate` and the inactive-slot refusal;
 //      the charm limit (every what-if over it refused, also in a multi-variant
-//      call while the build is over it; commits noted, listings noted).
+//      call while the build is over it; the what-if search tools refused up
+//      front with the remedy; commits noted, listings noted).
 //   3. Parity, bit exact: evaluate_changes (probe) vs apply_changes vs
 //      swap_item (+ set_flask_active / allocate_nodes) for gear, a charm, a
 //      Mana flask, a jewel in a gear jewel socket and in a passive-tree
@@ -308,6 +309,27 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(cap.test(capped.note ?? '') && /taken in no defined order/.test(capped.note ?? ''), `commit note: ${capped.note}`);
   const listed = (await session.listEquippedItems()).filter((i) => i.kind === 'charm');
   assert(listed.length === 3 && listed.every((i) => cap.test(i.note ?? '')), `listing notes: ${JSON.stringify(listed.map((i) => i.note))}`);
+  // Tools that search what-ifs and cannot change the charm state are refused up front, with the overflow and
+  // its remedy (every what-if they would run is refused); tools with per-row errors keep the charm text there.
+  const overCap = new RegExp(`cannot run on this build: ${cap.source}.*no what-if on this build can be reproduced. Turn a charm off with set_flask_active, or equip a belt with more charm slots`);
+  const beforeRefusals = await state(session, bridge);
+  const refused: Array<[string, () => Promise<unknown>]> = [
+    ['find_best_next_nodes', () => session.findBestNextNodes()],
+    ['find_worst_allocated_nodes', () => session.findWorstAllocatedNodes()],
+    ['plan_passive_points', () => session.planPassivePoints({ points: 2 })],
+    ['plan_respec', () => session.planRespec([TREE_SOCKET], true, ['Life'])],
+    ['find_optimal_links', () => session.findOptimalLinks('Lightning Arrow', 2)],
+    ['compare_supports', () => session.compareSupports(2, ['Pierce II'])],
+    ['simulate_passive_change', () => session.simulatePassiveChange([TREE_SOCKET])],
+    ['evaluate_keystone', () => session.evaluateKeystone('Chaos Inoculation')],
+  ];
+  for (const [tool, fn] of refused) {
+    await expectUserError(`${tool} over the cap`, fn, new RegExp(`^${tool} ${overCap.source}`));
+  }
+  await expectUserError('swap_gem over the cap', () => session.swapGemWithDiff(2, 2, 'Pierce II'), cap);
+  const levelRows = await session.evaluateGemLevelReport(2, 1, [19, 20]);
+  assert(levelRows.scaling.every((r) => r.error !== null && cap.test(r.error)), `evaluate_gem_levels rows: ${JSON.stringify(levelRows.scaling)}`);
+  assertSameState('after the refusals', await state(session, bridge), beforeRefusals);
   const slotNotes = (await session.getValidSlots()).filter((s) => s.kind === 'charm');
   assert(slotNotes.every((s) => cap.test(s.note ?? '')), 'list_valid_slots notes too');
   // While the build is over the cap, every what-if that stays over it is refused, whatever it changes: one call

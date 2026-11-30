@@ -164,6 +164,10 @@ function gameCompat.commitNote(note) return note end
 -- full-recalc env) is not reproducible (PoE2: more active charms than the
 -- charm limit), else nil.
 function gameCompat.whatIfRefusal(_env, _checked) return nil end
+-- Why no what-if on the committed build can be reproduced (PoE2: more active
+-- charms than the charm limit), for the search tools to refuse up front;
+-- nil when what-ifs can run.
+function gameCompat.whatIfBlock() return nil end
 -- The mod config Calcs.lua sums a "Spec:<X>Inc" output with (PoB: the tree's
 -- mods; PoB-PoE2 sums Spec:LifeInc over every source).
 function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
@@ -6145,6 +6149,11 @@ local DISPATCH = {
 	-- command carries none (set_config, the passive tree edits).
 	commitNote = {
 		handler = function(_cmd) return { note = gameCompat.commitNote(nil) } end,
+	},
+	-- Why what-ifs on the committed build cannot be reproduced (PoE2: the
+	-- charm limit), or nothing; the search tools refuse up front with it.
+	whatIfBlock = {
+		handler = function(_cmd) return { refusal = gameCompat.whatIfBlock() } end,
 	},
 	restoreConfig = {
 		handler = function(cmd) ConfigTables.restoreInput(cmd.input or { }, cmd.token) return { } end,

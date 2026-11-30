@@ -2181,6 +2181,7 @@ export class BuildSession {
     treeOpts: TreeAllocOptions = {},
   ): Promise<{ statDiff: StatDiff; valid: boolean; validationErrors: string[]; before: Stats; after: Stats }> {
     return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('simulate_passive_change');
       const resolver = new NodeNameResolver((command) => this.bridge.send(command));
       const allocIds = await resolver.resolveAll(allocate, 'allocate');
       const deallocIds = await resolver.resolveAll(deallocate, 'deallocate');
@@ -2262,9 +2263,10 @@ export class BuildSession {
     rankBy: RankBy = 'perPoint',
     treeOpts: { weaponSet?: 1 | 2; attribute?: AttributeKey } = {},
   ): Promise<TreeSearchResult> {
-    return this.withLock(() =>
-      findBestNextNodes(this.treeSearchDeps(), { count, optimizeFor, includeJewelSockets, maxPoints, rankBy, ...treeOpts }),
-    );
+    return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('find_best_next_nodes');
+      return findBestNextNodes(this.treeSearchDeps(), { count, optimizeFor, includeJewelSockets, maxPoints, rankBy, ...treeOpts });
+    });
   }
 
   /**
@@ -2277,7 +2279,22 @@ export class BuildSession {
     optimizeFor = 'CombinedDPS',
     rankBy: RankBy = 'perPoint',
   ): Promise<TreeSearchResult> {
-    return this.withLock(() => findWorstAllocatedNodes(this.treeSearchDeps(), { count, optimizeFor, rankBy }));
+    return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('find_worst_allocated_nodes');
+      return findWorstAllocatedNodes(this.treeSearchDeps(), { count, optimizeFor, rankBy });
+    });
+  }
+
+  /**
+   * PoE2: tools that search many what-ifs and cannot change the charm state
+   * are refused up front while the committed build has more active charms
+   * than the charm limit (every what-if would be refused: lua/poe2/items.lua),
+   * with the overflow and its remedy. Nothing on PoE1.
+   */
+  private async refuseUnreproducibleWhatIfsUnlocked(tool: string): Promise<void> {
+    if (this.game !== 'poe2') return;
+    const res = await this.bridge.send<{ ok: true; refusal?: unknown }>({ cmd: 'whatIfBlock' });
+    if (typeof res.refusal === 'string') throw new UserError(`${tool} cannot run on this build: ${res.refusal}`);
   }
 
   private treeSearchDeps(): { send<T>(command: object): Promise<T>; probe(request: ProbeRequest): Promise<ProbeResponse> } {
@@ -2292,11 +2309,12 @@ export class BuildSession {
   async planPassivePoints(opts: PlanPointsOptions): Promise<PlanPointsResult> {
     if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
     validatePlanOptions(opts);
-    return this.withLock(() =>
-      this.withPlanTreeScopeUnlocked('plan_passive_points', (resetTree) =>
+    return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('plan_passive_points');
+      return this.withPlanTreeScopeUnlocked('plan_passive_points', (resetTree) =>
         planPassivePoints({ ...this.treeSearchDeps(), resetTree }, opts),
-      ),
-    );
+      );
+    });
   }
 
   /**
@@ -2311,8 +2329,9 @@ export class BuildSession {
     if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
     if (target.length === 0) throw new UserError('target needs at least one node');
     if (target.length > MAX_RESPEC_TARGET) throw new UserError(`target has ${target.length} nodes; at most ${MAX_RESPEC_TARGET}`);
-    return this.withLock(() =>
-      this.withPlanTreeScopeUnlocked('plan_respec', async (resetTree) => {
+    return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('plan_respec');
+      return this.withPlanTreeScopeUnlocked('plan_respec', async (resetTree) => {
         const readBase = async (): Promise<Stats> => (await this.probeUnlocked({ stats: keys, variants: [] })).base;
         const points = async (): Promise<PassiveTreeSummary> =>
           (await this.bridge.send<{ ok: true; summary: PassiveTreeSummary }>({ cmd: 'getPassiveTreeSummary' })).summary;
@@ -2337,8 +2356,8 @@ export class BuildSession {
           keep = [...keep, ...res.readded];
         }
         return { ...res, before, after: await readBase(), pointsBefore, pointsAfter: await points() };
-      }),
-    );
+      });
+    });
   }
 
   /**
@@ -2377,6 +2396,7 @@ export class BuildSession {
    */
   async evaluateKeystone(keystoneName: string): Promise<KeystoneEvaluation> {
     return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('evaluate_keystone');
       const lookup = await this.bridge.send<{ ok: true; node: TreeNodeInfo | null }>({
         cmd: 'getNodeInfo',
         name: keystoneName,
@@ -2601,6 +2621,7 @@ export class BuildSession {
     candidates: string[],
   ): Promise<SupportComparison> {
     return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('compare_supports');
       const group = (await this.socketGroupsUnlocked())[skillGroupIndex - 1];
       if (!group) throw new UserError(`Skill group ${skillGroupIndex} not found`);
       const supports = group.gems.filter((g) => g.isSupport && g.enabled);
@@ -2758,12 +2779,13 @@ export class BuildSession {
         `availableSlots ${availableSlots + 1} is more than a Path of Exile 2 skill gem takes: at most ${POE2_MAX_LINK_SLOTS} (the skill gem and 5 support gems)`,
       );
     }
-    return this.withLock(() =>
-      findOptimalLinks(
+    return this.withLock(async () => {
+      await this.refuseUnreproducibleWhatIfsUnlocked('find_optimal_links');
+      return findOptimalLinks(
         { send: (command) => this.bridge.send(command), probe: (request) => this.probeUnlocked(request) },
         { activeSkill, supportSlots: availableSlots, constraints, topN: options.topN, topAlternatives: options.topAlternatives, game },
-      ),
-    );
+      );
+    });
   }
 
   // ------------------------------------------------------------------

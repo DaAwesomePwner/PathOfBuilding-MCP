@@ -34,7 +34,7 @@
 --     hooks, afterCommand, fingerprintLines).
 --   lua/poe2/items.lua: charm slots' active state, the charm limit, PoE2 slot
 --     refusal reasons and listing fields (slotChecks, gameCompat.refusalReason,
---     slotRow, commitNote, whatIfRefusal).
+--     slotRow, commitNote, whatIfRefusal, whatIfBlock).
 --   lua/poe2/skills.lua: gem and socket group fields (families, lineage,
 --     stat sets, spirit), stat sets, the active skill rule, gem assignments
 --     and skill warnings (gemRow, gemDataRow, hasStatSets, isActiveEffect,
