@@ -2292,9 +2292,15 @@ export class BuildSession {
    * with the overflow and its remedy. Nothing on PoE1.
    */
   private async refuseUnreproducibleWhatIfsUnlocked(tool: string): Promise<void> {
-    if (this.game !== 'poe2') return;
+    const block = await this.whatIfBlockUnlocked();
+    if (block !== undefined) throw new UserError(`${tool} cannot run on this build: ${block}`);
+  }
+
+  /** PoE2: why no what-if on the committed build can be reproduced (the charm limit), else undefined. */
+  private async whatIfBlockUnlocked(): Promise<string | undefined> {
+    if (this.game !== 'poe2') return undefined;
     const res = await this.bridge.send<{ ok: true; refusal?: unknown }>({ cmd: 'whatIfBlock' });
-    if (typeof res.refusal === 'string') throw new UserError(`${tool} cannot run on this build: ${res.refusal}`);
+    return typeof res.refusal === 'string' ? res.refusal : undefined;
   }
 
   private treeSearchDeps(): { send<T>(command: object): Promise<T>; probe(request: ProbeRequest): Promise<ProbeResponse> } {
@@ -2531,6 +2537,10 @@ export class BuildSession {
         return { stats: null, error: r.error.replace(/^gems\[\d+\]: /, '') };
       });
     }
+    // PoE2: the full-recalc path has no what-if check of its own, so while what-ifs on this build cannot be
+    // reproduced (more active charms than the charm limit) every variant is refused, as the probe refuses them.
+    const block = await this.whatIfBlockUnlocked();
+    if (block !== undefined) return variants.map(() => ({ stats: null, error: block }));
     const out: GemVariantResult[] = [];
     for (const changes of variants) {
       try {

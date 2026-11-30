@@ -277,6 +277,14 @@ async function test0FamilyPass(): Promise<void> {
     return { base: { CombinedDPS: 100 }, results: request.variants.map(() => ({ stats: { CombinedDPS: 100 } })) };
   } }, { activeSkill: 'Act', supportSlots: 2, constraints: ['B'], game: 'poe2' });
   assert(fits.note === undefined, `no note when kept: ${fits.note}`);
+  // A disabled active gem: added again, enabled, at its level, quality and stat set, with a note.
+  const disabled = await findOptimalLinks({ ...rebuiltDeps, send: async <T>(command: object): Promise<T> => {
+    if ((command as { cmd: string }).cmd !== 'getSocketGroups') return deps.send<T>(command);
+    return { groups: [{ index: 1, label: '', slotName: '', enabled: true, isMainGroup: true, gems: [
+      { index: 1, name: 'Act', isSupport: false, enabled: false, level: 18, quality: 7, statSet: 2 },
+    ] }] } as T;
+  } }, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  assert(/Act is disabled in the main group, so it was evaluated enabled/.test(disabled.note ?? '') && disabled.bestGroup[0].level === 18 && disabled.bestGroup[0].quality === 7, `disabled active gem: ${disabled.note} ${JSON.stringify(disabled.bestGroup[0])}`);
   log('  ok');
 }
 

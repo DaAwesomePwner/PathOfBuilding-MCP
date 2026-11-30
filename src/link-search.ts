@@ -28,8 +28,10 @@
 // removing the other gems and adding the supports would take more gem changes
 // than the probe takes in one variant, the group is rebuilt (clear, add) with
 // the active gem at its level, quality and stat set, its corruption left out,
-// and the result says so in `note`; without it in the main group it is added
-// at its natural maximum capped at 20, quality 0, stat set 1. Path of Building applies one support of a family per
+// and the result says so in `note`; a disabled one is added again, enabled,
+// at its level, quality and stat set (corruption left out), with a `note`;
+// without it in the main group it is added at its natural maximum capped at
+// 20, quality 0, stat set 1. Path of Building applies one support of a family per
 // group, so locked supports must not share a family, pool supports sharing a
 // family with a locked one are left out, the pool keeps the best single of
 // each family, and no combination holds two of one. After the combination
@@ -188,29 +190,34 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   }
   const group = mainIndex + 1;
 
-  // PoE2: the active skill gem of the main group, kept as it is (see the header).
-  const current = poe2 ? main.gems.find((g) => !g.isSupport && g.enabled && g.name === active.name) : undefined;
+  // PoE2: the active skill gem of the main group, kept as it is (see the header); a disabled one (`source`)
+  // lends its level, quality and stat set to the gem added in its place.
+  const source = poe2 ? (main.gems.find((g) => !g.isSupport && g.enabled && g.name === active.name) ?? main.gems.find((g) => !g.isSupport && g.name === active.name)) : undefined;
+  const current = source?.enabled ? source : undefined;
   const removals: ProbeGemChange[] = current
     ? main.gems.filter((g) => g.index !== current.index).map((g) => g.index).sort((a, b) => b - a).map((index) => ({ op: 'remove', group, index }))
     : [];
   // supportSlots counts the locked supports: the adds are at most supportSlots.
   const keep = current !== undefined && removals.length + opts.supportSlots <= MAX_GEM_CHANGES ? current : undefined;
-  if (current?.level !== undefined) levelOf.set(active.name, current.level);
-  const rebuiltNote =
-    current !== undefined && keep === undefined
-      ? `The main group has ${main.gems.length} gems, more than one evaluation can remove, so it was rebuilt: ${active.name} keeps its level, quality and stat set` +
-        (current.corruptLevel ? ` but not its corruption level (${current.corruptLevel > 0 ? '+' : ''}${current.corruptLevel}), so the numbers can differ from the group as it is` : '')
-      : undefined;
+  if (source?.level !== undefined) levelOf.set(active.name, source.level);
+  const corruptionLost = (g: { corruptLevel?: number }): string =>
+    g.corruptLevel ? ` but not its corruption level (${g.corruptLevel > 0 ? '+' : ''}${g.corruptLevel}), so the numbers can differ from the group as it is` : '';
+  let rebuiltNote: string | undefined;
+  if (current !== undefined && keep === undefined) {
+    rebuiltNote = `The main group has ${main.gems.length} gems, more than one evaluation can remove, so it was rebuilt: ${active.name} keeps its level, quality and stat set${corruptionLost(current)}`;
+  } else if (source !== undefined && current === undefined) {
+    rebuiltNote = `${active.name} is disabled in the main group, so it was evaluated enabled: the group was rebuilt with ${active.name} at its level, quality and stat set${corruptionLost(source)}; the baseline is the build as it is (the gem disabled)`;
+  }
   const noteField = rebuiltNote ? { note: rebuiltNote } : {};
   const gemSpec = (name: string): { name: string; level: number; quality: number; statSet?: number; corruptLevel?: number } => {
     const level = levelOf.get(name) ?? MAX_GEM_LEVEL;
     if (!poe2) return { name, level, quality: GEM_QUALITY };
-    if (name !== active.name || !current) return { name, level, quality: 0 };
+    if (name !== active.name || !source) return { name, level, quality: 0 };
     return {
       name,
       level,
-      quality: current.quality ?? 0,
-      ...(current.statSet !== undefined ? { statSet: current.statSet } : {}),
+      quality: source.quality ?? 0,
+      ...(source.statSet !== undefined ? { statSet: source.statSet } : {}),
       ...(keep?.corruptLevel !== undefined ? { corruptLevel: keep.corruptLevel } : {}),
     };
   };

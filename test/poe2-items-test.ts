@@ -329,6 +329,10 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   await expectUserError('swap_gem over the cap', () => session.swapGemWithDiff(2, 2, 'Pierce II'), cap);
   const levelRows = await session.evaluateGemLevelReport(2, 1, [19, 20]);
   assert(levelRows.scaling.every((r) => r.error !== null && cap.test(r.error)), `evaluate_gem_levels rows: ${JSON.stringify(levelRows.scaling)}`);
+  // Group 1 (Mirage Deadeye, granted by the passive tree) takes the full-recalculation path: refused the same way.
+  await expectUserError('swap_gem on a granted group over the cap', () => session.swapGemWithDiff(1, 1, 'Mirage Deadeye', 1), /no what-if on this build can be reproduced/);
+  const grantedRows = await session.evaluateGemLevelReport(1, 1, [1]);
+  assert(grantedRows.scaling.length === 1 && grantedRows.scaling[0].dps === null && cap.test(grantedRows.scaling[0].error ?? ''), `evaluate_gem_levels on a granted group: ${JSON.stringify(grantedRows.scaling)}`);
   assertSameState('after the refusals', await state(session, bridge), beforeRefusals);
   const slotNotes = (await session.getValidSlots()).filter((s) => s.kind === 'charm');
   assert(slotNotes.every((s) => cap.test(s.note ?? '')), 'list_valid_slots notes too');
