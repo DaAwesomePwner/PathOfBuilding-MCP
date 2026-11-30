@@ -49,6 +49,7 @@
     "test:new-build": "tsx test/new-build-test.ts",
     "test:poe2-core": "tsx test/poe2-core-test.ts",
     "test:poe2-routing": "tsx test/poe2-routing-test.ts",
+    "test:poe2-tree": "tsx test/poe2-tree-test.ts",
     "test:item-restore": "tsx test/item-restore-test.ts",
     "test:wickerman": "tsx test/wickerman-test.ts",
     "test:skills-restore": "tsx test/skills-restore-test.ts",

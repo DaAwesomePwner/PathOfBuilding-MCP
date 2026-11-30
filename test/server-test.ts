@@ -390,6 +390,20 @@ async function main(): Promise<void> {
     await refused('get_passive_tree', { masteries: Array.from({ length: 21 }, () => 2841) }, 'get_passive_tree with 21 masteries');
     assert((await text('export_build', { format: 'xml' })) === mBefore, 'refusals changed the build');
     log('PASS: masteries and mainSkill');
+
+    log('Test 16: PoE2-only tree arguments on a PoE1 build');
+    const poe2Only = async (name: string, args: Record<string, unknown>, pattern: RegExp): Promise<void> => {
+      const r = (await client.callTool({ name, arguments: args })) as { isError?: boolean; content?: ToolTextContent[] };
+      const msg = r.content?.[0]?.text ?? '';
+      assert(r.isError === true && pattern.test(msg) && !/Internal error/.test(msg), `${name} ${JSON.stringify(args)}: ${msg}`);
+    };
+    await poe2Only('allocate_nodes', { nodes: [2841], weaponSet: 1 }, /PoE2 only/);
+    const evalRes = JSON.parse(await text('evaluate_changes', { variants: [{ allocate: [], attribute: 'dex' }] })) as { results: Array<{ error?: string }> };
+    assert(/PoE2 only/.test(evalRes.results[0].error ?? ''), `evaluate_changes attribute on PoE1: ${JSON.stringify(evalRes.results)}`);
+    await poe2Only('find_best_next_nodes', { weaponSet: 2 }, /PoE2 only/);
+    await poe2Only('set_attribute_nodes', { nodes: [{ node: 2841, attribute: 'str' }] }, /set_attribute_nodes is PoE2 only/);
+    assert((await text('export_build', { format: 'xml' })) === mBefore, 'PoE2-only refusals changed the build');
+    log('PASS: PoE2-only arguments refused');
   } finally {
     try {
       await client.close();

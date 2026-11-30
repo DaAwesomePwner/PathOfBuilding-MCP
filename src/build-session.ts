@@ -9,6 +9,9 @@ import {
   PROBE_CHUNK,
   runProbe,
   withoutNulls,
+  type AttributeChoice,
+  type AttributeKey,
+  type TreeAllocOptions,
   type ProbeGemChange,
   type ProbeMasteryChoice,
   type ProbeRequest,
@@ -1662,10 +1665,17 @@ export class BuildSession {
    * two options of one choice node), so a refusal changes nothing and pushes
    * nothing. Pushes one tree + skills undo entry and records, for crash replay, the
    * added node ids in the order they joined the tree (so the replay does not
-   * depend on which of several equally short paths PoB picks).
+   * depend on which of several equally short paths PoB picks). PoE2:
+   * `treeOpts` (weapon set, attribute choices; the bridge refuses them on
+   * PoE1), recorded with the exact weapon sets and attribute choices the
+   * change left, which the replay sets.
    */
-  async allocateNodes(refs: Array<string | number>, masteries: ProbeMasteryChoice[] = []): Promise<TreeEditResult> {
-    return this.treeEdit(refs, 'allocate', masteries);
+  async allocateNodes(
+    refs: Array<string | number>,
+    masteries: ProbeMasteryChoice[] = [],
+    treeOpts: TreeAllocOptions = {},
+  ): Promise<TreeEditResult> {
+    return this.treeEdit(refs, 'allocate', masteries, treeOpts);
   }
 
   /**
@@ -1682,6 +1692,7 @@ export class BuildSession {
     refs: Array<string | number>,
     mode: 'allocate' | 'deallocate',
     masteries: ProbeMasteryChoice[] = [],
+    treeOpts: TreeAllocOptions = {},
   ): Promise<TreeEditResult> {
     if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
     if (refs.length === 0 && masteries.length === 0) {
@@ -1709,6 +1720,7 @@ export class BuildSession {
           nodeIds: ids,
           strict: true,
           ...(masteries.length > 0 ? { masteries } : {}),
+          ...treeOpts,
         });
       } catch (err) {
         // The batch records what it changed once the tree has changed; a failure
@@ -1738,12 +1750,14 @@ export class BuildSession {
       }
       // The replay: added ids in join order (masteries among them) and the
       // masteries by node id and effect id.
+      // PoE2: the weapon set and the exact weapon sets / attribute choices the change left.
       const command =
         mode === 'allocate'
           ? {
               cmd: 'allocNodes',
               nodeIds: added.map((n) => n.id),
               ...(chosen.length > 0 ? { masteries: chosen.map((m) => ({ node: m.id, effect: m.effect })) } : {}),
+              ...treeReplayFields(treeOpts.weaponSet, res.exactTree),
             }
           : { cmd: 'deallocNodes', nodeIds: ids };
       return this.commitAfterUnlocked(entry, journal, command, async () => {
@@ -1756,11 +1770,47 @@ export class BuildSession {
           added,
           removed,
           ...(chosen.length > 0 ? { masteries: chosen } : {}),
+          ...treeChanges(res),
           summary: summary.summary,
           before,
           after,
           diff: computeDiff(before, after),
         };
+      });
+    });
+  }
+
+  /**
+   * PoE2 set_attribute_nodes: switch allocated attribute nodes to Strength,
+   * Dexterity or Intelligence (the bridge's setAttributeNodes, in
+   * lua/poe2/tree.lua; checked first, so a refusal changes nothing). One tree
+   * + skills undo entry and one journal record; nodes that already have
+   * their attribute only are `unchanged` (nothing pushed or journaled). A
+   * failure part-way is rolled back and checked by fingerprint, as for the
+   * other build edits.
+   */
+  async setAttributeNodes(nodes: AttributeChoice[]): Promise<AttributeNodesResult> {
+    if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
+    if (nodes.length === 0) throw new UserError('Pass at least one node');
+    return this.withLock(async () => {
+      const tree = await this.snapshotTreeUnlocked();
+      const skills = await this.snapshotSkillsUnlocked();
+      const entry: UndoEntry = { kind: 'treeSkills', tree, skills };
+      const journal = this.bridge.committedCount();
+      const before = await this.bridge.getStats();
+      const { res, failure } = await this.sendBuildEditUnlocked<{ nodes?: AttributeNodesResult['nodes']; unchanged?: boolean }>(
+        { cmd: 'setAttributeNodes', nodes },
+        entry,
+        journal,
+        () => this.restoreTreeAndSkillsUnlocked(tree, skills),
+      );
+      const listed = Array.isArray(res.nodes) ? res.nodes : [];
+      if (res.unchanged === true && failure === undefined) return { nodes: listed, unchanged: true, before, after: before, diff: {} };
+      const replay = { cmd: 'setAttributeNodes', nodes: listed.map((n) => ({ node: n.id, attribute: n.attribute })), replay: true };
+      return this.commitAfterUnlocked(entry, journal, replay, async () => {
+        if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
+        const after = await this.bridge.getStats();
+        return { nodes: listed, before, after, diff: computeDiff(before, after) };
       });
     });
   }
@@ -1820,9 +1870,9 @@ export class BuildSession {
   async applyChanges(variant: NamedProbeVariant): Promise<ApplyChangesResult> {
     if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
     const hasConfig = variant.config !== undefined && Object.keys(variant.config).length > 0;
-    const lists = [variant.allocate, variant.deallocate, variant.items, variant.gems, variant.masteries, variant.flasks];
+    const lists = [variant.allocate, variant.deallocate, variant.items, variant.gems, variant.masteries, variant.flasks, variant.attributes];
     if (!hasConfig && variant.mainSkill === undefined && lists.every((list) => list === undefined || list.length === 0)) {
-      throw new UserError('The variant changes nothing: give at least one of allocate, deallocate, masteries, items, flasks, gems, config or mainSkill');
+      throw new UserError('The variant changes nothing: give at least one of allocate, deallocate, masteries, attributes, items, flasks, gems, config or mainSkill');
     }
     return this.withLock(async () => {
       const resolver = new NodeNameResolver((command) => this.bridge.send(command));
@@ -1853,6 +1903,7 @@ export class BuildSession {
           masteries: masteryChoices(res.masteries),
           unchanged: true,
           ...(res.flasks === true ? { flasksUnchanged: true } : {}),
+          ...(res.attributes === true ? { attributesUnchanged: true } : {}),
           before,
           after: before,
           diff: {},
@@ -1873,11 +1924,15 @@ export class BuildSession {
       const masteries = masteryChoices(res.masteries);
       delete replay.masteries;
       if (masteries.length > 0) replay.masteries = masteries.map((m) => ({ node: m.id, effect: m.effect }));
-      return this.commitAfterUnlocked(entry, journal, { cmd: 'applyChanges', replay: true, variant: replay }, async () => {
+      // PoE2: the exact weapon sets and attribute choices the change left stand for its attribute options.
+      delete replay.attribute;
+      delete replay.attributes;
+      const replayCommand = { cmd: 'applyChanges', replay: true, variant: { ...replay, ...treeReplayFields(undefined, res.exactTree) } };
+      return this.commitAfterUnlocked(entry, journal, replayCommand, async () => {
         if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
         const after = await this.bridge.getStats();
         let summary: PassiveTreeSummary | undefined;
-        if (added.length + removed.length + masteries.length > 0) {
+        if (added.length + removed.length + masteries.length > 0 || (toEngine.attributes?.length ?? 0) > 0) {
           summary = (await this.bridge.send<{ ok: true; summary: PassiveTreeSummary }>({ cmd: 'getPassiveTreeSummary' })).summary;
         }
         await this.refreshBuildInfoUnlocked();
@@ -1885,6 +1940,7 @@ export class BuildSession {
           added,
           removed,
           ...(masteries.length > 0 ? { masteries } : {}),
+          ...treeChanges(res),
           ...(toEngine.mainSkill ? { mainSkill: this.buildInfo?.mainSkill ?? null } : {}),
           ...(summary ? { summary } : {}),
           before,
@@ -2075,11 +2131,15 @@ export class BuildSession {
   async simulatePassiveChange(
     allocate: Array<string | number> = [],
     deallocate: Array<string | number> = [],
+    treeOpts: TreeAllocOptions = {},
   ): Promise<{ statDiff: StatDiff; valid: boolean; validationErrors: string[]; before: Stats; after: Stats }> {
     return this.withLock(async () => {
       const resolver = new NodeNameResolver((command) => this.bridge.send(command));
       const allocIds = await resolver.resolveAll(allocate, 'allocate');
       const deallocIds = await resolver.resolveAll(deallocate, 'deallocate');
+      if (allocIds.length === 0 && Object.keys(treeOpts).length > 0) {
+        throw new UserError('weaponSet, attribute and attributes apply to `allocate`; give nodes to allocate');
+      }
       const before = await this.bridge.getStats();
 
       // Probe path: exactly one node to allocate on a connected tree. The probe
@@ -2090,7 +2150,7 @@ export class BuildSession {
       // mutate path below, which gives its result or error as before. Every
       // other request (deallocations, several nodes) uses the mutate path.
       if (allocIds.length === 1 && deallocIds.length === 0 && (await this.treeConnectedUnlocked()).connected) {
-        const r = await this.probeOneUnlocked('simulate_passive_change', { variants: [{ allocate: allocIds }] });
+        const r = await this.probeOneUnlocked('simulate_passive_change', { variants: [{ allocate: allocIds, ...treeOpts }] });
         if (r.error === undefined) {
           const probed = withoutNulls(r.stats);
           return { before, after: probed, statDiff: computeDiff(before, probed), valid: true, validationErrors: [] };
@@ -2108,7 +2168,7 @@ export class BuildSession {
           await this.bridge.send({ cmd: 'deallocNodes', nodeIds: deallocIds });
         }
         if (allocIds.length > 0) {
-          await this.bridge.send({ cmd: 'allocNodes', nodeIds: allocIds });
+          await this.bridge.send({ cmd: 'allocNodes', nodeIds: allocIds, ...treeOpts });
         }
         after = await this.bridge.getStats();
         const conn = await this.bridge.send<{
@@ -2141,9 +2201,10 @@ export class BuildSession {
     includeJewelSockets = false,
     maxPoints = DEFAULT_MAX_POINTS,
     rankBy: RankBy = 'perPoint',
+    treeOpts: { weaponSet?: 1 | 2; attribute?: AttributeKey } = {},
   ): Promise<TreeSearchResult> {
     return this.withLock(() =>
-      findBestNextNodes(this.treeSearchDeps(), { count, optimizeFor, includeJewelSockets, maxPoints, rankBy }),
+      findBestNextNodes(this.treeSearchDeps(), { count, optimizeFor, includeJewelSockets, maxPoints, rankBy, ...treeOpts }),
     );
   }
 
@@ -3356,6 +3417,10 @@ export interface TreeNodeInfo {
   effect?: number;
   stats?: string[];
   linked?: number[];
+  /** PoE2: an allocated node's weapon set (1 / 2); absent on the main tree. */
+  weaponSet?: number;
+  /** PoE2: an allocated attribute node's choice. */
+  attribute?: AttributeKey;
 }
 
 /** A node allocate_nodes / deallocate_nodes added or removed. */
@@ -3364,8 +3429,31 @@ export interface TreeEditNode {
   name: string;
   type: string;
   ascendancyName?: string;
-  /** What the node costs, as PoB counts points (class starts and ascendancy choice options cost none). */
+  /** What the node costs, as PoB counts points (class starts, ascendancy choice options and PoE2's free nodes cost none). */
   pointCost: 'passive' | 'ascendancy' | 'none';
+  /** PoE2: the weapon set (1 / 2) the node is in; absent on the main tree. */
+  weaponSet?: number;
+  /** PoE2: an attribute node's choice. */
+  attribute?: AttributeKey;
+}
+
+/** PoE2: an allocated node whose weapon set (from / to; 0 = the main tree) or attribute choice a change also changed. */
+export interface TreeNodeChange {
+  id: number;
+  name?: string;
+  from?: number | string;
+  to?: number | string;
+}
+
+/**
+ * PoE2 (lua/poe2/tree.lua's allocReport): every allocated node's weapon set
+ * and every attribute choice after an allocation, which its crash replay sets
+ * exactly (a main-tree path through weapon-set nodes moves them, and which
+ * ones can depend on table order).
+ */
+interface ExactTree {
+  weaponSets: Array<[number, number]>;
+  attributes: Array<[number, string]>;
 }
 
 /** The bridge's report of a strict node batch (allocNodes / deallocNodes / treeEditApplied). */
@@ -3375,6 +3463,28 @@ interface TreeEditApplied {
   masteries?: unknown;
   /** Nothing changed (only masteries that already had their effect). */
   unchanged?: boolean;
+  exactTree?: ExactTree;
+  weaponSetChanged?: TreeNodeChange[];
+  attributeChanged?: TreeNodeChange[];
+}
+
+/** The replay fields of a PoE2 allocation: its weapon set and the exact tree state it left. */
+function treeReplayFields(weaponSet: number | undefined, exactTree: ExactTree | undefined): Record<string, unknown> {
+  return {
+    ...(weaponSet !== undefined ? { weaponSet } : {}),
+    ...(exactTree && typeof exactTree === 'object' ? { exactTree } : {}),
+  };
+}
+
+/** A PoE2 report's weaponSetChanged / attributeChanged, when present. */
+function treeChanges(res: { weaponSetChanged?: unknown; attributeChanged?: unknown }): {
+  weaponSetChanged?: TreeNodeChange[];
+  attributeChanged?: TreeNodeChange[];
+} {
+  return {
+    ...(Array.isArray(res.weaponSetChanged) && res.weaponSetChanged.length > 0 ? { weaponSetChanged: res.weaponSetChanged as TreeNodeChange[] } : {}),
+    ...(Array.isArray(res.attributeChanged) && res.attributeChanged.length > 0 ? { attributeChanged: res.attributeChanged as TreeNodeChange[] } : {}),
+  };
 }
 
 export interface TreeEditResult extends StatDiffResult {
@@ -3388,6 +3498,16 @@ export interface TreeEditResult extends StatDiffResult {
   unchanged?: boolean;
   /** The tree after the change (point counts). */
   summary: PassiveTreeSummary;
+  /** PoE2: allocated nodes the change moved to another weapon set or switched to another attribute. */
+  weaponSetChanged?: TreeNodeChange[];
+  attributeChanged?: TreeNodeChange[];
+}
+
+/** set_attribute_nodes: each listed node with its attribute and the one it had. */
+export interface AttributeNodesResult extends StatDiffResult {
+  nodes: Array<{ id: number; attribute: AttributeKey; previous?: AttributeKey }>;
+  /** True when every node already had its attribute: nothing was pushed or journaled. */
+  unchanged?: boolean;
 }
 
 function xmlAttr(value: string): string {
@@ -3421,6 +3541,8 @@ function treeEditNodes(value: unknown): TreeEditNode[] {
     type: n.type,
     ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
     pointCost: n.pointCost === 'ascendancy' || n.pointCost === 'none' ? n.pointCost : 'passive',
+    ...(typeof n.weaponSet === 'number' ? { weaponSet: n.weaponSet } : {}),
+    ...(typeof n.attribute === 'string' ? { attribute: n.attribute } : {}),
   }));
 }
 
@@ -3438,6 +3560,12 @@ interface RawApplyChanges {
   unchanged?: boolean;
   /** With `unchanged`: the variant listed flask slots. */
   flasks?: boolean;
+  /** With `unchanged`: the variant listed attribute nodes (PoE2), all already set so. */
+  attributes?: boolean;
+  /** PoE2 (see TreeEditApplied). */
+  exactTree?: ExactTree;
+  weaponSetChanged?: TreeNodeChange[];
+  attributeChanged?: TreeNodeChange[];
 }
 
 /** A mastery a committed change gave an effect (allocate_nodes, apply_changes). */
@@ -3491,10 +3619,15 @@ export interface ApplyChangesResult extends StatDiffResult {
   unchanged?: boolean;
   /** With `unchanged`: the variant also listed flask slots, all already in that state. */
   flasksUnchanged?: boolean;
+  /** With `unchanged`: the variant listed attribute nodes (PoE2), all already set so. */
+  attributesUnchanged?: boolean;
   /** The build's main skill after the change, when the variant set one. */
   mainSkill?: string | null;
   /** The tree after the change (point counts), when nodes changed. */
   summary?: PassiveTreeSummary;
+  /** PoE2: allocated nodes the change moved to another weapon set or switched to another attribute. */
+  weaponSetChanged?: TreeNodeChange[];
+  attributeChanged?: TreeNodeChange[];
 }
 
 export interface CreateSocketGroupSpec {

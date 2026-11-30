@@ -62,6 +62,39 @@ export interface ProbeMasteryChoice {
   effect: number | string;
 }
 
+/** A PoE2 attribute node choice: Strength, Dexterity or Intelligence. */
+export type AttributeKey = 'str' | 'dex' | 'int';
+
+/** An attribute node ("+5 to any Attribute", PoE2) and the attribute to choose on it. */
+export interface AttributeChoice {
+  node: number;
+  attribute: AttributeKey;
+}
+
+/**
+ * PoE2 passive-tree allocation options (lua/poe2/tree.lua); refused on PoE1.
+ * `weaponSet`: the allocations go in weapon set 1 or 2 (PoB's allocation
+ * mode; keystones, jewel sockets and ascendancy nodes are refused there);
+ * omitted = the main tree. `attribute`: the attribute every attribute node the
+ * allocations add gets (default PoB's: Strength); `attributes`: per node
+ * (nodes on the allocated paths; in probe / apply_changes variants also
+ * allocated attribute nodes to switch).
+ */
+export interface TreeAllocOptions {
+  weaponSet?: 1 | 2;
+  attribute?: AttributeKey;
+  attributes?: AttributeChoice[];
+}
+
+/** The given tree options only (an empty object when none is given). */
+export function treeOptionsOf(args: TreeAllocOptions): TreeAllocOptions {
+  return {
+    ...(args.weaponSet !== undefined ? { weaponSet: args.weaponSet } : {}),
+    ...(args.attribute !== undefined ? { attribute: args.attribute } : {}),
+    ...(args.attributes !== undefined && args.attributes.length > 0 ? { attributes: args.attributes } : {}),
+  };
+}
+
 /** The main skill to evaluate the variant with (as set_main_skill sets it); 1-based. */
 export interface ProbeMainSkill {
   group: number;
@@ -72,9 +105,10 @@ export interface ProbeMainSkill {
  * One what-if variant of the committed build. Changes combine; they apply in
  * this order: config, gems (in list order; indices refer to the group as it
  * is when that change applies), items, passive nodes (deallocations, then
- * allocations and masteries), then the main skill.
+ * allocations and masteries), then the main skill. PoE2: `weaponSet`,
+ * `attribute`, `attributes` (TreeAllocOptions) apply to the allocations.
  */
-export interface ProbeVariant {
+export interface ProbeVariant extends TreeAllocOptions {
   /** Node ids to allocate, each together with its path from the allocated tree. Masteries go in `masteries`. */
   allocate?: number[];
   /** Allocated node ids to remove, each together with every node that depends on it. */

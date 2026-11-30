@@ -22,6 +22,10 @@
 --      node with that effect's stats (masteryEffectNode, as PoB's power
 --      builder evaluates mastery effects) in addNodes, with its path, or in
 --      place of the allocated node (removeNodes holds the node itself);
+--      PoE2 (lua/poe2/tree.lua): an allocation's nodes are copies in the
+--      variant's weapon set (`weaponSet`) with its attribute choices applied
+--      (`attribute` / `attributes`, else PoB's default Strength), and
+--      switches of allocated attribute nodes are copies in place of them;
 --   3. every data change is undone, in reverse order.
 -- After the whole command the committed state is compared with a fingerprint
 -- taken before it (gem lists, config input, item slots and items, allocated
@@ -46,7 +50,9 @@
 --     one that does, or a change that may empty an off-hand or abyssal
 --     socket whose item grants one;
 --   * every variant while the party tab's "export buffs" option is on (see
---     checkVariant).
+--     checkVariant);
+--   * PoE2: a main-tree allocation whose path runs through weapon-set nodes
+--     (PoB moves them to the main tree).
 -- A `probe` without variants (and the classify-only pass) reads the base
 -- from the last full recalc without building a calculator; `probe` with
 -- `candidates` lists the nodes the tree searches evaluate (listCandidates);
@@ -148,7 +154,7 @@ return function(ctx)
 		for _, key in ipairs(keys) do
 			if stats[key] == jsonNull then
 				if TREE_INC[key] then
-					stats[key] = env.modDB:Sum("INC", { source = "Tree" }, unpack(TREE_INC[key]))
+					stats[key] = env.modDB:Sum("INC", ctx.gameCompat.treeIncCfg(key), unpack(TREE_INC[key]))
 				elseif key == "ExtraPoints" then
 					stats[key] = env.modDB:Sum("BASE", nil, "ExtraPoints")
 				end
@@ -205,10 +211,13 @@ return function(ctx)
 
 	-- Validate a variant's node lists against the committed tree (user errors
 	-- before any change). Returns the nodes to allocate, the nodes to
-	-- deallocate and the mastery choices (ctx.nodeBatch.resolveMasteries:
-	-- { node, id, effect } each).
+	-- deallocate, the mastery choices (ctx.nodeBatch.resolveMasteries:
+	-- { node, id, effect } each) and the PoE2 tree options
+	-- (ctx.gameCompat.treeOptions: weaponSet, attribute, attributes; nil when
+	-- none is given, and a user error on PoE1).
 	function M.checkNodes(variant)
 		local spec = build.spec
+		local treeOpts = ctx.gameCompat.treeOptions(variant)
 		local alloc = optArray(variant.allocate, "allocate", M.MAX_NODE_LIST)
 		local dealloc = optArray(variant.deallocate, "deallocate", M.MAX_NODE_LIST)
 		local seen = { }
@@ -244,7 +253,15 @@ return function(ctx)
 			for _, dep in ipairs(node.depends or { }) do removed[dep.id] = true end
 		end
 		local masteries = ctx.nodeBatch.resolveMasteries(variant.masteries, { skip = skip, removed = removed })
-		return addList, removeList, masteries
+		ctx.gameCompat.checkAllocations(spec, addList, treeOpts, true)
+		-- An attribute switch on a node the deallocations remove: the
+		-- calculator and the commit path would disagree, as for masteries.
+		for _, id in ipairs(treeOpts and treeOpts.listed or { }) do
+			if removed[id] then
+				userError("attributes: node " .. id .. " is removed by this change's deallocation; leave it out or keep the node it depends on")
+			end
+		end
+		return addList, removeList, masteries, treeOpts
 	end
 
 	-- A copy of mastery `node` with effect `effectId` chosen, as
@@ -267,13 +284,16 @@ return function(ctx)
 	end
 
 	-- The node set one change touches, exactly as PassiveSpec:AllocNode /
-	-- DeallocNode would change it.
-	local function allocSet(node)
+	-- DeallocNode would change it (PoE2: along the path of `treeOpts`'
+	-- weapon set). Nil when no path reaches the node there.
+	local function allocSet(node, treeOpts)
 		local set = { }
 		if #(node.intuitiveLeapLikesAffecting or { }) > 0 then
 			set[node] = true
 		else
-			for _, pathNode in ipairs(node.path) do set[pathNode] = true end
+			local path = ctx.gameCompat.allocPath(build.spec, node, treeOpts)
+			if not path then return nil end
+			for _, pathNode in ipairs(path) do set[pathNode] = true end
 		end
 		return set
 	end
@@ -284,8 +304,10 @@ return function(ctx)
 		return set
 	end
 
+	-- As PassiveSpec:CountAllocNodes counts passive points (PoB-PoE2's free
+	-- nodes, isFreeAllocate, cost none).
 	local function countsAsPoint(node)
-		return not node.ascendancyName and node.type ~= "ClassStart" and node.type ~= "AscendClassStart"
+		return not node.ascendancyName and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" and node.isFreeAllocate == nil
 	end
 
 	local function describeSet(set)
@@ -909,6 +931,9 @@ return function(ctx)
 			end
 			table.sort(overrides)
 			add("overrides", table.concat(overrides, ","))
+			-- The spec's allocation mode and attribute index (put back around
+			-- every allocation) and stale unallocated attribute nodes.
+			for _, line in ipairs(ctx.gameCompat.fingerprintLines(build.spec)) do fp[#fp + 1] = line end
 		end
 		if byValue then
 			local jewels = { }
@@ -1023,7 +1048,7 @@ return function(ctx)
 		if type(variant) ~= "table" or (next(variant) ~= nil and isArray(variant)) then
 			userError("each variant must be an object")
 		end
-		local addList, removeList, masteries = M.checkNodes(variant)
+		local addList, removeList, masteries, treeOpts = M.checkNodes(variant)
 		local parsedItems, reason = M.checkItems(variant)
 		local itemReason = reason
 		-- A jewel for a passive-tree socket that is not allocated once this
@@ -1065,10 +1090,17 @@ return function(ctx)
 			if not m.noop then masteryChanges[#masteryChanges + 1] = m end
 		end
 		local nodeSet, adding, swap = nil, false, nil
+		-- PoE2 attribute switches of allocated nodes (no path changes: the
+		-- calculator reads a copy in place of each, with any one node change).
+		local switches = ctx.gameCompat.attributeSwitches(build.spec, treeOpts)
 		if #addList + #removeList + #masteryChanges > 1 then
 			reason = reason or "more than one node change (paths are recomputed after each)"
 		elseif #addList == 1 then
-			nodeSet, adding = allocSet(addList[1]), true
+			nodeSet, adding = allocSet(addList[1], treeOpts), true
+			if not nodeSet then
+				userError("Node " .. nodeLabel(addList[1]) .. " cannot be allocated: no path from the allocated tree reaches it")
+			end
+			reason = reason or ctx.gameCompat.allocFallbackReason(nodeSet, treeOpts)
 		elseif #removeList == 1 then
 			nodeSet = deallocSet(removeList[1])
 		elseif #masteryChanges == 1 then
@@ -1094,6 +1126,18 @@ return function(ctx)
 		if nodeSet and not reason then
 			reason = nodeFallbackReason(build.spec, nodeSet, adding)
 		end
+		-- PoE2: an attribute choice for an unallocated node must be on the
+		-- allocated path (a fallback checks it once the variant is applied).
+		if not reason then
+			for _, id in ipairs(treeOpts and treeOpts.listed or { }) do
+				local node = build.spec.nodes[id]
+				if node and not node.alloc and not (adding and nodeSet[node]) then
+					userError("attributes: node " .. nodeLabel(node) .. " is not allocated by this change (list only attribute nodes on the allocated paths)")
+				end
+			end
+		end
+		-- What the calculator reads for the allocation (PoE2: copies in the weapon set, with the chosen attributes).
+		local calcAdd = adding and ctx.gameCompat.calcNodes(nodeSet, treeOpts, addList[1] or (masteryChanges[1] and masteryChanges[1].node)) or nil
 		if mainSkill then
 			-- Socket groups granted by items or passives exist only after a
 			-- full recalculation, so a change that may add or remove one could
@@ -1137,6 +1181,7 @@ return function(ctx)
 			addList = addList, removeList = removeList, items = parsedItems, config = config, gems = gems,
 			nodeSet = nodeSet, adding = adding, fallbackReason = reason, treeOnly = treeOnly, modLines = modLines,
 			masteries = masteries, swap = swap, mainSkill = mainSkill, flasks = flasks,
+			treeOpts = treeOpts, switches = switches, calcAdd = calcAdd,
 		}
 	end
 
@@ -1218,12 +1263,23 @@ return function(ctx)
 			elseif checked.nodeSet then
 				local ids, points = describeSet(checked.nodeSet)
 				if checked.adding then
-					override.addNodes = checked.nodeSet
+					override.addNodes = checked.calcAdd or checked.nodeSet
 					result.nodesAdded, result.pointsAdded = ids, points
 				else
 					override.removeNodes = checked.nodeSet
 					result.nodesRemoved, result.pointsRemoved = ids, points
 				end
+			end
+			if #checked.switches > 0 then
+				-- PoE2 attribute switches: each copy in place of its allocated node.
+				local add, remove = { }, { }
+				for node in pairs(override.addNodes or { }) do add[node] = true end
+				for node in pairs(override.removeNodes or { }) do remove[node] = true end
+				for _, s in ipairs(checked.switches) do
+					add[s.copy] = true
+					remove[s.node] = true
+				end
+				override.addNodes, override.removeNodes = add, remove
 			end
 			wipeCalculatorCache()
 			capturedEnv, capturedInit = nil, nil
@@ -1361,6 +1417,9 @@ return function(ctx)
 		if not adding and cmd.candidates ~= "deallocate" then userError("candidates must be \"allocate\" or \"deallocate\"") end
 		local maxPoints = cmd.maxPoints
 		if adding and not isInt(maxPoints, 1) then userError("maxPoints must be a positive integer") end
+		-- PoE2: the weapon set the candidates go in, and the attribute their
+		-- paths' attribute nodes get (`attribute`; PoB's default otherwise).
+		local treeOpts = ctx.gameCompat.treeOptions({ weaponSet = cmd.weaponSet, attribute = cmd.attribute })
 		local out, named, names = { }, { }, { }
 		local function name(node)
 			if not named[node.id] then
@@ -1374,22 +1433,26 @@ return function(ctx)
 				and node.type ~= "AscendClassStart" and node.type ~= "Mastery"
 			local set = nil
 			if eligible and adding then
-				if not node.alloc and node.path and #node.path > 0 then set = allocSet(node) end
+				if not node.alloc and node.path and #node.path > 0 and not ctx.gameCompat.allocRefusal(spec, node, treeOpts) then
+					set = allocSet(node, treeOpts)
+				end
 			elseif eligible and node.alloc and not holdsJewel(spec, node) then
 				set = deallocSet(node)
 			end
 			local points = 0
 			if set then
 				for n in pairs(set) do
-					if countsAsPoint(n) then points = points + 1 end
+					-- (PoE2: a main-tree path through weapon-set nodes also lists those, which cost nothing.)
+					if countsAsPoint(n) and not (adding and n.alloc) then points = points + 1 end
 				end
 			end
 			if set and (not adding or points <= maxPoints) then
 				local ids = { }
-				if adding and not set[node.path[#node.path]] then
+				local path = adding and ctx.gameCompat.allocPath(spec, node, treeOpts) or node.path
+				if adding and not set[path[#path]] then
 					ids[1] = name(node) -- allocated through an Intuitive Leap-like jewel: the node alone
 				elseif adding then
-					for i = #node.path, 1, -1 do ids[#ids + 1] = name(node.path[i]) end
+					for i = #path, 1, -1 do ids[#ids + 1] = name(path[i]) end
 				else
 					ids[1] = name(node)
 					local deps = { }
@@ -1405,7 +1468,9 @@ return function(ctx)
 				end
 				out[#out + 1] = {
 					id = node.id, name = node.dn or "", type = node.type, stats = sd, nodes = ids, points = points,
-					fallback = nodeFallbackReason(spec, set, adding),
+					fallback = nodeFallbackReason(spec, set, adding) or (adding and ctx.gameCompat.allocFallbackReason(set, treeOpts)) or nil,
+					-- PoE2: an attribute node (the searches try each attribute).
+					isAttribute = ctx.gameCompat.isAttributeNode(node) or nil,
 				}
 			end
 		end
@@ -1576,8 +1641,8 @@ return function(ctx)
 			return out
 		end
 		if #checked.removeList > 0 then ctx.deallocNodesBatch(ids(checked.removeList)) end
-		if #checked.addList > 0 or #checked.masteries > 0 then
-			ctx.allocNodesBatch(ids(checked.addList), false, checked.masteries)
+		if #checked.addList > 0 or #checked.masteries > 0 or (checked.treeOpts and #checked.treeOpts.listed > 0) then
+			ctx.allocNodesBatch(ids(checked.addList), false, checked.masteries, checked.treeOpts)
 		end
 		checkSocketsApplied(checked.items)
 		if checked.mainSkill then commitMainSkill(checked.mainSkill) end
@@ -1622,7 +1687,7 @@ return function(ctx)
 		local variant = cmd.variant
 		if type(variant) ~= "table" or (next(variant) ~= nil and isArray(variant)) then userError("variant must be an object") end
 		if variant.modLines ~= nil then userError("modLines are only available to read-only probes (stat_weights)") end
-		local items, config, gems, allocIds, deallocIds, masteries, mainSkill, flasks
+		local items, config, gems, allocIds, deallocIds, masteries, mainSkill, flasks, treeOpts
 		if cmd.replay == true then
 			items = M.checkItems(variant)
 			flasks = M.checkFlasks(variant, items, true)
@@ -1631,10 +1696,13 @@ return function(ctx)
 			allocIds, deallocIds = variant.allocate or { }, variant.deallocate or { }
 			masteries = ctx.nodeBatch.resolveMasteries(variant.masteries, { replay = true })
 			mainSkill = M.checkMainSkill(variant)
+			-- PoE2: the weapon set and the exact tree state the change left (exactTree).
+			treeOpts = ctx.gameCompat.treeOptions(variant)
 		else
 			local checked = checkVariant(variant)
 			items, config, gems, masteries, mainSkill = checked.items, checked.config, checked.gems, checked.masteries, checked.mainSkill
 			flasks = checked.flasks
+			treeOpts = checked.treeOpts
 			allocIds, deallocIds = { }, { }
 			for i, node in ipairs(checked.addList) do allocIds[i] = node.id end
 			for i, node in ipairs(checked.removeList) do deallocIds[i] = node.id end
@@ -1643,12 +1711,15 @@ return function(ctx)
 				local entry = build.itemsTab.activeItemSet[f.slot.slotName]
 				if (f.slot.active == true) ~= f.active or (entry and (entry.active == true) ~= f.active) then flasksNoop = false end
 			end
-			if #masteries + #flasks > 0 and nodeBatch.allNoop(masteries) and flasksNoop
+			local attributeCount = treeOpts and #treeOpts.listed or 0
+			if #masteries + #flasks + attributeCount > 0 and nodeBatch.allNoop(masteries) and flasksNoop and #checked.switches == 0
 				and #allocIds + #deallocIds + #items + #gems == 0 and config == nil and mainSkill == nil then
-				-- Only masteries that already have their effect and flask slots
-				-- already in that state: nothing changes.
+				-- Only masteries that already have their effect, flask slots
+				-- already in that state and attribute nodes already set so:
+				-- nothing changes.
 				local res = nodeBatch.unchanged(masteries)
 				if #flasks > 0 then res.flasks = true end
+				if attributeCount > 0 then res.attributes = true end
 				return res
 			end
 		end
@@ -1710,11 +1781,12 @@ return function(ctx)
 		commitItems(items)
 		commitFlasks(flasks)
 		if #deallocIds > 0 then ctx.deallocNodesBatch(deallocIds) end
-		local allocOrder, masteryReport = { }, nil
-		if #allocIds > 0 or #masteries > 0 then
-			local res = ctx.allocNodesBatch(allocIds, false, masteries)
+		local allocOrder, masteryReport, treeReport = { }, nil, nil
+		if #allocIds > 0 or #masteries > 0 or (treeOpts and (#treeOpts.listed > 0 or treeOpts.exact)) then
+			local res = ctx.allocNodesBatch(allocIds, false, masteries, treeOpts)
 			for i, node in ipairs(res.added) do allocOrder[i] = node.id end
 			masteryReport = res.masteries
+			treeReport = res
 		end
 		-- A crash replay re-applies a committed change as it was.
 		if cmd.replay ~= true then checkSocketsApplied(items) end
@@ -1736,7 +1808,10 @@ return function(ctx)
 		table.sort(extra)
 		for _, id in ipairs(extra) do added[#added + 1] = nodeBatch.describe(build.spec.allocNodes[id]) end
 		local result = { added = added, removed = nodeBatch.lostSince(before), allocOrder = allocOrder, gemNames = gemNames,
-			masteries = masteryReport, mainSkill = mainSkill }
+			masteries = masteryReport, mainSkill = mainSkill,
+			-- PoE2 (see lua/poe2/tree.lua's allocReport): what the crash replay sets exactly, and nodes allocated before that changed.
+			exactTree = treeReport and treeReport.exactTree, weaponSetChanged = treeReport and treeReport.weaponSetChanged,
+			attributeChanged = treeReport and treeReport.attributeChanged }
 		edit.applied(result, cmd.replay == true)
 		runCallback("OnFrame")
 		return result
