@@ -177,6 +177,9 @@ function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
 gameCompat.socketLetter = "?"
 function gameCompat.snapshotItem(_item, _row) end
 function gameCompat.snapshotGem(_gem, _row) end
+-- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
+-- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
+function gameCompat.gapGearSockets(_useSecond) return nil end
 
 -- The name of an XML document's root element (after the declaration,
 -- comments and a doctype), matched exactly; nil when there is none.
@@ -6994,6 +6997,7 @@ do
 				end
 				table.sort(sockets, function(a, b) return a.id < b.id end)
 				result.sockets = sockets
+				result.gearSockets = gameCompat.gapGearSockets(useSecond)
 			end
 			return result
 		end,

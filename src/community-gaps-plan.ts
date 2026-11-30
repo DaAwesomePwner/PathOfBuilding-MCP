@@ -60,6 +60,14 @@ export interface TreeSocket {
   charm?: boolean;
 }
 
+/** A PoE2 gear jewel socket the parent's item has, of the weapon set in use (compareSnapshot `gapContext`). */
+export interface GearJewelSocket {
+  slot: string;
+  occupied: boolean;
+  /** The jewel bases the parent's item takes when it restricts them (PoB's canSocketJewelBase); absent: any non-unique jewel. */
+  takes?: string[];
+}
+
 export interface LoadedContext {
   game: Game;
   snapshot: BuildSnapshot;
@@ -73,8 +81,8 @@ export interface LoadedContext {
   treeSockets: TreeSocket[];
   /** PoE1: first empty abyssal socket the build's items have (of the weapon set in use). */
   abyssSocket?: string;
-  /** PoE2: first empty gear jewel socket the build's items have (of the weapon set in use). */
-  gearJewelSocket?: string;
+  /** PoE2: the empty gear jewel sockets the build's items have (of the weapon set in use), in PoB's slot order. */
+  gearJewelSockets: GearJewelSocket[];
 }
 
 /** "Weapon 1" / "Weapon 2" as the weapon set in use names them. */
@@ -82,7 +90,7 @@ export function weaponSlot(weaponSet: 1 | 2, slot: 'Weapon 1' | 'Weapon 2'): str
   return weaponSet === 2 ? `${slot} Swap` : slot;
 }
 
-type GapSnapshot = RawSnapshot & { weaponSet?: number; sockets?: TreeSocket[] };
+type GapSnapshot = RawSnapshot & { weaponSet?: number; sockets?: TreeSocket[]; gearSockets?: GearJewelSocket[] | Record<string, never> };
 
 export async function loadedContext(session: BuildSession): Promise<LoadedContext> {
   const raw = await session.compareSnapshot<GapSnapshot>(['Life'], { gapContext: true });
@@ -91,9 +99,10 @@ export async function loadedContext(session: BuildSession): Promise<LoadedContex
   const slots = await session.getValidSlots();
   // Abyssal sockets of the weapon set not in use count for nothing.
   const inUse = (parent: string): boolean => !parent.startsWith('Weapon') || parent.includes(' Swap') === (weaponSet === 2);
-  // Item sockets: PoE1's abyssal sockets, PoE2's gear jewel sockets.
-  const socket = slots.find((s) => s.parentSlot !== undefined && !s.occupied && inUse(s.parentSlot));
   const game = session.game;
+  // PoE1's abyssal sockets (PoE2's gear jewel sockets come from gapContext, with the bases they take).
+  const abyss = game === 'poe1' ? slots.find((s) => s.parentSlot !== undefined && !s.occupied && inUse(s.parentSlot)) : undefined;
+  const gearSockets = Array.isArray(raw.gearSockets) ? raw.gearSockets : [];
   return {
     game,
     snapshot,
@@ -102,7 +111,8 @@ export async function loadedContext(session: BuildSession): Promise<LoadedContex
     flaskSlots: slots.filter((s) => /^Flask [1-5]$/.test(s.slot)),
     charmSlots: slots.filter((s) => /^Charm \d+$/.test(s.slot)),
     treeSockets: Array.isArray(raw.sockets) ? raw.sockets : [],
-    ...(socket ? (game === 'poe2' ? { gearJewelSocket: socket.slot } : { abyssSocket: socket.slot }) : {}),
+    ...(abyss ? { abyssSocket: abyss.slot } : {}),
+    gearJewelSockets: gearSockets.filter((s) => !s.occupied).map((s) => ({ ...s, ...(s.takes ? { takes: Array.isArray(s.takes) ? s.takes : [] } : {}) })),
   };
 }
 
@@ -121,8 +131,9 @@ export function clusterSize(base: string | undefined): number | null {
 /**
  * Where a sample jewel is measured, by PoB's own socket rules
  * (ItemsTab:IsItemValidForSlot): an abyss jewel in an empty abyssal socket
- * first (calculator path), and on PoE2 a non-unique jewel in an empty gear
- * jewel socket first, else an empty allocated tree socket; a cluster jewel
+ * first (calculator path), and on PoE2 a non-unique jewel in the first empty
+ * gear jewel socket whose item takes its base (canSocketJewelBase) first,
+ * else an empty allocated tree socket; a cluster jewel
  * only in an empty allocated cluster socket that takes its size; any other
  * jewel in an empty allocated non-charm socket (plain sockets first).
  */
@@ -130,10 +141,12 @@ export function chooseJewelSocket(
   jewel: { abyss?: boolean; gearSocket?: boolean; base?: string },
   treeSockets: TreeSocket[],
   abyssSocket: string | undefined,
-  gearJewelSocket?: string,
+  gearJewelSockets: Array<{ slot: string; takes?: string[] }> = [],
 ): { slot: string } | { note: string } {
   if (jewel.abyss && abyssSocket) return { slot: abyssSocket };
-  if (jewel.gearSocket && gearJewelSocket) return { slot: gearJewelSocket };
+  const takesIt = (s: { takes?: string[] }): boolean => s.takes === undefined || (jewel.base !== undefined && s.takes.includes(jewel.base));
+  const gear = jewel.gearSocket ? gearJewelSockets.find(takesIt) : undefined;
+  if (gear) return { slot: gear.slot };
   const empty = treeSockets.filter((s) => !s.occupied && !s.charm).sort((a, b) => a.id - b.id);
   const size = clusterSize(jewel.base);
   if (size !== null) {
@@ -148,7 +161,11 @@ export function chooseJewelSocket(
     note: jewel.abyss
       ? 'not measured: the build has no empty abyssal socket or empty allocated passive-tree jewel socket'
       : jewel.gearSocket
-        ? 'not measured: the build has no empty gear jewel socket or empty allocated passive-tree jewel socket'
+        ? gearJewelSockets.length
+          ? `not measured: no empty gear jewel socket of the build takes a ${jewel.base ?? 'jewel of this base'} (${gearJewelSockets
+              .map((s) => `${s.slot}: only ${(s.takes ?? []).join(', ') || 'none'}`)
+              .join('; ')}) and it has no empty allocated passive-tree jewel socket`
+          : 'not measured: the build has no empty gear jewel socket or empty allocated passive-tree jewel socket'
         : 'not measured: the build has no empty allocated passive-tree jewel socket',
   };
 }
@@ -204,7 +221,7 @@ function itemProbes(row: Row, ctx: LoadedContext, samples: Map<string, SampleEnt
       }
     }
   } else {
-    const socket = chooseJewelSocket(c, ctx.treeSockets, ctx.abyssSocket, ctx.gearJewelSocket);
+    const socket = chooseJewelSocket(c, ctx.treeSockets, ctx.abyssSocket, ctx.gearJewelSockets);
     if ('note' in socket) {
       row.note = socket.note;
       return;

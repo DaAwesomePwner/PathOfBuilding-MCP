@@ -11,7 +11,8 @@
 //   B = A + a Ruby Ring in Ring 1, a Ruby Charm in Charm 2 (turned on), a
 //       Ruby jewel in Body Armour Jewel Socket 2, Chain I in the main group,
 //       Clean Shot on the main tree, a notable in weapon set 1, attribute
-//       node 6772 switched to Strength, usePowerCharges; level 71.
+//       node 6772 switched to Strength, a notable in weapon set 2 (the set
+//       the build does not use), usePowerCharges; level 71.
 //   C = B + a Ball Lightning group (another skill).
 //
 //   1. Share rules (unit, no engine): PoE2 limb slots pooled (PoE1 ignores
@@ -28,10 +29,14 @@
 //      PoE1 build refused; the loaded build, undo and journal unchanged.
 //   3. add_sample_builds + community_gap_report: every planted gap (gear,
 //      charm, jewel, support, other skill, main-tree and weapon-set
-//      notables, attribute choice, config) with its share; parity of each
+//      notables, attribute choice, config) with its share; the weapon set
+//      2 notable measured with a note that weapon set 1 is in use and a zero
+//      delta (the weapon set 1 one with none); parity of each
 //      measured row with evaluate_changes; `apply` variants committed with
 //      apply_changes give the same delta (the weapon-set notable lands in
 //      weapon set 1), then undo; the build unchanged by the report.
+//      A body armour taking only Emerald jewels sends the Ruby jewel to an
+//      allocated tree socket instead (full recalculation), at parity.
 //   4. The charm limit: a charm slot that would leave too many charms active
 //      is named in the charm row's note; a build already over its limit is
 //      refused up front, nothing read or written.
@@ -74,6 +79,10 @@ const RUNE_BOW = ['Rarity: RARE', 'Storm Thirst', 'Recurve Bow', 'Item Level: 70
   '80% increased Physical Damage', 'Adds 10 to 60 Lightning Damage', '+15% to Critical Damage Bonus', '10% increased Attack Speed'].join('\n');
 const ONE_CHARM_BELT = ['Rarity: RARE', 'Thin Cord', 'Rawhide Belt', 'Charm Slots: 1', 'Implicits: 2', '25% increased Life Recovery from Flasks',
   'Has 1 Charm Slot', '+20 to maximum Life'].join('\n');
+/** Takes only Emerald jewels in its two jewel sockets (PoB-PoE2's JewelSocketRestriction). */
+const EMERALD_BODY = ['Rarity: RARE', 'Gem Coat', 'Garment', 'Item Level: 70', 'Sockets: J J', 'You can only socket Emerald Jewels in this item', '+30 to maximum Life'].join('\n');
+/** An allocatable passive-tree jewel socket (path 60505 > 28050 > 63888 > 35901 > 60735). */
+const TREE_SOCKET = 60735;
 const MAIN = 2;
 const ATTRIBUTE_NODE = 6772;
 /** Unallocated, on the main tree; its path runs through weapon set 2's nodes (PoB moves them to the main tree). */
@@ -193,9 +202,19 @@ function test1ShareRules(): void {
   assert(!poe1.some((c) => c.slot === 'Leg' || c.slot === 'Arm') && !poe1.some((c) => c.gearSocket), 'PoE1 shares unchanged');
 
   const sockets = [{ id: 9, occupied: false }];
-  assert(JSON.stringify(chooseJewelSocket({ gearSocket: true, base: 'Emerald' }, sockets, undefined, 'Helmet Jewel Socket 1')) === '{"slot":"Helmet Jewel Socket 1"}', 'gear socket first');
-  assert(JSON.stringify(chooseJewelSocket({ base: 'Diamond' }, sockets, undefined, 'Helmet Jewel Socket 1')) === '{"slot":"Jewel 9"}', 'unique: tree socket');
-  assert(/no empty gear jewel socket or empty allocated passive-tree jewel socket/.test(JSON.stringify(chooseJewelSocket({ gearSocket: true }, [], undefined, undefined))), 'no socket note');
+  const gear = [{ slot: 'Body Armour Jewel Socket 2', takes: ['Emerald'] }, { slot: 'Body Armour Jewel Socket 3', takes: ['Emerald'] }];
+  const anyGear = [{ slot: 'Body Armour Jewel Socket 2' }];
+  const pickSocket = (j: { gearSocket?: boolean; base?: string }, tree: typeof sockets, g: Array<{ slot: string; takes?: string[] }>): string =>
+    JSON.stringify(chooseJewelSocket(j, tree, undefined, g));
+  assert(pickSocket({ gearSocket: true, base: 'Ruby' }, sockets, anyGear) === '{"slot":"Body Armour Jewel Socket 2"}', 'gear socket first');
+  assert(pickSocket({ gearSocket: true, base: 'Emerald' }, sockets, gear) === '{"slot":"Body Armour Jewel Socket 2"}', 'a socket that takes the base');
+  assert(pickSocket({ gearSocket: true, base: 'Ruby' }, sockets, [...gear, { slot: 'Helmet Jewel Socket 1', takes: ['Ruby', 'Sapphire'] }]) === '{"slot":"Helmet Jewel Socket 1"}',
+    'the next gear socket that takes the base');
+  assert(pickSocket({ gearSocket: true, base: 'Ruby' }, sockets, gear) === '{"slot":"Jewel 9"}', 'no gear socket takes it: a tree socket');
+  assert(pickSocket({ base: 'Diamond' }, sockets, anyGear) === '{"slot":"Jewel 9"}', 'unique: tree socket');
+  assert(/no empty gear jewel socket of the build takes a Ruby \(Body Armour Jewel Socket 2: only Emerald; Body Armour Jewel Socket 3: only Emerald\) and it has no empty allocated passive-tree jewel socket/
+    .test(pickSocket({ gearSocket: true, base: 'Ruby' }, [], gear)), `restricted, no tree socket: ${pickSocket({ gearSocket: true, base: 'Ruby' }, [], gear)}`);
+  assert(/no empty gear jewel socket or empty allocated passive-tree jewel socket/.test(pickSocket({ gearSocket: true }, [], [])), 'no socket note');
   log('PASS');
 }
 
@@ -218,18 +237,23 @@ async function main(): Promise<void> {
   try {
     // ---- the builds
     let ws1Notable = '';
+    let ws2Notable = '';
     const [codeA, codeB, codeC, codeX] = await run(async (s) => {
       await s.loadBuild(fixtureXml);
       await s.loadBuild(await s.exportXML());
       const codeA = await s.exportBuild('code');
-      // A notable reachable in weapon set 1 whose name is unique among the candidates, with a projectile / attack line.
-      const cand = await bridgeOf(s).send<{ nodes: Array<{ id: number; name: string; type: string; points: number; stats: string[] }> }>(
-        { cmd: 'probe', candidates: 'allocate', maxPoints: 8, weaponSet: 1 });
-      const counts = new Map<string, number>();
-      for (const n of cand.nodes) counts.set(n.name.toLowerCase(), (counts.get(n.name.toLowerCase()) ?? 0) + 1);
-      const pick = cand.nodes.filter((n) => n.type === 'Notable' && counts.get(n.name.toLowerCase()) === 1 && n.name !== 'Clean Shot' &&
-        n.stats.some((l) => /Attack Speed|Projectile Damage|Attack Damage/.test(l))).sort((a, b) => a.points - b.points || a.id - b.id)[0];
-      assert(pick, 'no weapon set 1 notable');
+      // A notable reachable in a weapon set whose name is unique among the candidates, with a projectile / attack line.
+      const pickNotable = async (weaponSet: 1 | 2, not: string[]): Promise<{ id: number; name: string }> => {
+        const cand = await bridgeOf(s).send<{ nodes: Array<{ id: number; name: string; type: string; points: number; stats: string[] }> }>(
+          { cmd: 'probe', candidates: 'allocate', maxPoints: 8, weaponSet });
+        const counts = new Map<string, number>();
+        for (const n of cand.nodes) counts.set(n.name.toLowerCase(), (counts.get(n.name.toLowerCase()) ?? 0) + 1);
+        const pick = cand.nodes.filter((n) => n.type === 'Notable' && counts.get(n.name.toLowerCase()) === 1 && !not.includes(n.name) &&
+          n.stats.some((l) => /Attack Speed|Projectile Damage|Attack Damage/.test(l))).sort((a, b) => a.points - b.points || a.id - b.id)[0];
+        assert(pick, `no weapon set ${weaponSet} notable`);
+        return pick;
+      };
+      const pick = await pickNotable(1, ['Clean Shot']);
       ws1Notable = pick.name;
       await s.applyChanges({
         items: [{ slot: 'Ring 1', itemText: RING }, { slot: 'Charm 2', itemText: RUBY_CHARM }, { slot: 'Body Armour Jewel Socket 2', itemText: JEWEL }],
@@ -239,12 +263,15 @@ async function main(): Promise<void> {
         config: { usePowerCharges: true },
       });
       await s.applyChanges({ allocate: [pick.id], weaponSet: 1 });
+      const pick2 = await pickNotable(2, ['Clean Shot', ws1Notable]);
+      ws2Notable = pick2.name;
+      await s.applyChanges({ allocate: [pick2.id], weaponSet: 2 });
       await s.setAttributeNodes([{ node: ATTRIBUTE_NODE, attribute: 'str' }]);
       await s.setCharacterLevel(71);
       const codeB = await s.exportBuild('code');
       await s.createSocketGroup({ gems: [{ name: 'Ball Lightning' }] });
       const codeC = await s.exportBuild('code');
-      for (let i = 0; i < 5; i++) await s.undoLastChange();
+      for (let i = 0; i < 6; i++) await s.undoLastChange();
       // X: runes, an inactive charm, an attribute switch, weapon set 2 moved to the main tree.
       await s.swapItemWithDiff('Weapon 1', RUNE_BOW);
       await s.setFlaskActive('Charm 1', false);
@@ -257,7 +284,7 @@ async function main(): Promise<void> {
       await s.loadBuild(await s.exportXML());
       return [codeA, codeB, codeC, codeX];
     });
-    log(`weapon set 1 notable: ${ws1Notable}`);
+    log(`weapon set 1 notable: ${ws1Notable}; weapon set 2 notable: ${ws2Notable}`);
     const stateA = await liveState();
 
     log('Test 2: compareSnapshot and compare_builds on PoE2');
@@ -326,12 +353,13 @@ async function main(): Promise<void> {
     const skill = find(r.gems, 'skill', 'Ball Lightning');
     const clean = find(r.tree, 'notable', 'Clean Shot');
     const wsRow = find(r.tree, 'notable', ws1Notable);
+    const ws2Row = find(r.tree, 'notable', ws2Notable);
     const attr = find(r.tree, 'attribute', `Strength (attribute node ${ATTRIBUTE_NODE})`);
     const config = find(r.settings, 'config', 'usePowerCharges');
-    for (const [row, share, count] of [[ring, 0.67, 2], [charm, 0.67, 2], [jewel, 0.67, 2], [support, 0.67, 2], [skill, 0.33, 1], [clean, 0.67, 2], [wsRow, 0.67, 2], [attr, 0.67, 2], [config, 0.67, 2]] as const) {
+    for (const [row, share, count] of [[ring, 0.67, 2], [charm, 0.67, 2], [jewel, 0.67, 2], [support, 0.67, 2], [skill, 0.33, 1], [clean, 0.67, 2], [wsRow, 0.67, 2], [ws2Row, 0.67, 2], [attr, 0.67, 2], [config, 0.67, 2]] as const) {
       assert(row.share === share && row.count === count, `${row.name}: share ${row.share} count ${row.count}`);
     }
-    for (const row of [ring, charm, jewel, support, clean, wsRow, attr, config]) assert(row.measured && typeof row.delta === 'number' && row.deltas, `${row.name} not measured: ${JSON.stringify(row)}`);
+    for (const row of [ring, charm, jewel, support, clean, wsRow, ws2Row, attr, config]) assert(row.measured && typeof row.delta === 'number' && row.deltas, `${row.name} not measured: ${JSON.stringify(row)}`);
     assert(!skill.measured && /create_socket_group/.test(skill.note ?? ''), `skill row: ${JSON.stringify(skill)}`);
     assert(ring.slot === 'Ring 1' || ring.slot === 'Ring 2', `ring slot: ${ring.slot}`);
     assert(/^Charm [123]$/.test(charm.slot ?? '') && [idB, idC].includes(charm.best!.from!.build) && charm.best!.from!.slot === 'Charm 2', `charm row: ${JSON.stringify(charm)}`);
@@ -339,6 +367,10 @@ async function main(): Promise<void> {
     assert(wsRow.weaponSet === 1 && JSON.stringify(wsRow.apply).includes('"weaponSet":1') && clean.weaponSet === undefined && !JSON.stringify(clean.apply).includes('weaponSet'),
       `weapon-set rows: ${JSON.stringify([wsRow, clean])}`);
     assert(wsRow.note === undefined && (wsRow.points ?? 0) >= 1 && (wsRow.delta ?? 0) > 0, `weapon set 1 is in use: ${JSON.stringify(wsRow)}`);
+    // Weapon set 2 is not in use: measured in weapon set 2, adding nothing, with a note saying why.
+    assert(ws2Row.weaponSet === 2 && JSON.stringify(ws2Row.apply).includes('"weaponSet":2') && (ws2Row.points ?? 0) >= 1 &&
+      /applies weapon set 2 passives only while that weapon set is in use; your build uses weapon set 1/.test(ws2Row.note ?? '') &&
+      Math.abs(ws2Row.delta ?? 1) < 1e-6 && Object.values(ws2Row.deltas ?? { x: 1 }).every((v) => Math.abs(v ?? 1) < 1e-6), `weapon set 2 row: ${JSON.stringify(ws2Row)}`);
     assert(attr.node === ATTRIBUTE_NODE && attr.value === 'str' && attr.yours === 'dex' && attr.points === 0 &&
       JSON.stringify(attr.apply) === `{"attributes":[{"node":${ATTRIBUTE_NODE},"attribute":"str"}]}`, `attribute row: ${JSON.stringify(attr)}`);
     assert(config.value === true && config.yours === false, `config row: ${JSON.stringify(config)}`);
@@ -358,6 +390,7 @@ async function main(): Promise<void> {
           { label: 'support', ...support.apply },
           { label: 'clean', ...clean.apply },
           { label: 'ws', ...wsRow.apply },
+          { label: 'ws2', ...ws2Row.apply },
           { label: 'attr', ...attr.apply },
           { label: 'config', ...config.apply },
         ],
@@ -365,13 +398,29 @@ async function main(): Promise<void> {
       }),
     );
     for (const [label, row, delta] of [['ring', ring, ring.best!.delta], ['charm', charm, charm.best!.delta], ['jewel', jewel, jewel.best!.delta], ['support', support, support.delta],
-      ['clean', clean, clean.delta], ['ws', wsRow, wsRow.delta], ['attr', attr, attr.delta], ['config', config, config.delta]] as const) {
+      ['clean', clean, clean.delta], ['ws', wsRow, wsRow.delta], ['ws2', ws2Row, ws2Row.delta], ['attr', attr, attr.delta], ['config', config, config.delta]] as const) {
       const er = ev.results.find((x) => x.label === label)!;
       assert(er.error === undefined, `${label}: evaluate_changes refused: ${er.error}`);
       assert(er.delta!.CombinedDPS === delta && er.delta!.CombinedDPS === row.delta, `${label}: gap delta ${delta} / ${row.delta} vs evaluate_changes ${er.delta!.CombinedDPS}`);
       assert(er.delta!.TotalEHP === row.deltas!.TotalEHP && er.delta!.Life === row.deltas!.Life, `${label}: deltas ${JSON.stringify(row.deltas)} vs ${JSON.stringify(er.delta)}`);
     }
     assert((await liveState()) === stateA, 'evaluate_changes changed the build');
+
+    // A body armour taking only Emerald jewels: the Ruby jewel goes in a free allocated tree socket instead.
+    const restricted = await run(async (s) => {
+      await s.applyChanges({ items: [{ slot: 'Body Armour', itemText: EMERALD_BODY }], allocate: [TREE_SOCKET] });
+      try {
+        const out = (await communityGapReport(engine, store, s, { sample: SAMPLE, categories: ['gear'] })) as unknown as Report;
+        const row = find(out.gear, 'jewel', 'Ruby');
+        const evr = row.measured ? await evaluateChanges(s, { variants: [{ items: [{ slot: row.slot!, itemText: await textOf(row) }] }], stats: STATS }) : null;
+        return { row, evr };
+      } finally {
+        await s.undoLastChange();
+      }
+    });
+    assert(restricted.row.measured && restricted.row.slot === `Jewel ${TREE_SOCKET}`, `restricted gear sockets: ${JSON.stringify(restricted.row)}`);
+    assert(restricted.evr?.results[0].error === undefined && restricted.evr.results[0].delta!.CombinedDPS === restricted.row.best!.delta,
+      `restricted parity: ${JSON.stringify([restricted.row, restricted.evr?.results[0]])}`);
 
     // apply variants: the same delta committed, then undone.
     for (const row of [support, clean, wsRow, attr, config]) {

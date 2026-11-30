@@ -420,7 +420,7 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
         'Ranking: `rankBy` (stat key, default CombinedDPS) or `objective` {weights, mode} as evaluate_changes (not both). `filter` {ascendancy, mainSkill, minLevel} narrows the sample first. ' +
         `At most ${MAX_GAP_VARIANTS} what-ifs (${MAX_GAP_FALLBACKS} full recalculations) per call; gaps past that are listed unmeasured (note "${BUDGET_NOTE}"). ` +
         'PoE2: gear includes the Arm / Leg slots (pooled) and charms (kind `charm`, up to 3 copies in each charm slot, an inactive slot turned on; a slot where the charm would leave more charms active than the charm slots is named in the row\'s note, ' +
-        'and a build already over its charm limit is refused up front), non-unique jewels go in an empty gear jewel socket first; tree rows are split by weapon set (`weaponSet`: the sample allocates the node there; apply allocates it there), ' +
+        'and a build already over its charm limit is refused up front), non-unique jewels go in the first empty gear jewel socket whose item takes their base, else a tree socket; tree rows are split by weapon set (`weaponSet`: the sample allocates the node there; apply allocates it there), ' +
         'a node you have in another place is listed unmeasured, and `attribute` rows (attribute nodes you both allocate where the sample chooses another attribute: `node`, `value`, `yours`) are measured as a switch (apply `attributes`); no masteries. ' +
         "The sample must hold builds of the loaded build's game (list_samples shows each sample's `game`); a sample of the other game is refused. " +
         'Stale sample builds (read with another PoB version) are read again first in a short-lived second engine. ' +
