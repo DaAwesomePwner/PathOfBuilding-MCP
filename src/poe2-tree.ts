@@ -5,6 +5,7 @@
 import { z } from 'zod';
 import type { AttributeNodesResult, StatDiffResult } from './build-session.js';
 import type { ToolRegistrar } from './tool-registry.js';
+import type { Game } from './game.js';
 
 /** Most attribute choices in one call (the bridge's limit). */
 export const MAX_ATTRIBUTE_CHOICES = 100;
@@ -36,7 +37,7 @@ export function attributesArg(switchAllocated: boolean) {
 }
 
 
-type SummarizeStatDiff = (result: StatDiffResult) => unknown;
+type SummarizeStatDiff = (result: StatDiffResult, game?: Game) => unknown;
 
 function attributeNodesResponse(result: AttributeNodesResult, summarize: SummarizeStatDiff): unknown {
   if (result.unchanged) {
@@ -62,6 +63,6 @@ export function registerPoE2TreeTools(tools: ToolRegistrar, summarize: Summarize
           .describe('The attribute nodes and the attribute each gets.'),
       },
     },
-    async ({ nodes }, session) => attributeNodesResponse(await session.setAttributeNodes(nodes), summarize),
+    async ({ nodes }, session) => attributeNodesResponse(await session.setAttributeNodes(nodes), (r) => summarize(r, session.game)),
   );
 }

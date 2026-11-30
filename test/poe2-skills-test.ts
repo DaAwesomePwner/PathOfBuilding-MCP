@@ -643,6 +643,12 @@ async function test9Mcp(): Promise<void> {
     assert(levels.count === 1 && /one level/.test(levels.note ?? ''), `evaluate_gem_levels: ${JSON.stringify(levels)}`);
     const swap = await call('swap_gem', { skillGroupIndex: MAIN, gemIndex: 1, newGemName: 'Pierce II' });
     assert(swap.levelChanged?.to === 1, `swap_gem: ${JSON.stringify(swap).slice(0, 300)}`);
+    // PoE2 stat diffs use the PoE2 categories, `resources` (Spirit) included: deleting the
+    // Herald of Thunder group frees its reserved Spirit.
+    const del = await call('delete_socket_group', { group: HERALD });
+    const spirit = del.diff?.resources?.SpiritUnreserved;
+    assert(spirit && spirit.delta > 0, `delete_socket_group diff has resources.SpiritUnreserved: ${JSON.stringify(del.diff).slice(0, 400)}`);
+    await call('undo_last_change');
   } finally {
     await client.close();
     rmSync(configDir, { recursive: true, force: true });

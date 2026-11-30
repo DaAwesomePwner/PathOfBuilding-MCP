@@ -340,11 +340,12 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
 // Phase 3 tools: item swap / compare
 // ---------------------------------------------------------------------------
 
-function summarizeStatDiff(result: StatDiffResult): unknown {
+function summarizeStatDiff(result: StatDiffResult, game: Game = 'poe1'): unknown {
   const summary: Record<string, Record<string, { before: unknown; after: unknown; delta: number }>> = {};
-  // The PoE1 categories as before resources was added (every tool's diff summary keeps its shape).
-  for (const [cat, keys] of Object.entries(POE1_STAT_CATEGORIES)) {
-    if (cat === 'resources') continue;
+  // The game's categories. PoE1 keeps its categories as before resources was added (every PoE1
+  // diff summary keeps its shape); PoE2 uses its own, resources (Spirit) included.
+  for (const [cat, keys] of Object.entries(STAT_CATEGORIES[game])) {
+    if (game === 'poe1' && cat === 'resources') continue;
     const bucket: Record<string, { before: unknown; after: unknown; delta: number }> = {};
     for (const key of keys) {
       const d = result.diff[key];
@@ -432,7 +433,7 @@ tools.engine<{ slot: string; itemText: string }>(
     validateSlot(slot);
     validateItemText(itemText);
     const result = await session.swapItemWithDiff(slot, itemText);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
@@ -448,7 +449,7 @@ tools.engine<{ slot: string }>(
   async ({ slot }, session) => {
     validateSlot(slot);
     const result = await session.unequipItemWithDiff(slot);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
@@ -622,7 +623,7 @@ function pointCounts(nodes: TreeEditNode[]): { points: number; ascendancyPoints:
   };
 }
 
-function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocated'): unknown {
+function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocated', game: Game): unknown {
   const node = (n: TreeEditNode) => ({
     id: n.id,
     name: n.name,
@@ -655,7 +656,7 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
       ascendancyMax: s.maxAscendancyPoints,
       ...(s.weaponSets ? { weaponSets: s.weaponSets } : {}),
     },
-    ...(summarizeStatDiff(result) as object),
+    ...(summarizeStatDiff(result, game) as object),
     undo: 'Call undo_last_change to revert this change.',
   };
 }
@@ -688,7 +689,7 @@ tools.engine<{
     },
   },
   async ({ nodes, masteries, ...treeOpts }, session) =>
-    treeEditResponse(await session.allocateNodes(nodes ?? [], masteries ?? [], treeOptionsOf(treeOpts)), 'allocated'),
+    treeEditResponse(await session.allocateNodes(nodes ?? [], masteries ?? [], treeOptionsOf(treeOpts)), 'allocated', session.game),
 );
 
 tools.engine<{ nodes: Array<string | number> }>(
@@ -701,7 +702,7 @@ tools.engine<{ nodes: Array<string | number> }>(
       nodes: nodeRefsSchema.describe('Node names or numeric node IDs to deallocate.'),
     },
   },
-  async ({ nodes }, session) => treeEditResponse(await session.deallocateNodes(nodes), 'deallocated'),
+  async ({ nodes }, session) => treeEditResponse(await session.deallocateNodes(nodes), 'deallocated', session.game),
 );
 
 registerBuildEditTools(tools, summarizeStatDiff);
@@ -932,7 +933,7 @@ tools.engine<{ skillGroupIndex: number; gemIndex: number; newGemName: string; le
   async ({ skillGroupIndex, gemIndex, newGemName, level, quality }, session) => {
     const result = await session.swapGemWithDiff(skillGroupIndex, gemIndex, newGemName, level, quality);
     return {
-      ...(summarizeStatDiff(result) as object),
+      ...(summarizeStatDiff(result, session.game) as object),
       ...(result.levelChanged ? { levelChanged: result.levelChanged } : {}),
       ...(result.supersedes ? { supersedes: result.supersedes } : {}),
       ...(result.supersededBy ? { supersededBy: result.supersededBy } : {}),
@@ -1042,7 +1043,7 @@ tools.engine<{ options: Record<string, boolean | number | string> }>(
   },
   async ({ options }, session) => {
     const result = await session.setConfigWithUndo(options);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
@@ -1080,7 +1081,7 @@ tools.engine<{ scenario: string }>(
   },
   async ({ scenario }, session) => {
     const result = await session.simulateScenario(scenario);
-    const diffSummary = summarizeStatDiff({ before: result.before, after: result.after, diff: result.diff });
+    const diffSummary = summarizeStatDiff({ before: result.before, after: result.after, diff: result.diff }, session.game);
     return {
       scenario: result.scenario,
       description: result.description,
@@ -1128,7 +1129,7 @@ tools.engine<{ buffs: Record<string, boolean | number | string> }>(
   },
   async ({ buffs }, session) => {
     const result = await session.toggleBuffs(buffs);
-    return summarizeStatDiff(result);
+    return summarizeStatDiff(result, session.game);
   },
 );
 
