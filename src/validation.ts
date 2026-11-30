@@ -136,8 +136,9 @@ export function validateBuildSource(source: unknown): string {
   }
   const kind = detectBuildSourceKind(trimmed);
   if (kind === 'xml') {
+    // Either game's root: <PathOfBuilding> (PoE1) or <PathOfBuilding2> (PoE2); load_build picks the engine by it.
     if (!trimmed.includes('<PathOfBuilding')) {
-      throw new UserError('Invalid XML — missing <PathOfBuilding> root element');
+      throw new UserError('Invalid XML — missing <PathOfBuilding> (Path of Exile 1) or <PathOfBuilding2> (Path of Exile 2) root element');
     }
   } else if (kind === 'url') {
     parseBuildURL(trimmed);

@@ -510,7 +510,8 @@ export async function removeSampleBuilds(store: SampleStore, args: RemoveSampleB
 
 const sampleName = z.string().min(1).max(80).describe("Sample name: 1-60 letters, digits, spaces and - _ . ' ( ) +.");
 
-export function registerCommunitySamples(tools: ToolRegistrar, engine: EngineManager, store: SampleStore = new SampleStore()): void {
+/** `listEngine`: the engine whose PoB version list_samples (a plain tool) compares snapshots with. */
+export function registerCommunitySamples(tools: ToolRegistrar, listEngine: EngineManager, store: SampleStore = new SampleStore()): void {
   tools.engine<AddSampleBuildsArgs>(
     'add_sample_builds',
     {
@@ -534,7 +535,7 @@ export function registerCommunitySamples(tools: ToolRegistrar, engine: EngineMan
           .max(MAX_ADD_BUILDS),
       },
     },
-    async (args) => addSampleBuilds(engine, store, args),
+    async (args, _session, { engine }) => addSampleBuilds(engine, store, args),
   );
 
   tools.plain<ListSamplesArgs>(
@@ -550,7 +551,7 @@ export function registerCommunitySamples(tools: ToolRegistrar, engine: EngineMan
         slot: z.string().min(1).max(80).optional().describe('Item slot of that build (e.g. "Body Armour", "Ring 1", "Tree jewel 26725").'),
       },
     },
-    async (args) => listSamples(engine, store, args),
+    async (args) => listSamples(listEngine, store, args),
   );
 
   tools.plain<RemoveSampleBuildsArgs>(

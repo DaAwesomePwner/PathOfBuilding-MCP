@@ -694,12 +694,17 @@ setInterval(() => {}, 1000);
 type ToolResult = { isError?: boolean; content?: Array<{ type: string; text?: string }> };
 const textOf = (r: unknown) => (r as ToolResult).content?.[0]?.text ?? '';
 
+/**
+ * The server's environment: this process's, without the PoB / LuaJIT / config
+ * variables, plus `extra`. POB2_PATH points at a missing folder unless `extra`
+ * sets it, so a PoE2 install on this machine (or CI) never leaks in.
+ */
 function serverEnv(extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined && k !== 'POB_PATH' && k !== 'LUAJIT_PATH' && k !== 'POB_MCP_CONFIG_DIR') env[k] = v;
+    if (v !== undefined && !['POB_PATH', 'POB2_PATH', 'LUAJIT_PATH', 'POB_MCP_CONFIG_DIR'].includes(k)) env[k] = v;
   }
-  return { ...env, ...extra };
+  return { POB2_PATH: path.join(os.tmpdir(), 'no-such-pob2-dir'), ...env, ...extra };
 }
 
 async function withServer<T>(
@@ -812,9 +817,11 @@ async function part3(): Promise<void> {
   await withServer(serverEnv({ POB_PATH: missing, POB_MCP_CONFIG_DIR: cfgDir }), async (client) => {
     const poe2 = process.env.APPDATA ? path.join(process.env.APPDATA, 'Path of Building Community (PoE2)') : '';
     if (poe2 && existsSync(poe2)) {
-      const r = await client.callTool({ name: 'configure_pob_path', arguments: { pobPath: poe2, luajitPath: real.luajitPath } });
+      // Without `game` the folder decides (PoE2); for game: 'poe1' it is refused, naming the remedy.
+      const r = await client.callTool({ name: 'configure_pob_path', arguments: { pobPath: poe2, luajitPath: real.luajitPath, game: 'poe1' } });
       assert.equal((r as ToolResult).isError, true);
       assert.match(textOf(r), /Path of Exile 2/);
+      assert.match(textOf(r), /game: 'poe2'/);
     }
     const r = await client.callTool({
       name: 'configure_pob_path',

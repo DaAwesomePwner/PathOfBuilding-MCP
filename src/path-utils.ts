@@ -72,11 +72,11 @@ export function isNetworkOrDevicePath(p: string): boolean {
 }
 
 /** Error text for a network/device path supplied as a tool argument. */
-export function networkPathMessage(label: string, raw: string): string {
+export function networkPathMessage(label: string, raw: string, pobEnvVar = 'POB_PATH'): string {
   return (
     `${label}=${raw}: network and device paths (${String.raw`\\host\share`}, //host/share, ` +
     `${String.raw`\\?\…`}, ${String.raw`\\.\…`}) are not ` +
-    `accepted via configure_pob_path. Use a local folder, or set POB_PATH / LUAJIT_PATH in the MCP ` +
+    `accepted via configure_pob_path. Use a local folder, or set ${pobEnvVar} / LUAJIT_PATH in the MCP ` +
     `server's environment instead.`
   );
 }

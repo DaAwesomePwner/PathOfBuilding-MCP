@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { configDir, configFilePath, loadConfig, saveConfig } from '../src/config-store.js';
+import { configDir, configFilePath, loadConfig, saveConfig, saveGameConfig } from '../src/config-store.js';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { CrashLedger } from '../src/crash-ledger.js';
 import { isNetworkOrDevicePath, normalizeUserPath } from '../src/path-utils.js';
@@ -141,10 +141,12 @@ async function main(): Promise<void> {
     assert.ok(!r.ok && r.reason === 'poe2', JSON.stringify(r));
   });
 
-  await test('real PoE2 install (if present) is rejected; real PoE1 install (if present) accepted', () => {
+  await test('real PoE2 install (if present) is rejected for poe1, accepted for poe2; real PoE1 install (if present) accepted', () => {
     if (REAL_POE2 && existsSync(REAL_POE2)) {
       const r = inspectPoBInstall(REAL_POE2);
       assert.ok(!r.ok && r.reason === 'poe2', `PoE2 dir not rejected: ${JSON.stringify(r)}`);
+      const r2 = inspectPoBInstall(REAL_POE2, 'poe2');
+      assert.ok(r2.ok && r2.info.game === 'poe2', `PoE2 dir not accepted for poe2: ${JSON.stringify(r2)}`);
     } else console.log('  (no PoE2 install here — skipped)');
     if (REAL_POE1 && existsSync(REAL_POE1)) {
       const r = inspectPoBInstall(REAL_POE1);
@@ -402,12 +404,134 @@ async function main(): Promise<void> {
       assert.equal(configDir({ HOME: '/h' }), path.join('/h', '.config', 'pob-mcp-server'));
     }
     const env = { POB_MCP_CONFIG_DIR: path.join(d, 'nested') };
-    assert.deepEqual(loadConfig(env), {});
-    const file = saveConfig({ pobPath: '/p', luajitPath: '/l', pobVersion: '1.2.3' }, env);
+    const empty = { version: 2, games: {} };
+    assert.deepEqual(loadConfig(env), empty);
+    const file = saveConfig({ version: 2, games: { poe1: { pobPath: '/p', luajitPath: '/l', pobVersion: '1.2.3' } } }, env);
     assert.equal(file, configFilePath(env));
-    assert.deepEqual(loadConfig(env), { pobPath: '/p', luajitPath: '/l', pobVersion: '1.2.3' });
+    assert.deepEqual(loadConfig(env), { version: 2, games: { poe1: { pobPath: '/p', luajitPath: '/l', pobVersion: '1.2.3' } } });
     writeFileSync(file, '{not json');
-    assert.deepEqual(loadConfig(env), {});
+    assert.deepEqual(loadConfig(env), empty);
+  });
+
+  await test('config v2: v1 file read as poe1; per-game saves keep the other game; top-level mirror of poe1', () => {
+    const env = { POB_MCP_CONFIG_DIR: tmp('cfg-v2-') };
+    const file = configFilePath(env);
+    write(file, JSON.stringify({ pobPath: '/one', luajitPath: '/lj1', pobVersion: '2.69.0', savedAt: 'then' }));
+    assert.deepEqual(loadConfig(env), {
+      version: 2,
+      games: { poe1: { pobPath: '/one', luajitPath: '/lj1', pobVersion: '2.69.0', savedAt: 'then' } },
+    });
+    // Saving PoE2 keeps the PoE1 entry (read from the v1 file) and rewrites the file as v2.
+    saveGameConfig('poe2', { pobPath: '/two', pobVersion: '0.23.1', savedAt: 'now' }, env);
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(raw.version, 2);
+    assert.deepEqual(raw.games.poe1, { pobPath: '/one', luajitPath: '/lj1', pobVersion: '2.69.0', savedAt: 'then' });
+    assert.deepEqual(raw.games.poe2, { pobPath: '/two', pobVersion: '0.23.1', savedAt: 'now' });
+    // Top-level fields mirror games.poe1 for an older server.
+    assert.equal(raw.pobPath, '/one');
+    assert.equal(raw.luajitPath, '/lj1');
+    assert.equal(raw.pobVersion, '2.69.0');
+    // Saving PoE1 keeps PoE2 (and never touches its luajitPath).
+    saveGameConfig('poe2', { pobPath: '/two', luajitPath: '/lj2' }, env);
+    saveGameConfig('poe1', { pobPath: '/one-b' }, env);
+    const cfg = loadConfig(env);
+    assert.deepEqual(cfg.games.poe2, { pobPath: '/two', luajitPath: '/lj2' });
+    assert.deepEqual(cfg.games.poe1, { pobPath: '/one-b' });
+    const raw2 = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(raw2.pobPath, '/one-b');
+    assert.equal(raw2.luajitPath, undefined, 'the mirror follows games.poe1 (no luajitPath there now)');
+    // A v2 file with only PoE2 has no top-level mirror.
+    const env2 = { POB_MCP_CONFIG_DIR: tmp('cfg-v2b-') };
+    saveGameConfig('poe2', { pobPath: '/only2' }, env2);
+    const raw3 = JSON.parse(readFileSync(configFilePath(env2), 'utf8'));
+    assert.equal(raw3.pobPath, undefined);
+    assert.deepEqual(loadConfig(env2).games, { poe2: { pobPath: '/only2' } });
+  });
+
+  // ---------------------------------------------------------------- per-game discovery
+  await test('PoE2 install: accepted for game poe2 (info.game), refused for poe1, and vice versa', () => {
+    const poe2 = makeFakePoB({ version: '0.23.1' });
+    write(path.join(poe2, 'Path of Building-PoE2.exe'), '');
+    const poe1 = makeFakePoB({ version: '2.69.0' });
+    const r2 = inspectPoBInstall(poe2, 'poe2');
+    assert.ok(r2.ok && r2.info.game === 'poe2' && r2.info.version === '0.23.1', JSON.stringify(r2));
+    const r2as1 = inspectPoBInstall(poe2); // default game: poe1
+    assert.ok(!r2as1.ok && r2as1.reason === 'poe2', JSON.stringify(r2as1));
+    assert.match(r2as1.ok ? '' : r2as1.message, /Path of Exile 2/);
+    assert.match(r2as1.ok ? '' : r2as1.message, /POB2_PATH/);
+    assert.match(r2as1.ok ? '' : r2as1.message, /game: 'poe2'/);
+    const r1as2 = inspectPoBInstall(poe1, 'poe2');
+    assert.ok(!r1as2.ok && r1as2.reason === 'poe1', JSON.stringify(r1as2));
+    assert.match(r1as2.ok ? '' : r1as2.message, /Path of Exile 1/);
+    assert.match(r1as2.ok ? '' : r1as2.message, /POB_PATH/);
+    assert.match(r1as2.ok ? '' : r1as2.message, /game: 'poe1'/);
+    const r1 = inspectPoBInstall(poe1, 'poe1');
+    assert.ok(r1.ok && r1.info.game === 'poe1');
+    const any2 = inspectPoBInstall(poe2, 'any');
+    assert.ok(any2.ok && any2.info.game === 'poe2');
+    // validatePoBPath (configure_pob_path) refuses the other game's install with the same remedy.
+    assert.throws(() => validatePoBPath(poe2, 'pobPath', process.env, { expandEnv: false, game: 'poe1' }), /POB2_PATH/);
+    assert.throws(() => validatePoBPath(poe1, 'pobPath', process.env, { expandEnv: false, game: 'poe2' }), /POB_PATH/);
+    assert.equal(validatePoBPath(poe2, 'pobPath', process.env, { expandEnv: false, game: 'poe2' }).game, 'poe2');
+  });
+
+  await test('resolvePoB per game: POB2_PATH for poe2, POB_PATH for poe1, wrong game named', async () => {
+    const poe2 = makeFakePoB({ version: '0.23.1' });
+    write(path.join(poe2, 'Path of Building-PoE2.exe'), '');
+    const poe1 = makeFakePoB({ version: '2.69.0' });
+    await withEnv({ POB_PATH: poe1, POB2_PATH: poe2 }, () => {
+      assert.equal(resolvePoB().info.dir, path.resolve(poe1));
+      const r = resolvePoB({ game: 'poe2' });
+      assert.equal(r.info.dir, path.resolve(poe2));
+      assert.equal(r.info.game, 'poe2');
+      assert.equal(r.source, 'env');
+    });
+    // An env var pointing at the other game's install is refused (auto-detect skipped), naming the right variable.
+    await withEnv({ POB_PATH: poe2, POB2_PATH: poe1 }, () => {
+      assert.throws(() => resolvePoB(), (e: unknown) => {
+        assert.ok(e instanceof PoBInstallNotFoundError);
+        assert.match(e.message, /Path of Exile 2/);
+        assert.match(e.message, /POB2_PATH/);
+        assert.match(e.message, /POB_PATH is set, so auto-detection was skipped/);
+        return true;
+      });
+      assert.throws(() => resolvePoB({ game: 'poe2' }), (e: unknown) => {
+        assert.ok(e instanceof PoBInstallNotFoundError);
+        assert.match(e.message, /POB2_PATH is set, so auto-detection was skipped/);
+        assert.match(e.message, /game: 'poe1'/);
+        return true;
+      });
+    });
+    // Saved config and probes: the other game's install is skipped, not used.
+    await withEnv({ POB_PATH: undefined, POB2_PATH: undefined }, () => {
+      const r = resolvePoB({ game: 'poe2', savedPoBPath: poe1, pobCandidates: [{ label: poe2, resolve: () => poe2 }] });
+      assert.equal(r.info.dir, poe2);
+      assert.equal(r.source, 'auto-detect');
+      assert.throws(
+        () => resolvePoB({ game: 'poe1', pobCandidates: [{ label: poe2, resolve: () => poe2 }] }),
+        /Could not find a Path of Building Community \(Path of Exile 1\) install[\s\S]*Path of Exile 2/,
+      );
+      assert.throws(
+        () => resolvePoB({ game: 'poe2', pobCandidates: [] }),
+        /Could not find a Path of Building Community \(PoE2\) \(Path of Exile 2\) install[\s\S]*POB2_PATH/,
+      );
+    });
+  });
+
+  await test('PoE2 probe table: APPDATA folder, uninstall key, LOCALAPPDATA Programs, macOS / Linux analogues', () => {
+    const win = pobProbeCandidates('win32', { APPDATA: 'C:\\A', LOCALAPPDATA: 'C:\\L' }, 'poe2').map((c) => c.label);
+    assert.equal(win[0], path.join('C:\\A', 'Path of Building Community (PoE2)'));
+    assert.ok(win.some((l) => l.includes('Uninstall\\Path of Building Community (PoE2)') && l.startsWith('registry HKCU')), win.join('\n'));
+    assert.ok(win.includes(path.join('C:\\L', 'Programs', 'Path of Building Community (PoE2)')), win.join('\n'));
+    assert.ok(!win.some((l) => /Community$/.test(l)), 'no PoE1 folders in the PoE2 table');
+    const mac = pobProbeCandidates('darwin', { HOME: '/h' }, 'poe2').map((c) => c.label);
+    assert.deepEqual(mac, [path.join('/h', 'Library', 'Application Support', 'Path of Building Community (PoE2)')]);
+    const linux = pobProbeCandidates('linux', { HOME: '/h' }, 'poe2').map((c) => c.label);
+    assert.ok(linux.includes(path.join('/h', '.local', 'share', 'Path of Building Community (PoE2)')), linux.join('\n'));
+    // PoE1's table is unchanged.
+    const win1 = pobProbeCandidates('win32', { APPDATA: 'C:\\A' }).map((c) => c.label);
+    assert.equal(win1[0], path.join('C:\\A', 'Path of Building Community'));
+    assert.ok(win1.some((l) => l.endsWith('Uninstall\\Path of Building Community InstallLocation')), win1.join('\n'));
   });
 
   // ---------------------------------------------------------------- round 2: ledger keys / network paths
