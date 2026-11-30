@@ -475,6 +475,32 @@ async function part1Registrar(luajit: string): Promise<void> {
   }
   await client.close();
   await reg.shutdown();
+
+  // On a server with neither game configured, a game-only tool refuses the other game before any engine
+  // work (no handler call, no engine started), and an engine tool of the right game names configure_pob_path.
+  const missing = path.join(os.tmpdir(), 'no-such-pob-dir');
+  const bare = fakeRegistry({ POB_PATH: missing, POB2_PATH: missing, POB_MCP_CONFIG_DIR: tmp('cfg-bare-') }, luajit);
+  const bareServer = new McpServer({ name: 'route-test-bare', version: '0.0.0' });
+  const bareTools = createToolRegistrar(bareServer, bare, { games: { test_poe1_only: 'poe1' } });
+  let ran = 0;
+  bareTools.engine('test_poe1_only', { description: 'PoE1 only.', inputSchema: {} }, async () => {
+    ran += 1;
+    return { status: 'ok' };
+  });
+  const [bareClientT, bareServerT] = InMemoryTransport.createLinkedPair();
+  await bareServer.connect(bareServerT);
+  const bareClient = new Client({ name: 'route-test-bare-client', version: '0.0.0' });
+  await bareClient.connect(bareClientT);
+  r = await bareClient.callTool({ name: 'test_poe1_only', arguments: { game: 'poe2' } });
+  assert.equal((r as ToolResult).isError, true);
+  assert.match(textOf(r), /^test_poe1_only is PoE1 only, so it cannot run with game: 'poe2' — pass game: 'poe1'/);
+  r = await bareClient.callTool({ name: 'test_poe1_only', arguments: {} });
+  assert.equal((r as ToolResult).isError, true);
+  assert.match(textOf(r), /^Path of Building is not configured yet/);
+  assert.equal(ran, 0, 'no handler ran');
+  assert.equal((await bare.get('poe2').info()).status, 'unconfigured');
+  await bareClient.close();
+  await bare.shutdown();
   log('PASS 1d');
 }
 
@@ -522,9 +548,7 @@ async function part2(): Promise<void> {
     assert.equal((r as ToolResult).isError, true);
     assert.match(textOf(r), /^Path of Building is not configured yet/);
     assert.match(textOf(r), /Path of Building for Path of Exile 2 is configured: .*pass game: 'poe2'/);
-    // A PoE1-only tool refuses PoE2 before any engine work.
-    r = await client.callTool({ name: 'community_gap_report', arguments: { game: 'poe2', sample: 'x' } });
-    assert.match(textOf(r), /community_gap_report is PoE1 only, so it cannot run with game: 'poe2'/);
+    // (A game-only tool refusing the other game before any engine work, on an unconfigured server: part 1d, with a fake tool.)
 
     r = await client.callTool({ name: 'get_stats', arguments: { game: 'poe2', categories: ['defense', 'attributes'] } });
     if (bridgeReportsGame) {

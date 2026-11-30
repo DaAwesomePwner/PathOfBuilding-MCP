@@ -1141,7 +1141,7 @@ tools.engine<{ focus?: 'defense' | 'offense' | 'qol' | 'balance' }>(
   {
     description:
       'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found. ' +
-      'Path of Exile 2: resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical, a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
+      'Path of Exile 2: resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical (category resources, reported under every focus), a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
     inputSchema: {
       focus: z
         .enum(['defense', 'offense', 'qol', 'balance'])

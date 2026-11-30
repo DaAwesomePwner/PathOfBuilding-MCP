@@ -5,7 +5,7 @@ import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
-  POE2_DIAGNOSTIC_EXTRA_STATS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics,
+  POE2_DIAGNOSTIC_EXTRA_STATS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
 } from './poe2-diagnostics.js';
 import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
 import {
@@ -3088,6 +3088,8 @@ export class BuildSession {
       };
 
       if (poe2) {
+        // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
+        checks.push(...runPoE2ResourceDiagnostics(diagStats));
         if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
         if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree));
         if (want('qol')) checks.push(...runPoE2QoLDiagnostics(diagStats));
@@ -3174,7 +3176,7 @@ export class BuildSession {
       // PoE2: emptying an item that gives charm slots (the belt) leaves fewer slots than active charms, a what-if
       // the probe refuses (PoB would count the charms in no defined order): the charms past the slots left are
       // turned off in the same variant (the last active charm slots first), and the row says so.
-      const charmsOff = poe2 ? charmsTurnedOff(rows, slotsRes.charms) : new Map<string, string[]>();
+      const charmsOff = poe2 ? charmsTurnedOff(rows, slotsRes.slots, slotsRes.charms) : new Map<string, string[]>();
       const probed = equipped.length > 0
         ? await this.probeUnlocked({
           variants: equipped.map((slot) => {
@@ -4413,13 +4415,18 @@ function activeSlotWord(row: UpgradeSlot): string {
 }
 
 /**
- * PoE2: for each slot whose item gives charm slots, the active charm slots its unequip variant turns off so no
- * more charms are active than the slots left (the last active charm slots first); none when none need to be.
+ * PoE2: for each measured row whose item gives charm slots, the active charm slots its unequip variant turns off so
+ * no more charms are active than the slots left (the last active charm slots first); none when none need to be.
+ * The active charms come from every slot (`allSlots`), not only the measured rows (a `slot` call measures one).
  */
-function charmsTurnedOff(rows: UpgradeSlot[], charms: { active: number; limit: number } | undefined): Map<string, string[]> {
+function charmsTurnedOff(
+  rows: UpgradeSlot[],
+  allSlots: UpgradeSlot[],
+  charms: { active: number; limit: number } | undefined,
+): Map<string, string[]> {
   const out = new Map<string, string[]>();
   if (!charms) return out;
-  const activeCharms = rows.filter((r) => r.kind === 'charm' && r.active === true && r.occupied).map((r) => r.slot);
+  const activeCharms = allSlots.filter((r) => r.kind === 'charm' && r.active === true && r.occupied).map((r) => r.slot);
   for (const r of rows) {
     if (!r.occupied || !r.charmSlots) continue;
     const excess = charms.active - Math.max(0, charms.limit - r.charmSlots);

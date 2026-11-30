@@ -212,11 +212,13 @@ async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
   const qol = await session.diagnoseBuild('qol');
   assert(qol.length === 1 && qol[0].message === '70 Spirit unreserved', `qol focus: ${JSON.stringify(qol)}`);
 
-  // Spirit reserved past the pool: critical.
+  // Spirit reserved past the pool: critical, category resources, under every focus.
   await session.setConfigWithUndo({ customMods: '-80 to Spirit' });
-  const over = await session.diagnoseBuild('offense');
-  const crit = over.find((c) => /^Spirit is over-reserved by 10$/.test(c.message));
-  assert(crit?.severity === 'critical', `over-reserved: ${JSON.stringify(over)}`);
+  for (const focus of [undefined, 'defense', 'offense', 'qol', 'balance']) {
+    const over = await session.diagnoseBuild(focus);
+    const crit = over.find((c) => /^Spirit is over-reserved by 10$/.test(c.message));
+    assert(crit?.severity === 'critical' && crit.category === 'resources' && over[0] === crit, `over-reserved (${focus}): ${JSON.stringify(over)}`);
+  }
   assert(!(await session.diagnoseBuild('qol')).some((c) => /Spirit unreserved/.test(c.message)), 'no unreserved note then');
   await session.undoLastChange();
   log('  ok');

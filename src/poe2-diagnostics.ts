@@ -5,9 +5,10 @@
  *     Missing<Elem>Resist = max − current; PoB applies the campaign
  *     resistance penalty from the config), not a fixed 75%.
  *   - No spell suppression (PoE2 has none); a build with no evade, deflect
- *     or block chance gets an avoidance note instead; Spirit or Mana
- *     reserved past the pool is critical; a stun threshold no higher than
- *     maximum Life (PoE2's base) is noted.
+ *     or block chance gets an avoidance note instead; a stun threshold no
+ *     higher than maximum Life (PoE2's base) is noted.
+ *   - Spirit or Mana reserved past the pool is critical (category
+ *     `resources`, under every focus).
  *   - Gem advice names uncut gems; the crit / hit / life / ES heuristics are
  *     PoE1's numbers.
  *   - The PoE1 quality-of-life checks (Flame Dash, guard skills) do not
@@ -100,7 +101,11 @@ export function runPoE2DefenseDiagnostics(stats: Stats): DiagnosticCheck[] {
   return out;
 }
 
-/** Spirit or Mana reserved past the pool: PoB counts the reservations, the game would not allow them. */
+/**
+ * Spirit or Mana reserved past the pool: PoB counts the reservations, the game would not allow them. Category
+ * `resources`, reported under every focus (diagnoseBuild): the persistent skills it concerns (auras, buffs,
+ * heralds, minions) serve offense and defense alike, and the build as configured is not one the game allows.
+ */
 export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   for (const [key, label] of [['SpiritUnreserved', 'Spirit'], ['ManaUnreserved', 'Mana']] as const) {
@@ -108,7 +113,7 @@ export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
     const left = toNumber(stats[key]);
     if (left < 0) {
       out.push({
-        category: 'offense',
+        category: 'resources',
         severity: 'critical',
         message: `${label} is over-reserved by ${Math.round(-left)}`,
         suggestion: `Free ${label}: disable a persistent skill (buff, aura, minion) or add ${label}; the game would not let all of them be active.`,
@@ -119,7 +124,7 @@ export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
 }
 
 export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo): DiagnosticCheck[] {
-  const out: DiagnosticCheck[] = [...runPoE2ResourceDiagnostics(stats)];
+  const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
   if (crit > 5 && crit < 40 && !hasRT) {

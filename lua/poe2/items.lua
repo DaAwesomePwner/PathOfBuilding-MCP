@@ -155,13 +155,19 @@ return function(ctx)
 	end
 
 	-- The charm slots an equipped item adds to the CharmLimit CalcPerform
-	-- reads: CalcSetup's own `item.charmLimit` ("Charm Slots: N") plus the
-	-- item's CharmLimit BASE mods ("Has N Charm Slots"), as the modDB sums them.
+	-- reads. Item:BuildModList folds the item's local CharmLimit mods ("Has N
+	-- Charm Slots") into `item.charmLimit` (base.charmLimit + calcLocal, which
+	-- removes them from item.modList), and CalcSetup adds `item.charmLimit` to
+	-- the modDB; a CharmLimit BASE mod left in item.modList (not local) is
+	-- added with the item's other mods, so it counts too when it has no
+	-- condition. No line is counted twice.
 	function slotChecks.itemCharmSlots(item)
 		if type(item) ~= "table" then return 0 end
 		local n = type(item.charmLimit) == "number" and item.charmLimit or 0
-		for _, mod in ipairs(item.modList or (item.slotModList and item.slotModList[1]) or { }) do
-			if mod.name == "CharmLimit" and mod.type == "BASE" and type(mod.value) == "number" then n = n + mod.value end
+		for _, mod in ipairs(item.modList or { }) do
+			if mod.name == "CharmLimit" and mod.type == "BASE" and type(mod.value) == "number" and mod[1] == nil then
+				n = n + mod.value
+			end
 		end
 		return n
 	end

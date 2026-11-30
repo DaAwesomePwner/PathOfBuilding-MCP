@@ -36,6 +36,9 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 const RUBY_CHARM = ['Rarity: MAGIC', 'Ruby Charm'].join('\n');
 const SAPPHIRE_CHARM = ['Rarity: MAGIC', 'Sapphire Charm'].join('\n');
+/** A belt with three charm slots, as PoB writes one (both the header and the implicit name them). */
+const THREE_SLOT_BELT = ['Rarity: RARE', 'Triple Cord', 'Rawhide Belt', 'Charm Slots: 3', 'Implicits: 2', '25% increased Life Recovery from Flasks',
+  'Has 3 Charm Slots', '+40 to maximum Life', '+20% to Fire Resistance'].join('\n');
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -161,6 +164,11 @@ async function test2SuggestUpgrades(bridge: LuaBridge): Promise<void> {
   assert(close(belt.dpsContribution, Number(base.CombinedDPS) - Number(without.CombinedDPS)) &&
     close(belt.ehpContribution, Number(base.TotalEHP) - Number(without.TotalEHP)),
     `belt contribution ${belt.dpsContribution}/${belt.ehpContribution} vs ${Number(base.CombinedDPS) - Number(without.CombinedDPS)}/${Number(base.TotalEHP) - Number(without.TotalEHP)}`);
+  // Asked for with slot: the same measurement (the charms to turn off come from every slot, not the one measured).
+  const targetedBelt = (await unchanged('Belt target', session, bridge, () => session.suggestUpgrades('Belt')))[0];
+  assert(targetedBelt.error === undefined && targetedBelt.note === belt.note && targetedBelt.dpsContribution === belt.dpsContribution &&
+    targetedBelt.ehpContribution === belt.ehpContribution && targetedBelt.priority === belt.priority,
+    `targeted Belt = untargeted: ${JSON.stringify(targetedBelt)} vs ${JSON.stringify(belt)}`);
   // Suggested mods for the highest-priority gear slots, from PoB-PoE2's generator.
   const queried = rows.filter((s) => s.modsQueried);
   assert(queried.length === 2 && queried.every((s) => s.kind === 'gear' && (s.suggestedMods?.length ?? 0) > 0), `queried: ${JSON.stringify(queried.map((s) => s.slot))}`);
@@ -178,6 +186,18 @@ async function test2SuggestUpgrades(bridge: LuaBridge): Promise<void> {
   const inactive = row(await unchanged('inactive charm', session, bridge, () => session.suggestUpgrades(undefined, { modSlots: 0 })), 'Charm 1');
   assert(inactive.active === false && inactive.priority === null && inactive.dpsContribution === 0 &&
     /^Charm 1 is not active, so Path of Building does not apply the charm there/.test(inactive.note ?? ''), `inactive: ${JSON.stringify(inactive)}`);
+  await session.undoLastChange();
+
+  // Charm slots per item: "Charm Slots: N" / "Has N Charm Slots" counted once (PoB folds the local mod into
+  // item.charmLimit), equal to the build's charm limit when the belt is the only source.
+  const slotsOf = async () => bridge.send<{ slots: { slot: string; charmSlots?: number }[]; charms?: { active: number; limit: number } }>({ cmd: 'upgradeSlots' });
+  const fixtureSlots = await slotsOf();
+  assert(fixtureSlots.slots.find((r) => r.slot === 'Belt')?.charmSlots === 2 && fixtureSlots.charms?.limit === 2 && fixtureSlots.charms.active === 1,
+    `fixture belt: ${JSON.stringify(fixtureSlots.charms)}`);
+  assert(fixtureSlots.slots.filter((r) => r.charmSlots !== undefined).length === 1, 'only the belt gives charm slots');
+  await session.swapItemWithDiff('Belt', THREE_SLOT_BELT);
+  const threeSlots = await slotsOf();
+  assert(threeSlots.slots.find((r) => r.slot === 'Belt')?.charmSlots === 3 && threeSlots.charms?.limit === 3, `three-slot belt: ${JSON.stringify(threeSlots.charms)}`);
   await session.undoLastChange();
 
   // Over the charm limit: refused up front.
