@@ -1468,9 +1468,21 @@ export class BuildSession {
           droppedMasteryCount: raw.droppedMasteryCount ?? 0,
           droppedMasteries: list(raw.droppedMasteries),
           droppedMasteriesOmitted: raw.droppedMasteriesOmitted ?? 0,
-          droppedTattooCount: raw.droppedTattooCount ?? 0,
-          droppedTattoos: list(raw.droppedTattoos),
-          droppedTattoosOmitted: raw.droppedTattoosOmitted ?? 0,
+          // PoE2: hash overrides are attribute choices; a class or ascendancy
+          // the new tree lacks is reported (PoE1 output is unchanged).
+          ...(raw.droppedAttributeChoiceCount !== undefined
+            ? {
+                droppedAttributeChoiceCount: raw.droppedAttributeChoiceCount,
+                droppedAttributeChoices: list(raw.droppedAttributeChoices),
+                droppedAttributeChoicesOmitted: raw.droppedAttributeChoicesOmitted ?? 0,
+              }
+            : {
+                droppedTattooCount: raw.droppedTattooCount ?? 0,
+                droppedTattoos: list(raw.droppedTattoos),
+                droppedTattoosOmitted: raw.droppedTattoosOmitted ?? 0,
+              }),
+          ...(raw.classChanged ? { classChanged: raw.classChanged } : {}),
+          ...(raw.ascendancyChanged ? { ascendancyChanged: raw.ascendancyChanged } : {}),
           before,
           after,
           diff: computeDiff(before, after),
@@ -3385,7 +3397,9 @@ function xmlAttr(value: string): string {
 /**
  * new_build's request, sent as the build XML (see BuildSession.newBuild and
  * basics.newBuildRequest in lua/bridge.lua): <PathOfBuilding> with one
- * <MCPNewBuild/> carrying the arguments given.
+ * <MCPNewBuild/> carrying the arguments given. The same on both games: the
+ * bridge recognises it before its root check and writes the blank build with
+ * the running game's root.
  */
 export function newBuildRequestXML(spec: NewBuildSpec): string {
   const attrs = (['className', 'ascendancy', 'secondaryAscendancy', 'level', 'treeVersion'] as const)
@@ -3589,6 +3603,12 @@ export interface PassiveTreeSummary {
   keystones: Array<{ id: number; name: string; ascendancy?: string | null }>;
   className?: string | null;
   ascendClassName?: string | null;
+  /**
+   * PoE2 only: points spent in each weapon set and each set's budget. On
+   * PoE2 `totalPoints` counts the points both sets share once and
+   * `maxNormalPoints` is PoB-PoE2's budget (99 + quest points + extra).
+   */
+  weaponSets?: { set1Points: number; set2Points: number; maxPoints: number };
 }
 
 export interface ConvertedNode {
@@ -3630,6 +3650,11 @@ interface RawTreeConversion {
   droppedTattooCount?: number;
   droppedTattoos?: Array<{ nodeId: number; name: string }>;
   droppedTattoosOmitted?: number;
+  droppedAttributeChoiceCount?: number;
+  droppedAttributeChoices?: Array<{ nodeId: number; name: string }>;
+  droppedAttributeChoicesOmitted?: number;
+  classChanged?: { from?: string; to?: string };
+  ascendancyChanged?: { from?: string; to?: string; reason?: string };
 }
 
 export type TreeConversionResult =
@@ -3651,9 +3676,17 @@ export type TreeConversionResult =
       droppedMasteryCount: number;
       droppedMasteries: DroppedMastery[];
       droppedMasteriesOmitted: number;
-      droppedTattooCount: number;
-      droppedTattoos: Array<{ nodeId: number; name: string }>;
-      droppedTattoosOmitted: number;
+      /** PoE1 (tattoos). */
+      droppedTattooCount?: number;
+      droppedTattoos?: Array<{ nodeId: number; name: string }>;
+      droppedTattoosOmitted?: number;
+      /** PoE2 (attribute node choices the new tree cannot keep). */
+      droppedAttributeChoiceCount?: number;
+      droppedAttributeChoices?: Array<{ nodeId: number; name: string }>;
+      droppedAttributeChoicesOmitted?: number;
+      /** PoE2: the new tree lacks the class / ascendancy (PoB fell back to another). */
+      classChanged?: { from?: string; to?: string };
+      ascendancyChanged?: { from?: string; to?: string; reason?: string };
       before: Stats;
       after: Stats;
       diff: StatDiff;
