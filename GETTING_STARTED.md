@@ -9,9 +9,10 @@ A long-lived process that lets Claude (or any MCP-compatible client) read and mu
 ```
 ┌─────────────────┐   stdio (MCP)    ┌─────────────────┐   stdio (JSON-lines) ┌──────────────────┐
 │  Claude Desktop │ ◄──────────────► │  pob-mcp (Node) │ ◄──────────────────► │  bridge.lua      │
-│   (or any MCP   │   62 tools       │  TypeScript     │   ~50 commands       │  (LuaJIT, runs   │
-│    client)      │                  │  BuildSession   │                      │   the real PoB   │
-└─────────────────┘                  └─────────────────┘                      │   engine)        │
+│   (or any MCP   │   63 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
+│    client)      │                  │  BuildSession   │   per game           │   the real PoB   │
+└─────────────────┘                  └─────────────────┘                      │   engine; PoE2:  │
+                                                                               │   + lua/poe2/)   │
                                                                                └──────────────────┘
 ```
 
@@ -21,13 +22,14 @@ Three layers, three responsibilities:
 |---|---|---|
 | **Lua bridge** | `lua/bridge.lua` | Runs the real PoB engine in headless mode (stubs the graphics host and `dofile`s `<POB_PATH>/Launch.lua` or `<POB_PATH>/src/Launch.lua` depending on layout). Reads JSON commands from stdin, dispatches to `build.itemsTab`, `build.skillsTab`, `build.spec`, `build.configTab`, etc., and writes JSON responses to stdout. Knows nothing about MCP. |
 | **BuildSession** | `src/build-session.ts` | TypeScript class that owns the LuaJIT subprocess. Provides snapshot/restore, undo stack, `withTemporaryChange`, async mutex (PoB is a singleton — never two ops at once), build-code/URL/XML loading, and all higher-level workflows like `compareItems`, `findOptimalLinks`, `suggestUpgrades`. |
-| **Engine manager** | `src/engine-manager.ts` | Resolves the PoB/LuaJIT paths (env → saved config → auto-detect, see `src/paths.ts`), boots the engine in the background, records the PoB version from `manifest.xml`, detects when PoB updates on disk, and handles `configure_pob_path` / `reload_engine`. |
+| **Engine manager / registry** | `src/engine-manager.ts`, `src/engine-registry.ts` | One manager per game (`src/game.ts`: PoE1, PoE2). Each resolves its game's PoB/LuaJIT paths (env → saved config → auto-detect, see `src/paths.ts`), boots its engine (PoE1 in the background after connect, PoE2 on its first call), records the PoB version from `manifest.xml`, detects when PoB updates on disk, and handles `configure_pob_path` / `reload_engine`. The registry holds the **active game** that a call without `game` runs on. |
+| **PoE2 overlay** | `lua/poe2/*.lua`, `src/poe2-*.ts` | Loaded only on the PoE2 engine: weapon-set passives, attribute choices, charms, runes, PoE2 skills, item data and trade searches on Path of Building Community (PoE2), and the PoE2 presets, stat categories and diagnostics. |
 | **Probe engine** | `lua/probe.lua`, `src/probe.ts` | Evaluates what-if variants through PoB's own calculator (the one its tooltips use) without changing or recalculating the build; `src/tree-search.ts`, `src/link-search.ts` and `src/evaluate-changes.ts` build the node searches, the link search and `evaluate_changes` on it. |
-| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 62 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
+| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 63 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
 
 ### Key design choices
 
-- **One LuaJIT process per session.** Booting the PoB engine takes ~2 seconds (loads 2820 tree nodes, all gems, all bases). The server connects to the MCP client first, then pre-warms the engine in the background; tool calls wait for it. The one exception is `compare_builds`: it evaluates the other build in a second, short-lived engine started for that call and always killed when it ends (never restarted; its crashes never count against the main engine).
+- **One LuaJIT process per game.** Booting the PoB engine takes ~2 seconds (loads 2820 tree nodes, all gems, all bases). The server connects to the MCP client first, then pre-warms the PoE1 engine in the background; the PoE2 engine starts on the first call for Path of Exile 2. Tool calls wait for their engine. The exceptions are `compare_builds`, `add_sample_builds` and the gap report's refresh of stale samples: each reads other builds in a second, short-lived engine of its game started for that call and always killed when it ends (never restarted; its crashes never count against the main engine).
 - **Never exits for a missing install.** If PoB or LuaJIT can't be found the server still starts; engine tools return an error asking for the PoB folder (`configure_pob_path`), or ask you directly via MCP elicitation when the client supports it.
 - **Version-aware.** If PoB updates itself on disk (new league), tools refuse to run on the stale in-memory engine and point at `reload_engine`.
 - **Serial execution.** A mutex guarantees only one operation runs at a time. PoB is fundamentally a single-threaded singleton with shared global state.
@@ -36,17 +38,19 @@ Three layers, three responsibilities:
 - **Three-strike crash circuit breaker.** If the LuaJIT process dies unexpectedly, hangs past its timeout or fails to start 3 times, the server refuses further restarts until you restart the whole MCP server, or update Path of Building and then call `reload_engine`. Prevents silent respawn loops eating your session. Before that, a crashed engine is restarted by the next tool call with your build as of the last committed change; that call tells you so (and that undo history was cleared) instead of running.
 - **Heuristic-based error classification.** User-input errors (bad slot name, unknown gem, etc.) are surfaced verbatim. Anything else becomes "Internal error: … try `reset_build`".
 
-## The 62 tools
+## The 63 tools
+
+Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[PoE2 only]`). The notes below describe Path of Exile 1; see [A Path of Exile 2 session](#a-path-of-exile-2-session) and the README's [Path of Exile 2](./README.md#path-of-exile-2) section for what differs.
 
 ### Engine setup (3)
-- `configure_pob_path` — `{ pobPath, luajitPath? }`: validates the folder (rejects the PoE2 edition), (re)starts the engine, returns the PoB version, and saves the path for next time. A loaded build is carried over. Arguments are taken literally (no `%VAR%` expansion), and `luajitPath` — which the server executes — must be an existing file named like `luajit` (`luajit.exe` on Windows).
-- `get_engine_info` — status (`unconfigured` / `starting` / `ready` / `stopped` / `failed` / `stale` / `updating`), PoB version, paths and where they came from, layout, whether PoB changed on disk, config file location, loaded-build info.
-- `reload_engine` — restart LuaJIT against the PoB currently on disk (after a PoB update); reloads the current build, clears undo history, reports old → new version.
+- `configure_pob_path` — `{ pobPath, luajitPath?, game? }`: validates the folder (an install of the other game than `game` is refused; `game` defaults to the folder's game), (re)starts that game's engine, returns the PoB version, and saves the path for next time. A loaded build is carried over. Arguments are taken literally (no `%VAR%` expansion), and `luajitPath` — which the server executes — must be an existing file named like `luajit` (`luajit.exe` on Windows).
+- `get_engine_info` — for the requested (else active) game's engine, with the other under `otherEngine` and `activeGame`: status (`unconfigured` / `starting` / `ready` / `stopped` / `failed` / `stale` / `updating`), PoB version, paths and where they came from, layout, whether PoB changed on disk, config file location, loaded-build info.
+- `reload_engine` — restart LuaJIT against the PoB currently on disk (after a PoB update; `game` defaults to the active game); reloads the current build, clears undo history, reports old → new version.
 
 ### Loading and inspection (6)
-- `load_build` — accepts a base64 PoB code, pastebin/pobb.in URL, or raw XML. Must be called first (or `new_build`).
+- `load_build` — accepts a base64 PoB code, pastebin/pobb.in URL, or raw XML. Must be called first (or `new_build`). The build picks the game (root element `<PathOfBuilding2>` = Path of Exile 2), which becomes the active game.
 - `new_build` — `{ className?, ascendancy?, secondaryAscendancy?, level?, treeVersion? }`: start a blank build (PoB's New) instead of loading one. Replaces the loaded build like `load_build` (undo history cleared; `reset_build` returns to the blank build). Level defaults to 1 in manual mode; tree to PoB's latest.
-- `get_stats` — returns calculated stats grouped into categories (`offense`, `defense`, `sustain`, `charges`, `attributes`, `movement`), or with `stats: ["CombinedDPS", "CritChance", ...]` exactly those PoB output keys (null for an unknown key).
+- `get_stats` — returns calculated stats grouped into categories (`offense`, `defense`, `sustain`, `charges`, `attributes`, `movement`, `resources`; each game has its own keys), or with `stats: ["CombinedDPS", "CritChance", ...]` exactly those PoB output keys (null for an unknown key).
 - `get_skill_breakdown` — active gem + supports + DPS for the main skill (or any group by index).
 - `list_equipped_items` — every equipped item with rarity, base, mods (implicit/explicit/enchant lists, each line with its `crafted` / `fractured` flag when set), quality, item level, sockets. `includeItemText: true` adds each item's PoB text; `detail: "full"` returns every field.
 - `export_build` — `summary` (human-readable text), `xml` (raw PoB XML), or `code` (round-trippable base64 build code).
@@ -65,7 +69,7 @@ Three layers, three responsibilities:
 - `list_item_mods` — `{ base, affix?, query?, itemLevel? (86), influences?, includeCrafted?, limit? }`: the prefixes and suffixes that can roll on the base according to PoB's spawn weights: id, tier (1 = best), level, mod group, weight and text with ranges; `includeCrafted` adds crafting bench mods, named by their text (pass it to `build_item` `crafted`). Essences, eldritch implicits, fossils and veiled mods are not covered.
 - `build_item` — `{ base, rarity? ("rare"), name?, itemLevel?, quality?, mods: [ids or texts], crafted?, implicits?, influences?, corrupted?, roll? }`: builds the item with PoB's crafting code after checking each mod can roll on the base at that item level, the prefix / suffix limits (crafted mods count) and one mod per group. A mod can be its id (`"IncreasedLife7"`), its text (`"+(100-114) to maximum Life"`, at `roll`) or a rolled line (`"+110 to maximum Life"`, the tier and roll that give exactly that). For a cluster jewel, give its enchant as implicits (`["Adds 8 Passive Skills", "Added Small Passive Skills grant: 12% increased Fire Damage"]`) and its notables can be added. Read-only.
 
-### Passive tree (10)
+### Passive tree (13)
 - `get_passive_tree` — point counts and class info, keystones and notables with their stats, and every allocated node (id, name, type; masteries with their chosen effect id and text); `detail: "full"` adds every node's stats and flags. `masteries: [ids or names]` lists those masteries' effect options (`effect` id, `stats`, `takenBy` when another mastery has it).
 - `simulate_passive_change` — temporarily allocate/deallocate by node ID or name (allocating takes the node's path with it, deallocating its dependents). Validates connectivity. Always restored. A name several candidate nodes share (e.g. "Strength") is refused with their ids; pass the id.
 - `find_best_next_nodes` — evaluates every unallocated node whose path from your tree costs at most `maxPoints` points (default 3, up to 10), so a notable two travel nodes away is found too, and ranks by gain per point (`rankBy: "perPoint"`, default) or total gain (`"total"`) of your chosen stat (Life, CombinedDPS, TotalEHP, etc.). Each result lists its `pointsCost` and `path`. ~2s on a typical end-game build (~0.4s with `maxPoints: 1`).
@@ -77,6 +81,7 @@ Three layers, three responsibilities:
 - `deallocate_nodes` — `{ nodes: [ids or names] }`: remove each node together with every node that depends on it. **Mutates** (undoable). Returns the nodes removed, points refunded and the stat diff.
 - `set_ascendancy` — `{ ascendancy?, secondaryAscendancy?, className?, allowTreeReset? }`: switch ascendancy or bloodline (or class) as PoB's dropdowns do; the old ascendancy's passives are removed and listed. A class change keeps the tree only when it connects to the new class's start, otherwise it is refused unless `allowTreeReset: true`. **Mutates** (undoable).
 - `set_character_level` — `{ level }`: set the level (manual mode), returns the stat diff. **Mutates** (undoable).
+- `set_attribute_nodes` — `[PoE2 only]` `{ nodes: [{ node, attribute: "str" | "dex" | "int" }] }`: switch allocated "+5 to any Attribute" nodes, as PoB's attribute choice does. **Mutates** (one undo step); nodes that already have that attribute are `unchanged`.
 - `convert_tree_to_latest` — move a build saved on an old league's tree to PoB's latest tree (a ruthless/alternate sub-type is kept, like PoB's own convert button). **Mutates** (undoable with `undo_last_change`). Reports old → new tree version, allocated node counts, the nodes lost or renamed, mastery selections the new tree no longer offers on that node, and tattoos it lacks (each capped at 50, with an omitted count) and key stat deltas. Already on the latest tree → no change.
 
 ### Skill gems and links (10)
@@ -94,12 +99,12 @@ Three layers, three responsibilities:
 ### Configuration & scenarios (6)
 - `get_config` — every config var grouped into 8 sections (Combat, Enemy, Map, Skill Options, etc.) with type metadata.
 - `set_config` — permanently change config (with config-only undo).
-- `list_scenarios` — the 6 built-in presets: `mapping`, `map_boss`, `pinnacle_boss`, `uber_boss`, `no_buffs`, `delirium`.
+- `list_scenarios` — the built-in presets of both games (or of `game`): PoE1 `mapping`, `map_boss`, `pinnacle_boss`, `uber_boss`, `no_buffs`, `delirium`; PoE2 the same without `delirium`, plus `boss_debuffed`.
 - `simulate_scenario` — a preset's stats and diff, without changing the build.
 - `compare_scenarios` — DPS/EHP across 2-6 scenarios in one call; a scenario PoB refuses gets its own `error`.
 - `toggle_buffs` — friendly-named on/off for buffs (`onslaught`, `fortify`, etc.).
 
-### Optimization advisor (8)
+### Optimization advisor (9)
 - `evaluate_changes` — try up to 500 what-if variants in one call (each mixing node allocations/deallocations by name or id, mastery effects, item swaps or unequips, flask slots turned on or off (`flasks`), gem ops, config and the main skill) and get one short row per variant ranked by `rankBy` (default CombinedDPS). Read-only; see the example below.
 - `apply_changes` — `{ variant }`: commit one `evaluate_changes` variant exactly as written (nodes by name or id, masteries, items, gem ops, config, main skill) as a single undoable step; its stats are the ones `evaluate_changes` reported. The whole variant is checked first (unknown or unreachable node, bad gem name or index, item that does not fit, unknown config key → refused, nothing changes). **Mutates** (undoable; kept by `export_build`; replayed after an engine crash). Returns the nodes added / removed, points and the stat diff.
 - `diagnose_build` — read-only sweep: uncapped resists, low EHP, mana sustain, missing crit/accuracy, low-level main gem, etc. Filterable by `defense`/`offense`/`qol`/`balance`. Returns `{ checks }`.
@@ -107,7 +112,7 @@ Three layers, three responsibilities:
 - `suggest_upgrades` — measures each item slot's DPS+EHP contribution by emptying it (read-only: gear, flasks, passive-tree jewel sockets, abyssal sockets, shown Wickerman / graft slots), ranks by upgrade priority (inactive flask slots, flasks adding nothing to DPS/EHP and empty jewel / abyssal sockets are listed unranked with a `note`); the first `modSlots` supported slots (default 3, up to 10; or the given `slot`) get `suggestedMods` from PoB's own weighted trade query generator (`{ mod, weight }`, weight = stat-score gain per point, listed by a typical roll's gain; grafts and tinctures from PoB's graft / tincture mods), about 0.5-1 s a slot; Wickerman slots get `suggestedViscera` (the best Viscera parts, `{ name, score }`) instead (an empty one only when asked for with `slot`). Returns `{ suggestions, modsNote? }`.
 - `snapshot_and_compare` — `take` / `list` / `compare` named stat snapshots across a session.
 - `compare_builds` — `{ source, against? }`: the loaded build (a) against another build (b; anything `load_build` takes), or `against` (a) against `source` (b). The other build runs in a short-lived second engine (a few seconds); the loaded build is untouched. Returns `meta`, `stats` (a, b, delta, pct), `tree` (nodes only in a / only in b), `items` by slot (mod lines only in a / b), `gems` (supports added / removed, level changes, main skill) and differing `config`. Read-only.
-- `undo_last_change` — pops the undo stack (works for swap_item/unequip_item/set_config/allocate_nodes/deallocate_nodes/apply_changes/create_socket_group/delete_socket_group/set_main_skill/set_character_level/set_ascendancy/set_flask_active/convert_tree_to_latest; what-if tools push nothing).
+- `undo_last_change` — pops the undo stack (works for swap_item/unequip_item/set_config/allocate_nodes/deallocate_nodes/apply_changes/create_socket_group/delete_socket_group/set_main_skill/set_character_level/set_ascendancy/set_flask_active/set_attribute_nodes/convert_tree_to_latest; what-if tools push nothing).
 - `reset_build` — discard everything, return to the originally loaded state.
 
 ### Community samples (4)
@@ -125,7 +130,7 @@ Builds come only from what you give the server (a PoB code, XML, pobb.in or past
 
 This server requires:
 
-1. **Path of Building Community (Path of Exile 1)** installed locally (download from <https://pathofbuilding.community/>). On Windows the default install path is `%APPDATA%\Path of Building Community\`. The PoE2 edition is not supported.
+1. **Path of Building** for your game, installed locally: Path of Building Community for Path of Exile 1 (<https://pathofbuilding.community/>; Windows default `%APPDATA%\Path of Building Community\`), and/or Path of Building Community (PoE2) for Path of Exile 2 (<https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2>; Windows default `%APPDATA%\Path of Building Community (PoE2)\`).
 2. **Node.js 20+**.
 3. **LuaJIT (5.1 ABI)**, installed separately — the Windows PoB installer does **not** include `luajit.exe` (see [`README.md`](./README.md#prerequisites) for install commands).
 
@@ -145,16 +150,17 @@ To run the server in your MCP client, add this to `claude_desktop_config.json` (
 }
 ```
 
-`POB_PATH` is optional. Paths resolve as **env var → saved config → auto-detect** (standard install folder, the installer's registry entry, common LuaJIT locations, `PATH`). If nothing is found the server still starts: just tell Claude where PoB is installed and it calls `configure_pob_path`, which saves the path to `%APPDATA%\pob-mcp-server\config.json` (macOS `~/Library/Application Support/pob-mcp-server/`, Linux `~/.config/pob-mcp-server/`).
+`POB_PATH` (and `POB2_PATH` for Path of Exile 2) is optional. Paths resolve per game as **env var → saved config → auto-detect** (standard install folder, the installer's registry entry, common LuaJIT locations, `PATH`). If nothing is found the server still starts: just tell Claude where PoB is installed and it calls `configure_pob_path`, which saves the path to `%APPDATA%\pob-mcp-server\config.json` (macOS `~/Library/Application Support/pob-mcp-server/`, Linux `~/.config/pob-mcp-server/`).
 
-Restart Claude Desktop. You should see `pob` appear in the MCP tools indicator and 62 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
+Restart Claude Desktop. You should see `pob` appear in the MCP tools indicator and 63 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
 
 ### Environment variables
 
 | Var | Default | What it does |
 |---|---|---|
 | `POB_PATH` | saved config, then autodetect | Your Path of Building Community install (the directory containing `Launch.lua` and `Modules/Build.lua`, or a source clone with them under `src/`). |
-| `LUAJIT_PATH` | saved config, then autodetect | The `luajit` binary, or a folder containing it. |
+| `POB2_PATH` | saved config, then autodetect | Your Path of Building Community (PoE2) install, with the same layout rules. |
+| `LUAJIT_PATH` | saved config, then autodetect | The `luajit` binary, or a folder containing it (used by both games). |
 | `POB_MCP_CONFIG_DIR` | per-user config dir | Where `config.json` lives (tests point it at a temp dir). |
 | `POB_TIMING` | unset | Set to `1` to log every Lua command's wall time to stderr (useful for performance debugging). |
 
@@ -169,6 +175,7 @@ npm run typecheck        # tsc --noEmit
 npm run test:paths       # unit tests, no PoB needed
 npm run test:startup     # starts dist/server.js unconfigured, then configure_pob_path / reload_engine (needs PoB for the last part)
 npm run test:bridge      # Lua bridge end-to-end (needs POB_PATH + luajit)
+npm run test:poe2-core   # the same for Path of Exile 2 (needs POB2_PATH + luajit)
 npm run test:all         # full suite, in parallel, ~2.5 min
 ```
 
@@ -320,10 +327,81 @@ export_build({ format: "code" })               // paste into PoB, or back into l
 
 `set_character_level` and `set_ascendancy` change the level or the ascendancy later; `reset_build` goes back to the blank build. A class or ascendancy name PoB does not have is refused with the list of choices.
 
+## A Path of Exile 2 session
+
+The same tools work on Path of Exile 2 builds through Path of Building Community (PoE2). If the server does not find it (`%APPDATA%\Path of Building Community (PoE2)` on Windows, or `POB2_PATH`), the first PoE2 call says so and Claude asks for the folder:
+
+```
+configure_pob_path({ pobPath: "C:\\Users\\you\\AppData\\Roaming\\Path of Building Community (PoE2)" })
+// -> { game: "poe2", ... }   (game comes from the folder; the PoE1 entry in config.json is kept)
+```
+
+Load a PoE2 build the usual way. The build's XML says which game it is, so no `game` is needed, and from then on calls without `game` run on the PoE2 engine:
+
+```
+load_build({ source: "<a PoE2 build code or pobb.in link>" })
+// -> { status: "loaded", class: ..., ascendancy: ..., game: "poe2" }
+get_stats({ categories: ["defense", "resources"] })     // deflection, evade chances, Spirit, ...
+diagnose_build({})                                      // resistances against PoB's maximum, Spirit, avoidance
+```
+
+**Passive tree: weapon sets and attributes.** Weapon-set passives count only while that weapon set is in use and are paid from its own points; "+5 to any Attribute" nodes need a choice.
+
+```
+get_passive_tree({})                                    // summary.weaponSets: points per set; nodes carry weaponSet / attribute
+find_best_next_nodes({ weaponSet: 1, optimizeFor: "CombinedDPS" })
+allocate_nodes({ nodes: [<id>], weaponSet: 1, attribute: "dex" })   // the path's attribute nodes get Dexterity
+set_attribute_nodes({ nodes: [{ node: <attribute node id>, attribute: "int" }] })   // PoE2 only; one undo step
+evaluate_changes({ variants: [
+  { label: "set 2 notable", allocate: [<id>], weaponSet: 2 },
+  { label: "str instead", attributes: [{ node: <allocated attribute node id>, attribute: "str" }] } ] })
+```
+
+Keystones, jewel sockets and ascendancy nodes go on the main tree only, as in PoB. `masteries` and `includeMasteries` are PoE1 only and are refused here.
+
+**Charms and flasks.** `Flask 1` holds a Life flask and `Flask 2` a Mana flask; `Charm 1`-`Charm 3` are turned on and off like flasks:
+
+```
+list_valid_slots({})                                    // charm slots with active; gear jewel sockets "<slot> Jewel Socket N"
+set_flask_active({ slot: "Charm 2", active: true })     // undoable
+compare_items({ slot: "Charm 2", items: [<charm text>, <charm text>], activate: true })
+```
+
+Path of Building counts only as many active charms as the build has charm slots (the belt's Charm Slots), in no defined order. So a what-if that ends with more charms active than that is refused (turn one off in the same variant), the search tools are refused while the build itself is over the limit, and a committed change that leaves too many active is kept with a `note`.
+
+**Skills.** Supports have one level and PoB applies one support per family in a group (the later one; the earlier is marked `superseded`):
+
+```
+list_skill_groups({})                                   // families, superseded, statSets / statSet, spiritReservation
+compare_supports({ skillGroupIndex: 2, candidates: ["Pierce II", "Chain I"] })   // a same-family candidate replaces its family mate
+set_main_skill({ group: 2, statSet: "Beam" })           // an active gem's stat set, by label or index
+find_optimal_links({ activeSkill: "Lightning Arrow", availableSlots: 6 })   // at most 6: the skill gem and 5 supports
+```
+
+**Items and trade.** `build_item` takes rune sockets and runes or soul cores by Path of Building's names; PoE2 has no influences or crafting bench:
+
+```
+build_item({ base: "Recurve Bow", mods: [...], runes: ["Storm Rune", "Storm Rune"] })
+generate_trade_search({ slot: "Helmet", league: "Standard" })   // url: https://www.pathofexile.com/trade2/search/poe2/Standard?q=...
+generate_trade_search({ slot: "Charm 1", league: "Standard", weightAdjustments: [{ tradeId: <id from search_trade_mods>, weight: 1 }] })
+```
+
+Flask and charm mods move none of the stats Path of Building weighs, so those searches need `weightAdjustments`. A Belt search keeps your belt's charm slots on every tested item and does not weigh Charm Slot mods.
+
+**Both games in one session.** Each game keeps its own loaded build, undo history and engine. Pass `game` to reach the other one; a build-changing call with an explicit `game` also makes it the active game:
+
+```
+get_stats({ game: "poe1" })                             // reads the PoE1 build; the active game stays PoE2
+allocate_nodes({ game: "poe1", nodes: ["Coordination"] })   // the active game is now PoE1
+undo_last_change({})                                    // undoes that PoE1 allocation
+```
+
+A tool or argument the call's game does not have is refused with the game to pass, e.g. `set_attribute_nodes is PoE2 only; the active build is PoE1 — pass game: 'poe2' …`. Path of Exile 2 1.0 (2026-12-11) is supported once Path of Building Community (PoE2) releases its 1.0 support; until then the server is tested against PoB-PoE2 v0.23.1.
+
 ## Important behavior to know
 
-- **All work is serial.** If you ask Claude to compare 5 items and find optimal links at the same time, the second tool call waits. This is intentional — PoB cannot run concurrent calculations.
-- **Mutations require explicit undo or reset.** `swap_item`, `unequip_item`, `set_config`, `allocate_nodes`, `deallocate_nodes`, `apply_changes`, the socket group edits, `set_character_level`, `set_ascendancy`, `set_flask_active` and `convert_tree_to_latest` push to the undo stack; `simulate_passive_change` and the other what-if tools never do. `undo_last_change` reverts one step; `reset_build` reverts everything.
+- **All work is serial**, per game. If you ask Claude to compare 5 items and find optimal links at the same time, the second tool call waits. This is intentional — PoB cannot run concurrent calculations. The PoE1 and PoE2 engines are separate processes.
+- **Mutations require explicit undo or reset.** `swap_item`, `unequip_item`, `set_config`, `allocate_nodes`, `deallocate_nodes`, `apply_changes`, the socket group edits, `set_character_level`, `set_ascendancy`, `set_flask_active`, `set_attribute_nodes` (PoE2) and `convert_tree_to_latest` push to the undo stack (each game's build has its own); `simulate_passive_change` and the other what-if tools never do. `undo_last_change` reverts one step; `reset_build` reverts everything.
 - **Simulation tools never persist.** `simulate_*`, `compare_*`, `evaluate_*`, `find_*` run through PoB's calculator without changing the build; the few variants that need a real recalculation are restored exactly in `finally`, even if the operation throws, and checked against a fingerprint of the build.
 - **Build code round-trip is lossless.** `export_build({ format: "code" })` produces a string you can paste back into PoB-the-app or back into `load_build`. Same for `format: "xml"`.
 - **First call is slow, subsequent calls are fast.** ~2s engine warm + ~1s first build load. After that most ops are 50-300 ms; node searches (`find_best_next_nodes`, `find_worst_allocated_nodes`) a few seconds.
@@ -336,7 +414,10 @@ export_build({ format: "code" })               // paste into PoB, or back into l
 |---|---|
 | `Path of Building is not configured yet` | Tell Claude your PoB folder (it calls `configure_pob_path`), or set `POB_PATH`. |
 | `Could not find a luajit executable` | Install LuaJIT separately, then `configure_pob_path` with `luajitPath`, or set `LUAJIT_PATH`. |
-| `… is Path of Building for Path of Exile 2` | Use the PoE1 install (folder without "(PoE2)"). |
+| `… is Path of Building for Path of Exile 2 (…), not Path of Exile 1` | That folder is the PoE2 edition: configure it with `game: 'poe2'` (or `POB2_PATH`), and point PoE1 at the folder without "(PoE2)". The reverse message works the same way. |
+| `Path of Building for Path of Exile 2 is not configured yet` | Tell Claude your PoB-PoE2 folder (it calls `configure_pob_path` with `game: 'poe2'`), or set `POB2_PATH`. |
+| `<tool> is PoE2 only; the active build is PoE1` / `… is PoE1 only …` | Pass `game`, or leave out the argument the other game does not have. |
+| `This is a Path of Exile 2 build …, but game: 'poe1' was passed` | Leave `game` out of `load_build`: the build decides. |
 | `Path of Building was updated on disk from X to Y` | Call `reload_engine`. |
 | `Lua engine has crashed 3 times` | Restart the MCP server (restarting Claude Desktop does this), or update Path of Building and call `reload_engine`. Check stderr (visible in Claude logs) for the cause. |
 | `Lua bridge timeout after 60000ms` | A command stuck. The `cmd` name is in the error message; check Lua side for bugs. |
@@ -354,4 +435,4 @@ Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 - **Tune performance**: set `POB_TIMING=1` and inspect the per-command histogram. `bridge.getStats` and `bridge.exportXML` dominate; everything else is sub-100ms typically.
 - **Pull upstream PoB updates**: `git fetch upstream && git merge upstream/dev`. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
 
-That's the whole picture: 62 tools, three layers, deterministic state, and a real PoB engine behind every number.
+That's the whole picture: 63 tools, three layers, deterministic state, and a real PoB engine behind every number.

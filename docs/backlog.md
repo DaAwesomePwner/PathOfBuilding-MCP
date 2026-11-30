@@ -208,3 +208,36 @@ None gives wrong numbers today.
   selection only take PoB's default; crucible unique names are refused in any
   letter case although PoB matches exact case.
 - **`suggest_upgrades`** has no test for error rows sorting last.
+
+## Found during the Path of Exile 2 work
+
+Left for later by the PoE2 support goal (`docs/superpowers/specs/2026-11-29-poe2-support-design.md`,
+merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says so.
+
+- **PoE2 1.0 phase (do when PoB-PoE2 ships 1.0 support; the game launches
+  2026-12-11).** Bump `POB2_TAG` in `.github/workflows/ci.yml` from v0.23.1,
+  add a fixture on the `1_0` passive tree, add `new_build` checks for the new
+  classes (Duelist, Shadow) and their ascendancies, then fix the fallout.
+  Class, ascendancy, slot, gem and tree lists are read from PoB, so the code
+  change should be small.
+- **`set_config` undo of a newly added key can reorder the exported config**
+  (pre-existing, PoE1 too; see the `set_config` item above): undoing a
+  `set_config` that added a key the config tables did not hold yet takes it
+  out again, but the tables' `pairs()` order, and so the order of the options
+  in the export, can differ from before. Values are exact.
+- **trade2 categories unverified against the live site.** The buckler
+  category the bridge substitutes (`armour.buckler`, for PoB-PoE2's
+  `armour.shield`) and the charm searches' base-type filter (PoB-PoE2's trade
+  data has no charm category) were built from PoB-PoE2's code, not checked on
+  pathofexile.com/trade2.
+- **Desecrated mods are not listed** by `list_item_mods` / accepted by
+  `build_item` on PoE2 (they are not in the item's affix lists PoB-PoE2's
+  crafting reads); `data.itemMods.Desecrated` holds them.
+- **`find_optimal_links` drops a corrupted gem's corruption when it rebuilds
+  the group** (PoE2: a main group with more gems than one evaluation can
+  remove, or a disabled active gem): the active gem keeps its level, quality
+  and stat set but not its corruption level, so the numbers can differ from
+  the group as it is. The reply's `note` says so; carry `corruptLevel` into the
+  rebuilt gem instead.
+- **PoE2 Charm Socket tree nodes are untested.** The `0_5` tree has none, so
+  the `treeCharmSocket` slot kind and its refusal reasons have no fixture.
