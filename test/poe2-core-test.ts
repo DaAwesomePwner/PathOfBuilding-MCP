@@ -470,7 +470,7 @@ async function test14KeptGemLevel(bridge: LuaBridge): Promise<void> {
 
 async function main(): Promise<void> {
   await test1Boot();
-  const bridge = new LuaBridge(env.paths, 60_000);
+  const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
   await bridge.start();
   try {
     await test2RoundTrip(bridge);
