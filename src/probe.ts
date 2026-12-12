@@ -25,6 +25,7 @@
 // flask slots' active flags (`flasks`), which PoB's calculator reads from the
 // slots when it builds its env, as a full recalculation does.
 
+import type { WeaponSet } from './poe2-tree.js';
 import type { Stats } from './lua-bridge.js';
 import { UserError, normalizeItemText, validateItemText, validateSlot } from './validation.js';
 
@@ -77,7 +78,7 @@ export interface AttributeChoice {
 
 /**
  * PoE2 passive-tree allocation options (lua/poe2/tree.lua); refused on PoE1.
- * `weaponSet`: the allocations go in weapon set 1 or 2 (PoB's allocation
+ * `weaponSet`: the allocations go in set 1, set 2 or an unlocked set 3 (PoB's allocation
  * mode; keystones, jewel sockets and ascendancy nodes are refused there);
  * omitted = the main tree. `attribute`: the attribute every attribute node the
  * allocations add gets (default PoB's: Strength); `attributes`: per node
@@ -85,7 +86,7 @@ export interface AttributeChoice {
  * allocated attribute nodes to switch).
  */
 export interface TreeAllocOptions {
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   attribute?: AttributeKey;
   attributes?: AttributeChoice[];
 }

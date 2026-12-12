@@ -54,7 +54,7 @@ import { chooseJewelSocket } from '../src/community-gaps-plan.js';
 import { type GapCandidate, sampleShares, type SampleEntry } from '../src/community-gaps-shares.js';
 import { communityGapReport, type CommunityGapArgs, type GapLimits } from '../src/community-gaps.js';
 import { addSampleBuilds, listSamples } from '../src/community-samples.js';
-import { type BuildSnapshot, compareBuilds, normalizeSnapshot, type RawSnapshot, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
+import { type BuildSnapshot, compareBuilds, diffBuilds, normalizeSnapshot, type RawSnapshot, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { evaluateChanges } from '../src/evaluate-changes.js';
 import type { LuaBridge } from '../src/lua-bridge.js';
@@ -471,6 +471,50 @@ async function main(): Promise<void> {
     for (const cat of ['tree', 'settings', 'gems'] as const) checkOrder(r5[cat], `budget ${cat}`);
     assert(r5.notes.some((n) => /not measured: at most 3 what-ifs/.test(n)), `budget note: ${JSON.stringify(r5.notes)}`);
     log('PASS');
+
+    const numeric = await run(async (s) => /<ItemSet [^>]*weaponSet="/.test(await s.exportXML()));
+    if (numeric) {
+      log('Compare and measure active weapon sets 2 and 3');
+      const sample = 'Weapon sets';
+      const { source, third, second } = await run(async (s) => {
+        const { latestTreeVersion } = await s.getBuildInfo();
+        assert(latestTreeVersion, 'latest tree');
+        const latest = (await s.exportXML()).replace(/treeVersion="[^"]+"/g, `treeVersion="${latestTreeVersion}"`);
+        // Supply a valid bow in each set before PoB checks the skill requirements.
+        const bows = latest.replace(/<Slot [^>]*\/>/g, (tag) =>
+          /name="Weapon 1 (?:Swap|Set 3)"/.test(tag) ? tag.replace('itemId="0"', 'itemId="1"') : tag);
+        await s.loadBuild(bows.replaceAll('weaponSet="1"', 'weaponSet="3"'));
+        await s.allocateNodes(['Clean Shot'], [], { weaponSet: 3 });
+        const third = await snapshotOf(s);
+        const source = await s.exportBuild('code');
+        await s.loadBuild(bows.replaceAll('weaponSet="1"', 'weaponSet="2"'));
+        await s.swapItemWithDiff('Weapon 1 Swap', RUNE_BOW.replace('Recurve Bow', 'Crude Bow'));
+        return { source, third, second: await snapshotOf(s) };
+      });
+      const cmp = diffBuilds(second, third, 'poe2') as {
+        meta: { a: { weaponSet: number }; b: { weaponSet: number } };
+        tree: { weaponSetNodes: { b: Record<string, number> }; points: { a: number; b: number } };
+      };
+      assert(cmp.meta.a.weaponSet === 2 && cmp.meta.b.weaponSet === 3 && cmp.tree.weaponSetNodes.b['3'] === 2 &&
+        cmp.tree.points.a === cmp.tree.points.b, 'set 3 counted without double charging shared points');
+      await run(() => addSampleBuilds(engine, store, { sample, builds: [{ source }] }));
+      const gap = await report({ sample, categories: ['gear', 'tree'] });
+      const bow = find(gap.gear, 'item', 'Recurve Bow');
+      assert(bow.measured && bow.slot === 'Weapon 1 Swap' && bow.best?.from?.slot === 'Weapon 1 Set 3' &&
+        (bow.delta ?? 0) !== 0, `set 3 sample bow in set 2: ${JSON.stringify(bow)}`);
+      const locked = find(gap.tree, 'notable', 'Clean Shot');
+      assert(!locked.measured && locked.weaponSet === 3 && /unavailable/.test(locked.note ?? ''), `locked gap: ${JSON.stringify(locked)}`);
+      await run(async (s) => {
+        await s.loadBuild(source);
+        await s.deallocateNodes([22795]);
+        await s.swapItemWithDiff('Weapon 1 Set 3', RUNE_BOW.replace('Recurve Bow', 'Crude Bow'));
+      });
+      const active = await report({ sample, categories: ['gear', 'tree'] });
+      const clean = find(active.tree, 'notable', 'Clean Shot');
+      assert(clean.measured && clean.apply?.weaponSet === 3 && (clean.delta ?? 0) > 0, `active gap: ${JSON.stringify(clean)}`);
+      assert(find(active.gear, 'item', 'Recurve Bow').slot === 'Weapon 1 Set 3', 'active set 3 gear gap');
+      log('PASS');
+    }
   } finally {
     await engine.shutdown();
   }

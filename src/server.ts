@@ -27,7 +27,7 @@ import { registerItemDataTools } from './item-data.js';
 import { registerTreePlanTools } from './tree-plan.js';
 import type { ProbeMasteryChoice } from './probe.js';
 import { createPathPrompt, registerEngineTools } from './engine-tools.js';
-import { attributeArg, attributesArg, attributeSchema, registerPoE2TreeTools, weaponSetArg, weaponSetSchema } from './poe2-tree.js';
+import { attributeArg, attributesArg, attributeSchema, registerPoE2TreeTools, weaponSetArg, weaponSetSchema, type WeaponSet } from './poe2-tree.js';
 import { CHARM_LIMIT_REFUSAL_NOTE, treeOptionsOf, type AttributeChoice, type AttributeKey } from './probe.js';
 import { EngineRegistry } from './engine-registry.js';
 import { GAMES, type Game } from './game.js';
@@ -523,7 +523,7 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
   {
     description:
       'Return the passive tree state: point counts and class info (`summary`), active keystones and allocated notables with their stats, and every allocated node (`allocatedNodes`: id, name, type; allocated masteries also carry `effect`, the chosen effect id, and `stats`, its text). ' +
-      'PoE2: `summary.weaponSets` gives the points spent in weapon set 1 / 2 and their budget (`maxPoints` each), each weapon-set node carries `weaponSet` (1 / 2), and each attribute node its `attribute` ("str" / "dex" / "int"). ' +
+      'PoE2: `summary.weaponSets` gives the points spent in each available weapon set and their budget (`maxPoints` each), each weapon-set node carries `weaponSet` (1 / 2 / 3), and each attribute node its `attribute` ("str" / "dex" / "int"). ' +
       '`detail: "full"` returns every allocated node with all its fields and stats. ' +
       '`masteries` (node ids or mastery names, e.g. "Life Mastery") adds `masteryOptions`: per mastery node its id, name, `allocated`, the chosen `effect`, `points` (path cost when unallocated) or `reachable: false`, and `options` [{effect, stats, takenBy?}] (takenBy: another mastery that has that effect chosen; each effect can be chosen once). ' +
       `A name lists every mastery of that name (allocated ones first, then the cheapest; at most 12, then {name, more}). Choose effects with allocate_nodes / evaluate_changes / apply_changes \`masteries\`.`,
@@ -574,7 +574,7 @@ tools.engine<Record<string, never>>(
 tools.engine<{
   allocate?: Array<string | number>;
   deallocate?: Array<string | number>;
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   attribute?: AttributeKey;
   attributes?: AttributeChoice[];
 }>(
@@ -664,7 +664,7 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
 tools.engine<{
   nodes?: Array<string | number>;
   masteries?: ProbeMasteryChoice[];
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   attribute?: AttributeKey;
   attributes?: AttributeChoice[];
 }>(
@@ -675,7 +675,7 @@ tools.engine<{
       '`masteries` [{node, effect}] allocates masteries (with their path, after `nodes`) with the chosen effect, or switches an allocated mastery to another effect (to clear a mastery, deallocate it with deallocate_nodes); get_passive_tree `masteries` lists the effect ids. ' +
       'The whole request is checked first and refused with an error (nothing changes) if any node is unknown, already allocated, a mastery listed in `nodes`, listed twice, cannot be allocated because no path from the allocated tree reaches it, or is a second option of the same choice node, or a mastery effect is not offered by that mastery or already chosen on another one. ' +
       'A node name resolves among the unallocated nodes a path reaches; a name several of them share (e.g. "Strength") is refused with the candidate ids, so pass ids for those (a mastery name, e.g. "Life Mastery", picks the allocated mastery that has the effect, else the only allocated one of that name, else the only reachable one; pass an id to allocate a second one); masteries that already have their effect alone return `status: "unchanged"` and push nothing. `removed` lists any node the change deallocated (another option of a choice node); `masteries` the masteries given an effect (with `previousEffect` when switched). At most 50 nodes and 20 masteries. ' +
-      'PoE2: `weaponSet` allocates in weapon set 1 or 2 and `attribute` / `attributes` choose the attribute nodes\' attributes; nodes carry `weaponSet` / `attribute`, `points.weaponSets` the weapon-set totals, and `weaponSetChanged` lists allocated weapon-set nodes a main-tree path through them moved to the main tree (as in Path of Building), `attributeChanged` allocated attribute nodes the allocation switched.',
+      'PoE2: `weaponSet` allocates in weapon set 1, 2 or 3 (when available) and `attribute` / `attributes` choose the attribute nodes\' attributes; nodes carry `weaponSet` / `attribute`, `points.weaponSets` the weapon-set totals, and `weaponSetChanged` lists allocated weapon-set nodes a main-tree path through them moved to the main tree (as in Path of Building), `attributeChanged` allocated attribute nodes the allocation switched.',
     inputSchema: {
       nodes: z
         .array(z.union([z.string().min(1), z.number().int()]))
@@ -716,7 +716,7 @@ tools.engine<{
   includeJewelSockets?: boolean;
   maxPoints?: number;
   rankBy?: 'perPoint' | 'total';
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   attribute?: AttributeKey;
 }>(
   'find_best_next_nodes',
@@ -744,7 +744,7 @@ tools.engine<{
       rankBy: rankBySchema.optional().describe('"perPoint" (default): gain per point spent; "total": total gain.'),
       weaponSet: weaponSetSchema
         .optional()
-        .describe('[PoE2 only] Rank nodes allocated in weapon set 1 or 2 (paths through the main tree and that set; keystones and jewel sockets are not candidates there). Omitted: the main tree.'),
+        .describe('[PoE2 only] Rank nodes allocated in set 1, set 2 or an unlocked set 3 (paths through the main tree and that set; keystones and jewel sockets are not candidates there). Omitted: the main tree.'),
       attribute: attributeSchema
         .optional()
         .describe('[PoE2 only] The attribute ("str" / "dex" / "int") the attribute nodes of every path get. Omitted: path attribute nodes get Path of Building\'s default (Strength), and an attribute node itself is tried as each attribute and ranked by the best (its ranking names it in `attribute`).'),

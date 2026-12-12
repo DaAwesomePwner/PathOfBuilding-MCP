@@ -25,7 +25,7 @@ type SummarizeStatDiff = (result: StatDiffResult, game?: Game) => unknown;
 
 /** The slots a socket group can be socketed in (PoB's "Socketed in" list). */
 const GROUP_SLOTS = [
-  'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Helmet', 'Body Armour', 'Gloves', 'Boots',
+  'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Weapon 1 Set 3', 'Weapon 2 Set 3', 'Helmet', 'Body Armour', 'Gloves', 'Boots',
   'Amulet', 'Ring 1', 'Ring 2', 'Ring 3', 'Belt',
 ] as const;
 

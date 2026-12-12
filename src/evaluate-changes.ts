@@ -422,7 +422,7 @@ export const variantSchema = z.object({
   flasks: flasksSchema.optional(),
   weaponSet: weaponSetSchema
     .optional()
-    .describe('[PoE2 only] The variant\'s `allocate` goes in weapon set 1 or 2 (paths through the main tree and that set; keystones, jewel sockets and ascendancy nodes are refused there). Omitted: the main tree.'),
+    .describe('[PoE2 only] The variant\'s `allocate` goes in set 1, set 2 or an unlocked set 3 (paths through the main tree and that set; keystones, jewel sockets and ascendancy nodes are refused there). Omitted: the main tree.'),
   attribute: attributeArg.optional(),
   attributes: attributesArg(true).optional(),
 });

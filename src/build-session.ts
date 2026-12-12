@@ -1,3 +1,4 @@
+import type { WeaponSet } from './poe2-tree.js';
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
 import { BuildInfo, EngineCommandError, LuaBridge, Stats } from './lua-bridge.js';
@@ -2265,7 +2266,7 @@ export class BuildSession {
     includeJewelSockets = false,
     maxPoints = DEFAULT_MAX_POINTS,
     rankBy: RankBy = 'perPoint',
-    treeOpts: { weaponSet?: 1 | 2; attribute?: AttributeKey } = {},
+    treeOpts: { weaponSet?: WeaponSet; attribute?: AttributeKey } = {},
   ): Promise<TreeSearchResult> {
     return this.withLock(async () => {
       await this.refuseUnreproducibleWhatIfsUnlocked('find_best_next_nodes');
@@ -3151,6 +3152,10 @@ export class BuildSession {
       });
       const itemsBySlot = new Map<string, EquippedItem>();
       for (const item of itemsRes.items) itemsBySlot.set(item.slot, item);
+      // A locked weapon slot must not be promoted to a priority-100 empty gear slot.
+      if (poe2 && targetSlot?.startsWith('Weapon ') && !slotsRes.slots.some((r) => r.slot === targetSlot)) {
+        await this.bridge.send({ cmd: 'checkSlotUsable', slot: targetSlot });
+      }
       // A target slot not listed (unknown, hidden, unused weapon set) is measured
       // as before: the probe or the trade generator says what is wrong with it.
       const rows: UpgradeSlot[] = targetSlot
@@ -3695,7 +3700,7 @@ export interface TreeNodeInfo {
   effect?: number;
   stats?: string[];
   linked?: number[];
-  /** PoE2: an allocated node's weapon set (1 / 2); absent on the main tree. */
+  /** PoE2: an allocated node's weapon set (1 / 2 / 3); absent on the main tree. */
   weaponSet?: number;
   /** PoE2: an allocated attribute node's choice. */
   attribute?: AttributeKey;
@@ -3709,7 +3714,7 @@ export interface TreeEditNode {
   ascendancyName?: string;
   /** What the node costs, as PoB counts points (class starts, ascendancy choice options and PoE2's free nodes cost none). */
   pointCost: 'passive' | 'ascendancy' | 'none';
-  /** PoE2: the weapon set (1 / 2) the node is in; absent on the main tree. */
+  /** PoE2: the weapon set (1 / 2 / 3) the node is in; absent on the main tree. */
   weaponSet?: number;
   /** PoE2: an attribute node's choice. */
   attribute?: AttributeKey;
@@ -4031,10 +4036,10 @@ export interface PassiveTreeSummary {
   ascendClassName?: string | null;
   /**
    * PoE2 only: points spent in each weapon set and each set's budget. On
-   * PoE2 `totalPoints` counts the points both sets share once and
+   * PoE2 `totalPoints` counts the points shared across sets once and
    * `maxNormalPoints` is PoB-PoE2's budget (99 + quest points + extra).
    */
-  weaponSets?: { set1Points: number; set2Points: number; maxPoints: number };
+  weaponSets?: { set1Points: number; set2Points: number; set3Points?: number; maxPoints: number };
 }
 
 export interface ConvertedNode {

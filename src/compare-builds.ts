@@ -6,6 +6,7 @@
  * and its crash journal are never touched; side A of the loaded build is one
  * read-only bridge read under the session lock.
  */
+import type { WeaponSet } from './poe2-tree.js';
 import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import { resolveBuildSource } from './build-source.js';
@@ -28,7 +29,7 @@ export interface SnapshotNode {
   /** Selected mastery effect text (mastery nodes). */
   effect?: string;
   /** PoE2: the weapon set the node is allocated in (absent: the main tree). */
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   /** PoE2: an attribute node's chosen attribute. */
   attribute?: 'str' | 'dex' | 'int';
   /** PoE2: a passive an item grants (Path of Building allocates it from the item). */
@@ -78,6 +79,8 @@ export interface SnapshotGroup {
 }
 
 export interface BuildSnapshot {
+  /** PoE2 weapon set used to calculate the main skill. */
+  weaponSet?: WeaponSet;
   info: BuildInfo;
   stats: Record<string, number | string | boolean | null>;
   tree: { points: number; ascendancyPoints: number; nodes: SnapshotNode[] };
@@ -183,7 +186,7 @@ function diffStats(
 
 // ------------------------------------------------------------------ tree
 
-type NamedNode = { id: number; name?: string; effect?: string; weaponSet?: 1 | 2; granted?: true };
+type NamedNode = { id: number; name?: string; effect?: string; weaponSet?: WeaponSet; granted?: true };
 type AttributeKey = NonNullable<SnapshotNode['attribute']>;
 const ATTRIBUTE_KEYS: readonly AttributeKey[] = ['str', 'dex', 'int'];
 
@@ -197,7 +200,7 @@ function treeSplit(nodes: SnapshotNode[]): { weaponSets: Record<string, number> 
   }
   const ordered = (keys: readonly string[], counts: Record<string, number>): Record<string, number> | null =>
     Object.keys(counts).length ? Object.fromEntries(keys.filter((k) => counts[k]).map((k) => [k, counts[k]])) : null;
-  return { weaponSets: ordered(['1', '2'], sets), attributes: ordered(ATTRIBUTE_KEYS, attributes) };
+  return { weaponSets: ordered(['1', '2', '3'], sets), attributes: ordered(ATTRIBUTE_KEYS, attributes) };
 }
 
 function treeSide(nodes: SnapshotNode[]): Record<string, unknown> {
@@ -523,6 +526,7 @@ function metaSide(s: BuildSnapshot): Record<string, unknown> {
     level: s.info.level ?? null,
     mainSkill: s.info.mainSkill != null ? clip(s.info.mainSkill, MAX_NAME_CHARS) : null,
     treeVersion: s.info.treeVersion ?? null,
+    ...(s.weaponSet ? { weaponSet: s.weaponSet } : {}),
   };
 }
 
@@ -565,6 +569,7 @@ export function normalizeSnapshot(raw: RawSnapshot): BuildSnapshot {
   const arr = <T>(v: T[] | Record<string, never> | undefined | null): T[] => (Array.isArray(v) ? v : []);
   return {
     info: obj<BuildInfo>(raw.info),
+    ...(raw.weaponSet ? { weaponSet: raw.weaponSet } : {}),
     stats: obj(raw.stats),
     tree: {
       points: Number(raw.tree?.points ?? 0),
@@ -790,7 +795,7 @@ export function registerCompareBuilds(tools: ToolRegistrar): void {
         '`tree` (points; nodes only in a / only in b: keystones, notables, masteries with their effect and ascendancy nodes named with ids, normal nodes and jewel sockets counted; mastery effect changes), ' +
         '`items` (slots holding the same item; changed slots with the mod lines only in a / only in b, and `flaskActive` {a, b} when a flask slot is on in one build only; slots filled on one side only), ' +
         '`gems` (socket groups matched by their active skills: supports and other active gems added / removed, level / quality / enabled changes; groups on one side only) and `config` (options that differ). ' +
-        'PoE2: weapon-set nodes carry `weaponSet` (1 / 2), each side lists `weaponSets` / `attributes` counts, `tree.weaponSetNodes` / `attributeNodes` give the totals of both builds and ' +
+        'PoE2: `meta` includes the main skill\'s calculated `weaponSet`, weapon-set nodes carry `weaponSet` (1 / 2 / 3), each side lists `weaponSets` / `attributes` counts, `tree.weaponSetNodes` / `attributeNodes` give the totals of both builds and ' +
         '`weaponSetChanges` / `attributeChanges` the nodes both allocate in another weapon set (null: the main tree) or with another attribute; item-granted passives are marked `granted`; ' +
         'charm slots carry `flaskActive` as flask slots do, rune sockets show as "S" in `sockets` with `runes` {a, b} when the socketed runes differ, rune lines are marked {rune}, and gem changes include the stat set. Both builds must be of the same game. ' +
         'Long lists are cut; `more` says how many entries were left out.',

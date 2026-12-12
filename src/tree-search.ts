@@ -32,6 +32,7 @@
 // The build never changes; nothing is pushed to the undo stack or the
 // journal. Callers hold the session lock.
 
+import type { WeaponSet } from './poe2-tree.js';
 import type { Stats } from './lua-bridge.js';
 import {
   MAX_PROBE_VARIANTS,
@@ -122,7 +123,7 @@ interface Candidate {
 
 /** PoE2 options of an allocation search: the weapon set, the attribute of the paths' attribute nodes. */
 export interface SearchTreeOptions {
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   attribute?: AttributeKey;
 }
 
