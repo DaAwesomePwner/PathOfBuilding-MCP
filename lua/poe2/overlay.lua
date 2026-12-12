@@ -75,7 +75,9 @@ return function(ctx)
 		if type(copyTableSafe) ~= "function" or type(spec.ReplaceNode) ~= "function" then return nil end
 		for _, option in ipairs(treeNode.options) do
 			if option.dn == dn then
-				local newNode = copyTableSafe(treeNode, false, true)
+				-- Match SwitchAttributeNode. Deep copying ModList proxies grows the
+				-- shared tree on every probe. ProcessStats builds fresh mods below.
+				local newNode = copyTableSafe(treeNode, true, true)
 				spec:ReplaceNode(newNode, option)
 				spec.tree:ProcessStats(newNode)
 				return newNode
