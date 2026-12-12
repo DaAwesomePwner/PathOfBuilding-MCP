@@ -8,15 +8,17 @@
  *   at a missing dir and an empty temp config dir — it must complete MCP
  *   initialize, list tools, and return an isError result naming configure_pob_path.
  * Part 3 (needs a real PoB + LuaJIT, else SKIPPED; fails under REQUIRE_POB=1): configure_pob_path → engine
- *   works → config file written → second start finds the saved path → elicitation.
+ *   works → config file written → second start finds the saved path → stdin EOF → elicitation.
  *
  * Never touches the real user config: POB_MCP_CONFIG_DIR is always a temp dir.
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -611,6 +613,21 @@ async function part1(): Promise<void> {
   log('PASS 1p');
 }
 
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw e;
+  }
+}
+
+async function waitDead(pid: number): Promise<boolean> {
+  for (let i = 0; i < 50 && alive(pid); i++) await sleep(50);
+  return !alive(pid);
+}
+
 /**
  * Real child process (node standing in for LuaJIT) — the reviewer's scenario:
  * a command is in flight when the bridge is disposed. The process must die and
@@ -638,18 +655,6 @@ setInterval(() => {}, 1000);
 `,
   );
   const paths = { pobPath: dir, luajitPath: process.execPath, bridgeLua: script };
-  const alive = (pid: number) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const waitDead = async (pid: number) => {
-    for (let i = 0; i < 50 && alive(pid); i++) await sleep(50);
-    return !alive(pid);
-  };
 
   // In flight → hard kill + retry error.
   const b1 = new LuaBridge(paths, 30_000);
@@ -786,23 +791,87 @@ async function part2(): Promise<void> {
 }
 
 /** LuaJIT processes running THIS checkout's bridge.lua (null when it can't be determined). */
-function countBridgeProcesses(): number | null {
+function bridgePids(parent?: number): number[] | null {
   const bridge = path.join(repoRoot, 'lua', 'bridge.lua').toLowerCase();
   try {
     let lines: string[];
     if (process.platform === 'win32') {
       const out = execFileSync(
         'powershell',
-        ['-NoProfile', '-Command', "Get-CimInstance Win32_Process -Filter \"Name='luajit.exe'\" | ForEach-Object { $_.CommandLine }"],
+        ['-NoProfile', '-Command', `
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          Get-CimInstance Win32_Process -Filter "Name LIKE 'luajit%.exe'" -ErrorAction Stop |
+            ForEach-Object { '{0} {1} {2}' -f $_.ParentProcessId, $_.ProcessId, $_.CommandLine }
+        `],
         { encoding: 'utf8', timeout: 30_000, windowsHide: true },
       );
       lines = out.split(/\r?\n/);
     } else {
-      lines = execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8', timeout: 10_000 }).split('\n');
+      lines = execFileSync('ps', ['-eww', '-o', 'ppid=,pid=,args='], { encoding: 'utf8', timeout: 10_000 }).split('\n');
     }
-    return lines.filter((l) => l.toLowerCase().includes(bridge)).length;
+    const pids: number[] = [];
+    for (const line of lines) {
+      const match = /^\s*(\d+)\s+(\d+)\s+/.exec(line);
+      if (!match || (parent !== undefined && Number(match[1]) !== parent)) continue;
+      if (line.toLowerCase().includes(bridge)) pids.push(Number(match[2]));
+    }
+    return pids;
   } catch {
     return null;
+  }
+}
+
+/** Own the pipes: StdioClientTransport.close() can signal a server that ignored EOF. */
+async function withServerUntilEof(env: Record<string, string>, checkReady: (client: Client) => Promise<void>) {
+  const server = spawn(process.execPath, [builtServer], { env, windowsHide: true });
+  const stderr: string[] = [];
+  server.stderr.on('data', (d: Buffer) => stderr.push(d.toString()));
+  // The SDK's stream transport handles MCP framing without managing the child.
+  const transport = new StdioServerTransport(server.stdout, server.stdin);
+  const client = new Client({ name: 'pob-startup-test', version: '0.0.0' });
+  server.stdin.on('error', (err) => transport.onerror?.(err));
+  server.once('close', () => transport.onclose?.());
+  let engine: number | undefined;
+  try {
+    await once(server, 'spawn');
+    await client.connect(transport);
+    await checkReady(client);
+    assert.ok(server.pid);
+    const pids = bridgePids(server.pid);
+    assert.ok(pids, 'could not inspect LuaJIT children of the ready server');
+    assert.equal(pids.length, 1, `expected one live bridge under server ${server.pid}, found [${pids}]`);
+    engine = pids[0];
+    assert.ok(alive(engine), `bridge ${engine} exited before stdin EOF`);
+    assert.ok(server.stdin.writable, 'server stdin must still be open');
+
+    // Wait for the pipes to close too. Allow for the server's 5s shutdown deadline.
+    const deadline = AbortSignal.timeout(10_000);
+    const closed = once(server, 'close', { signal: deadline });
+    server.stdin.end();
+    const [code, signal] = await closed.catch((e) => {
+      if (deadline.aborted) assert.fail(`server ${server.pid} did not close within 10s of stdin EOF`);
+      throw e;
+    });
+    assert.equal(signal, null, 'server was terminated by a signal');
+    assert.equal(code, 0, 'server must exit cleanly on stdin EOF');
+    assert.ok(await waitDead(engine), `bridge ${engine} survived server stdin EOF`);
+    engine = undefined;
+  } catch (e) {
+    console.log(`--- server stderr ---\n${stderr.join('')}`);
+    throw e;
+  } finally {
+    await client.close().catch(() => undefined);
+    if (server.pid && server.exitCode === null && server.signalCode === null) {
+      server.kill('SIGKILL');
+      await waitDead(server.pid);
+    }
+    if (engine !== undefined && !(await waitDead(engine)) && bridgePids()?.includes(engine)) {
+      try {
+        process.kill(engine, 'SIGKILL');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e;
+      }
+    }
   }
 }
 
@@ -855,7 +924,7 @@ async function part3(): Promise<void> {
     const [diag, rl] = await Promise.all([diagP, rlP]);
     assert.ok(!(diag as ToolResult).isError, `concurrent call failed: ${textOf(diag)}`);
     assert.ok(!(rl as ToolResult).isError, textOf(rl));
-    const procs = countBridgeProcesses();
+    const procs = bridgePids()?.length ?? null;
     if (procs !== null) assert.equal(procs, 1, `expected exactly one LuaJIT bridge process, found ${procs}`);
     log(`  concurrent diagnose_build + reload_engine ok; bridge processes: ${procs ?? 'n/a'}`);
     const rj = JSON.parse(textOf(rl));
@@ -866,8 +935,8 @@ async function part3(): Promise<void> {
   });
   log('PASS 3a');
 
-  log('3b: second start with only the temp config dir finds the saved path');
-  await withServer(serverEnv({ POB_MCP_CONFIG_DIR: cfgDir }), async (client) => {
+  log('3b: second start finds the saved path, then stdin EOF stops the server and its engine');
+  await withServerUntilEof(serverEnv({ POB_MCP_CONFIG_DIR: cfgDir }), async (client) => {
     const r = await client.callTool({ name: 'get_stats', arguments: {} });
     assert.ok(!(r as ToolResult).isError && JSON.parse(textOf(r)).defense, `expected stats from a booted engine, got: ${textOf(r)}`);
     const info = JSON.parse(textOf(await client.callTool({ name: 'get_engine_info', arguments: {} })));
