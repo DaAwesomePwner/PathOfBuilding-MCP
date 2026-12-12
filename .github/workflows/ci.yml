@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   # Only pull request runs are superseded; every push to master gets tested.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -27,6 +27,7 @@ env:
 jobs:
   test:
     name: test (${{ matrix.os }}, Node 22)
+    if: github.event_name != 'push' || github.ref == 'refs/heads/master'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -44,7 +45,6 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
 
       - name: Install LuaJIT (apt)
@@ -113,7 +113,7 @@ jobs:
         run: npm run test:all
 
   node20:
-    name: typecheck, build, test:paths (Node 20)
+    name: build and offline tests (Node 20)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -127,9 +127,9 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
-      - name: Test (npm run test:paths)
+      - name: Test (npm run test:fast)
         env:
           POB_MCP_CONFIG_DIR: ${{ runner.temp }}/pob-mcp-config
-        run: npm run test:paths
+          REQUIRE_POB: '1'
+        run: npm run test:fast

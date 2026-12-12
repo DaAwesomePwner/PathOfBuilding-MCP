@@ -21,6 +21,8 @@ npm run start         # node dist/server.js (built artifacts)
 
 # Tests — POB_PATH must point at a real PoB install (PoE2 tests: POB2_PATH at a PoB-PoE2 install or clone), or each
 # integration test prints SKIPPED and exits 0 (with REQUIRE_POB=1 it fails instead; CI sets it).
+npm run test:fast     # offline subset: paths, sample-store, url, runner
+npm run test:runner   # offline CLI tests for discovery, subsets, skip reporting and failure exits
 npm run test:paths    # unit tests for paths / discovery / config store v2 per game (no LuaJIT needed)
 npm run test:startup  # builds, starts dist/server.js unconfigured, configure_pob_path, saved config, reload_engine, elicitation
 npm run test:safety   # engine safety tests
@@ -78,7 +80,11 @@ npm run test:all      # everything, in parallel (~2.5 min on a desktop); `npm ru
 
 Single test: `tsx test/<file>.ts` — they're plain Node scripts.
 
-`test:all` is `scripts/run-tests.mjs`: it runs every `test:*` script of `package.json` (a new one is picked up automatically; its command must be `tsx test/<file>.ts`), several at a time, each in its own process, and prints each script's output when it ends. `--jobs N` or `TEST_JOBS=N` sets how many run at once (default: CPU count, at most 6). A test script must therefore not depend on what other scripts are doing on the machine; one that has to (`test:startup` counts every LuaJIT process) is listed in `EXCLUSIVE` in the runner and runs alone at the end. While implementing, run only the scripts that cover the change; run `test:all` once before a push or PR.
+`scripts/run-tests.mjs` discovers individual `test:*` scripts in `package.json`. Register each new `test/*-test.ts` as `tsx test/<file>.ts`. Even subset runs check for missing files and unregistered suites. The two aggregate scripts are `test:all` and `test:fast`. A script that exits 0 with a line starting with `SKIPPED` counts as skipped, or failed under `REQUIRE_POB=1`.
+
+Each suite runs in a separate process and prints its output when it ends. `--jobs N` or `TEST_JOBS=N` sets how many run at once (default: CPU count, at most 6). Suites that depend on machine-wide state go in `EXCLUSIVE` and run alone at the end (`test:startup` counts every LuaJIT process). While implementing, run only the scripts that cover the change. Run `test:all` once before a push or PR.
+
+GitHub Actions runs the build (including type checking) and `test:fast` on Ubuntu with Node 20 on all branch pushes, PRs and manual runs. Pushes to `master`, PRs and manual runs also run the full strict Node 22 matrix on Ubuntu and Windows.
 
 Path resolution order, per game: **env var → saved config (`configure_pob_path`) for that game → that game's auto-detect probe table** (`resolvePoB({ game })` in `src/paths.ts`, `src/luajit-paths.ts`). Errors list everything probed. An install of the other game is never used: from the env var it is refused naming the right variable / `game` (`wrongGameMessage`); a saved-config path of the other game is skipped (listed among the probes, with its reason) and auto-detect continues, as it does past a probe that finds one.
 
