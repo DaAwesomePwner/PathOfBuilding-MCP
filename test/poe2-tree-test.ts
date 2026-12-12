@@ -31,6 +31,7 @@
 //   7. End to end over MCP with game: 'poe2'.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -658,7 +659,28 @@ async function test7Mcp(): Promise<void> {
   log('  ok');
 }
 
+// Guard the copy boundary without exhausting memory if it regresses. In PoB 0.25
+// traversing a ModList proxy during a deep copy writes back to the source node.
+function testAttributeCopy(): void {
+  execFileSync(env.paths.luajitPath, ['-'], { cwd: path.dirname(env.paths.bridgeLua), input: `
+    local overlay = dofile("poe2/overlay.lua")
+    dofile = function() return function() end end -- isolate the overlay from other adapters
+    local compat = {}
+    overlay({gameCompat = compat, dir = "", basics = {}, statKeys = {}})
+    local node = {isAttribute = true, options = {{dn = "Dexterity"}}, modList = {}}
+    function copyTableSafe(src, shallow, preserveMeta)
+      assert(src == node and shallow and preserveMeta, "attribute overrides must not traverse ModList")
+      return {modList = src.modList}
+    end
+    local tree = {nodes = {[1] = node}, ProcessStats = function(_, n) n.modList = {} end}
+    local spec = {tree = tree, ReplaceNode = function(_, n, option) n.dn = option.dn end}
+    local copy = compat.overrideFromName(spec, 1, "Dexterity")
+    assert(copy.dn == "Dexterity" and node.dn == nil and copy.modList ~= node.modList)
+  ` });
+}
+
 async function main(): Promise<void> {
+  testAttributeCopy();
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
   for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
