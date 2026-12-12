@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { deepStrictEqual } from 'node:assert';
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -94,7 +95,12 @@ async function main(): Promise<void> {
 
     // Test 1: get_config
     log('Test 1: get_config');
+    const exportXml = async () => extractText(await call(client, 'export_build', { format: 'xml' }));
+    const beforeListing = await exportXml();
     const cfg = JSON.parse(extractText(await call(client, 'get_config'))) as OrganizedConfig;
+    const rawView = async () => JSON.parse(extractText(await call(client, 'get_config', { detail: 'raw' })));
+    deepStrictEqual(await rawView(), { raw: cfg.raw });
+    assert(await exportXml() === beforeListing, 'config views leave the build unchanged');
     assert(typeof cfg.sections === 'object', 'sections should be an object');
     const sectionNames = Object.keys(cfg.sections);
     assert(sectionNames.length > 0, `expected at least one section, got ${sectionNames.length}`);
@@ -196,6 +202,7 @@ async function main(): Promise<void> {
     const afterSet = await getKeyStats(client);
     assert(!approxEq(afterSet.CombinedDPS, baseline.CombinedDPS), `set_config should change DPS (baseline=${baseline.CombinedDPS}, after=${afterSet.CombinedDPS})`);
     const cfgAfterSet = await getRawConfig(client);
+    deepStrictEqual(await rawView(), { raw: cfgAfterSet });
     assert(cfgAfterSet.enemyIsBoss === 'None', `enemyIsBoss should be "None", got ${cfgAfterSet.enemyIsBoss}`);
     log('  applied; now undoing');
     await call(client, 'undo_last_change');

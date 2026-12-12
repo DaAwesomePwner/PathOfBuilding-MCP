@@ -164,7 +164,7 @@ tools.engine<{ source: string }>(
   'load_build',
   {
     description:
-      'Load a Path of Building character build. Accepts a PoB build code (base64), a pastebin.com URL, a pobb.in URL, or raw XML. Must be called before any other tool. ' +
+      'Load a Path of Building character from a build code (base64), pastebin.com URL, pobb.in URL or raw XML. Use new_build to start from scratch. ' +
       "The game comes from the build (a Path of Exile 2 build loads into the PoE2 engine) and becomes the active game; the reply carries `game`. A `game` argument that disagrees with the build is refused.",
     inputSchema: {
       source: z
@@ -859,8 +859,7 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
       'List every socket group (skill setup) with active gems, support gems, slot, label, and which group is the main skill. ' +
       'Each gem has its `index` in the group (the 1-based index swap_gem and evaluate_changes take), name, level and quality, plus `enabled: false` / `count` / `errMsg` only when they apply; ' +
       '`detail: "full"` returns every gem field (gem and skill ids, color, isSupport). ' +
-      'On Path of Exile 2, `source` identifies granted groups such as Default Attack. ' +
-      'Path of Exile 2: gems also carry `family` (support family), `isLineage`, `superseded` (a later support of the same family in the group replaces it: Path of Building applies one per family), `corrupted` / `corruptLevel`, an active gem with several stat sets its `statSets` labels and chosen `statSet` (set_main_skill `statSet` changes it), and `spiritReservation`; `warnings` lists what Path of Building warns about (a lineage support socketed more than once in the build, more skill groups than skill slots).',
+      'Path of Exile 2: `source` identifies granted groups such as Default Attack. Gems can show `family`, `isLineage`, `superseded` (replaced by a later support of that family), `corrupted` / `corruptLevel`, `statSets` and selected `statSet` (change via set_main_skill), and `spiritReservation`. PoB reports lineage and skill slot conflicts in `warnings`.',
     inputSchema: {
       detail: detailSchema.optional().describe('"summary" (default) or "full" (every gem field).'),
     },
@@ -897,13 +896,15 @@ tools.engine<{ name: string }>(
   },
 );
 
-tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean; activeSkill?: string }>(
+tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean; activeSkill?: string; detail?: 'names' | 'full' }>(
   'list_available_supports',
   {
     description:
-      'List all support gems known to PoB. Optionally filter by tag overlap with an active skill (coarse — does not replicate full PoB CanSupport logic), or with `activeSkill` to the supports Path of Building\'s own compatibility check lets support that skill (what find_optimal_links searches). ' +
-      'Path of Exile 2: each support carries `family` / `familyIds`, `tier` and `isLineage` (see lookup_gem); there are no Awakened gems, so `includeAwakened: true` is refused.',
+      'List support gems. Use `detail: "names"` for a compact string list or omit it for full metadata. ' +
+      'Filter by `activeSkill` for PoB compatibility (as in find_optimal_links), `activeSkillTags` for coarse tag overlap, or both. ' +
+      'PoE2 metadata includes family, tier and lineage (see lookup_gem). PoE2 refuses `includeAwakened: true`.',
     inputSchema: {
+      detail: z.enum(['names', 'full']).optional().describe('Return supports as names or full gem records (default).'),
       activeSkillTags: z
         .array(z.string().min(1))
         .optional()
@@ -912,8 +913,8 @@ tools.engine<{ activeSkillTags?: string[]; includeAwakened?: boolean; activeSkil
       activeSkill: z.string().min(1).optional().describe('Active skill gem name: only supports PoB lets support it.'),
     },
   },
-  async ({ activeSkillTags, includeAwakened, activeSkill }, session) => {
-    const supports = await session.getAvailableSupports(activeSkillTags, includeAwakened ?? false, activeSkill);
+  async ({ activeSkillTags, includeAwakened, activeSkill, detail }, session) => {
+    const supports = await session.getAvailableSupports(activeSkillTags, includeAwakened ?? false, activeSkill, detail ?? 'full');
     return { count: supports.length, supports };
   },
 );
@@ -1020,14 +1021,17 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
 // Phase 6 tools: configuration and combat scenarios
 // ---------------------------------------------------------------------------
 
-tools.engine<Record<string, never>>(
+tools.engine<{ detail?: 'raw' | 'full' }>(
   'get_config',
   {
     description:
-      "Return all of PoB's config / scenario options organized by section, with each option's type, label, current value, and (for list options) valid choices. Common keys: enemyIsBoss, usePowerCharges, useFrenzyCharges, useEnduranceCharges, buffOnslaught, customMods.",
-    inputSchema: {},
+      'Use `detail: "raw"` for current config inputs only (`raw`). The default also lists all options in `sections` with types, labels, values and valid choices.',
+    inputSchema: {
+      detail: z.enum(['raw', 'full']).optional().describe('Return raw inputs only or include full option metadata (default).'),
+    },
   },
-  async (_args, session) => {
+  async ({ detail }, session) => {
+    if (detail === 'raw') return { raw: await session.getRawConfig() };
     return session.getConfigOrganized();
   },
 );

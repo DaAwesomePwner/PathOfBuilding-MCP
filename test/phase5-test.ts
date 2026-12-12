@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { deepStrictEqual } from 'node:assert';
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -125,12 +126,23 @@ async function main(): Promise<void> {
 
     // Test 4: list_available_supports
     log('Test 4: list_available_supports (filtered by Vortex tags)');
+    const exportXml = async () => extractText(await call(client, 'export_build', { format: 'xml' }));
+    const beforeListing = await exportXml();
     const supports = JSON.parse(extractText(
       await call(client, 'list_available_supports', { activeSkillTags: vortex.tags, includeAwakened: false }),
     )) as { count: number; supports: Array<{ name: string; isSupport: boolean; isAwakened: boolean }> };
     assert(supports.count > 5, `expected many viable supports, got ${supports.count}`);
     assert(supports.supports.every((s) => s.isSupport === true), 'all should be supports');
     assert(supports.supports.every((s) => s.isAwakened === false), 'awakened should be excluded');
+    const list = async (args: Record<string, unknown>) => JSON.parse(extractText(await call(client, 'list_available_supports', args)));
+    deepStrictEqual(await list({ activeSkillTags: vortex.tags, detail: 'names' }), {
+      count: supports.count, supports: supports.supports.map((s) => s.name),
+    });
+    const filters = { activeSkill: 'Vortex', activeSkillTags: vortex.tags, includeAwakened: true };
+    const all = await list(filters);
+    assert(all.supports.some((s: any) => s.isAwakened), 'PoE1 allows Awakened gems');
+    deepStrictEqual(await list({ ...filters, detail: 'names' }), { count: all.count, supports: all.supports.map((s: any) => s.name) });
+    assert(await exportXml() === beforeListing, 'support views leave the build unchanged');
     log(`PASS: ${supports.count} supports for Vortex`);
 
     // Test 5: swap_gem — find a support gem in main group, swap to a different one
