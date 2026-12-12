@@ -190,7 +190,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
           .min(1)
           .max(MAX_VARIANT_GEMS)
           .describe('The gems, in order (active skill gems and supports).'),
-        slot: z.enum(GROUP_SLOTS).optional().describe('Item slot the gems are socketed in (default none).'),
+        slot: z.enum(GROUP_SLOTS).optional().describe('Item slot (default none). Weapon 1 Set 3 and Weapon 2 Set 3 require a PoE2 build with a third weapon set unlocked.'),
         label: z.string().max(MAX_LABEL).optional().describe('Group label (default none: PoB names it after its active skills).'),
         enabled: z.boolean().optional().describe('Whether the group is enabled (default true).'),
         setAsMain: z.boolean().optional().describe('Make it the main skill group (default false).'),

@@ -4314,10 +4314,19 @@ local function getGemByNameImpl(name)
 	return describeGemData(gemData), nil
 end
 
-local function getAvailableSupports(activeSkillTags, includeAwakened)
+local function getAvailableSupports(cmd, probe)
+	local activeSkillTags, includeAwakened = cmd.activeSkillTags, cmd.includeAwakened
 	if includeAwakened then gameCompat.refusePoE1Only("includeAwakened is PoE1 only: Path of Exile 2 has no Awakened gems; leave it out") end
-	local result = { }
-	if not (data and data.gems) then return result end
+	-- Keep the compatibility rows inside Lua. Match by name as before so
+	-- variants with the same name retain their multiplicity in both views.
+	local compatible
+	if cmd.activeSkill ~= nil then
+		compatible = { }
+		local listed = probe.probe({ supportsFor = { active = cmd.activeSkill, locked = { } } })
+		for _, row in ipairs(listed.supports) do compatible[row.name] = true end
+	end
+	local matches = { }
+	if not (data and data.gems) then return matches end
 	local needTags = { }
 	if type(activeSkillTags) == "table" then
 		for _, tag in ipairs(activeSkillTags) do
@@ -4342,13 +4351,19 @@ local function getAvailableSupports(activeSkillTags, includeAwakened)
 					end
 				end
 				if include then
-					table.insert(result, describeGemData(gemData))
+					table.insert(matches, gemData)
 				end
 			end
 		end
 	end
-	-- Sort by name for stable output
-	table.sort(result, function(a, b) return (a.name or "") < (b.name or "") end)
+	-- Sort before filtering by compatibility to preserve the order of ties.
+	table.sort(matches, function(a, b) return (a.name or "") < (b.name or "") end)
+	local result = { }
+	for _, gem in ipairs(matches) do
+		if not compatible or compatible[gem.name] then
+			result[#result + 1] = cmd.namesOnly and (gem.name or "") or describeGemData(gem)
+		end
+	end
 	return result
 end
 
@@ -6583,9 +6598,6 @@ local DISPATCH = {
 			return { gem = gem }
 		end,
 	},
-	getAvailableSupports = {
-		handler = function(cmd) return { supports = getAvailableSupports(cmd.activeSkillTags, cmd.includeAwakened) } end,
-	},
 	setGem = {
 		-- `levelChanged` (PoE2): the kept level the new gem lacks, and the level it got.
 		handler = function(cmd) return { levelChanged = setGemImpl(cmd.groupIndex, cmd.gemIndex, cmd.gemName, cmd.level, cmd.quality) } end,
@@ -6827,6 +6839,9 @@ do
 		GAME = GAME,
 		gameCompat = gameCompat,
 	})
+	DISPATCH.getAvailableSupports = {
+		handler = function(cmd) return { supports = getAvailableSupports(cmd, probe) } end,
+	}
 	DISPATCH.probe = {
 		handler = function(cmd)
 			local res = probe.probe(cmd)

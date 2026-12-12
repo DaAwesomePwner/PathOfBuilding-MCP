@@ -2497,23 +2497,29 @@ export class BuildSession {
    * and, with `activeSkill`, only those PoB's own compatibility check lets
    * support that skill (`probe` `supportsFor`, as find_optimal_links uses).
    */
+  async getAvailableSupports(activeSkillTags?: string[], includeAwakened?: boolean, activeSkill?: string): Promise<GemDataInfo[]>;
+  async getAvailableSupports(
+    activeSkillTags: string[] | undefined,
+    includeAwakened: boolean,
+    activeSkill: string | undefined,
+    detail: 'names' | 'full',
+  ): Promise<string[] | GemDataInfo[]>;
   async getAvailableSupports(
     activeSkillTags?: string[],
     includeAwakened = false,
     activeSkill?: string,
-  ): Promise<GemDataInfo[]> {
+    detail: 'names' | 'full' = 'full',
+  ): Promise<string[] | GemDataInfo[]> {
     return this.withLock(async () => {
-      const result = await this.bridge.send<{ ok: true; supports: GemDataInfo[] }>({
+      const result = await this.bridge.send<{ ok: true; supports: string[] | GemDataInfo[] }>({
         cmd: 'getAvailableSupports',
         activeSkillTags,
         includeAwakened,
+        activeSkill,
+        namesOnly: detail === 'names',
       });
-      const supports = Array.isArray(result.supports) ? result.supports : [];
-      if (activeSkill === undefined) return supports;
-      const listed = await this.bridge.send<{ ok: true; supports: unknown }>({ cmd: 'probe', supportsFor: { active: activeSkill, locked: [] } });
       // The engine's JSON encoder writes an empty list as {}.
-      const can = new Set((Array.isArray(listed.supports) ? listed.supports : []).map((x: { name: string }) => x.name));
-      return supports.filter((g) => can.has(g.name));
+      return Array.isArray(result.supports) ? result.supports : [];
     });
   }
 
@@ -2869,11 +2875,14 @@ export class BuildSession {
     }
   }
 
+  async getRawConfig(): Promise<Record<string, unknown>> {
+    return this.withLock(() => this.bridge.getConfig());
+  }
+
   async getConfigOrganized(): Promise<OrganizedConfig> {
     return this.withLock(async () => {
-      const configRes = await this.bridge.send<{ ok: true; config: Record<string, unknown> }>({ cmd: 'getConfig' });
+      const input = (await this.bridge.getConfig()) ?? {};
       const metaRes = await this.bridge.send<{ ok: true; metadata: ConfigVarMetadata[] }>({ cmd: 'getConfigMetadata' });
-      const input = configRes.config ?? {};
       const metadata = metaRes.metadata ?? [];
       const sections: Record<string, ConfigEntry[]> = {};
       const seen = new Set<string>();

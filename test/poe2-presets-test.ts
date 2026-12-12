@@ -21,6 +21,7 @@
 //   5. End to end over MCP with game: 'poe2'.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { deepStrictEqual } from 'node:assert';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -309,6 +310,22 @@ async function test5Mcp(): Promise<void> {
       `list both: ${both.count}`);
 
     await call('load_build', { source: fixtureXml });
+    assert(tools.find((t) => t.name === 'get_config')?.description?.slice(0, 100).includes('detail: "raw"'), 'raw view advertised');
+    const exportXml = () => raw('export_build', { game: 'poe2', format: 'xml' });
+    const before = await exportXml();
+    assert(!before.isError && before.content?.[0].text.includes('<PathOfBuilding2>'), 'PoE2 export');
+    const full = await raw('get_config', { game: 'poe2' });
+    const compact = await raw('get_config', { game: 'poe2', detail: 'raw' });
+    assert(!full.isError && !compact.isError, 'config views');
+    const config = JSON.parse(full.content![0].text);
+    assert(Object.keys(config.sections).length > 0, 'config metadata included by default');
+    deepStrictEqual(JSON.parse(compact.content![0].text), { raw: config.raw });
+    const fullBytes = Buffer.byteLength(full.content![0].text);
+    const rawBytes = Buffer.byteLength(compact.content![0].text);
+    log(`  config: ${fullBytes} bytes full, ${rawBytes} raw`);
+    assert(rawBytes * 5 < fullBytes, 'raw should save at least 80%');
+    assert((await raw('get_config', { game: 'poe2', detail: 'names' })).isError, 'invalid config view refused');
+    deepStrictEqual(await exportXml(), before);
     const sim = await call('simulate_scenario', { scenario: 'boss_debuffed' });
     assert(sim.scenario === 'boss_debuffed' && sim.appliedOptions.conditionEnemyShocked === true && sim.keyDeltas.CombinedDPS > 0,
       `simulate_scenario: ${JSON.stringify(sim).slice(0, 300)}`);
@@ -317,6 +334,7 @@ async function test5Mcp(): Promise<void> {
     const refused = await raw('simulate_scenario', { game: 'poe2', scenario: 'delirium' });
     assert(refused.isError && /Path of Exile 1 preset/.test(refused.content![0].text), 'delirium refused over MCP');
     const buffs = await call('toggle_buffs', { buffs: { charms: true, enemyShocked: true } });
+    deepStrictEqual(await call('get_config', { detail: 'raw' }), { raw: (await call('get_config', { detail: 'full' })).raw });
     assert(buffs.keyDeltas && typeof buffs.keyDeltas.CombinedDPS === 'number', 'toggle_buffs');
     const diag = await call('diagnose_build', {});
     assert(diag.checks.some((c: any) => /below its maximum of 75%/.test(c.message)) && !diag.checks.some((c: any) => /suppression/i.test(c.message)),

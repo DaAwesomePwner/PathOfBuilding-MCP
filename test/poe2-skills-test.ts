@@ -36,6 +36,7 @@
 //      set_main_skill, find_optimal_links' slot cap, undo).
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { deepStrictEqual } from 'node:assert';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -645,6 +646,29 @@ async function test9Mcp(): Promise<void> {
     for (const t of SKILL_TOOLS) {
       assert(tools.find((x) => x.name === t)?.description?.startsWith('[PoE1+PoE2]'), `${t} tag over MCP`);
     }
+    const supports = 'list_available_supports';
+    assert(tools.find((t) => t.name === supports)?.description?.slice(0, 100).includes('detail: "names"'), 'names view advertised');
+    await call('load_build', { source: readFileSync(new URL('./fixtures/poe2/Release.xml', import.meta.url), 'utf8') });
+    const before = await raw('export_build', { format: 'xml' });
+    assert(!before.isError && before.text.includes('<PathOfBuilding2>'), 'native build export');
+    const spark = { activeSkill: 'Spark' };
+    const full = await raw(supports, spark);
+    const compact = await raw(supports, { ...spark, detail: 'names' });
+    assert(!full.isError && !compact.isError, 'Spark support views');
+    const { count, supports: rows } = JSON.parse(full.text);
+    assert(count === rows.length && count > 0 && rows.every((s: any) => s.isSupport), 'default returns full support records');
+    deepStrictEqual(JSON.parse(compact.text), { count, supports: rows.map((s: any) => s.name) });
+    const bytes = Buffer.byteLength(compact.text);
+    log(`  Spark (${count} supports): ${Buffer.byteLength(full.text)} bytes full, ${bytes} names`);
+    assert(bytes * 5 < Buffer.byteLength(full.text), 'names should save at least 80%');
+    for (const detail of ['full', 'names']) {
+      deepStrictEqual(await call(supports, { ...spark, detail, activeSkillTags: ['missing-tag'] }), { count: 0, supports: [] });
+      const awakened = await raw(supports, { detail, includeAwakened: true });
+      assert(awakened.isError && /includeAwakened is PoE1 only/.test(awakened.text), 'PoE2 refuses awakened supports');
+      const invalid = await raw(supports, { detail, activeSkill: 'Pierce III', activeSkillTags: ['missing-tag'] });
+      assert(invalid.isError && /not an active skill gem/.test(invalid.text), 'empty tag match still validates active skill');
+    }
+    deepStrictEqual(await raw('export_build', { format: 'xml' }), before);
     await call('load_build', { source: fixtureXml });
     const listed = await call('list_skill_groups');
     const attack = listed.groups.find((g: { source?: string }) => g.source === 'Default Attack');

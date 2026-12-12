@@ -145,8 +145,10 @@ Raised by reviewers on 2026-11-13 (merged up to `c9b63635`) and left for later.
   tool pretty-prints JSON. `get_passive_tree`, `list_equipped_items` and
   `list_skill_groups` return a trimmed default (`detail: "full"` for the old
   shape).
-- **`get_config` is still ~80 KB** on the OccVortex fixture (every option with
-  its label and valid values). A `sections` / `keys` filter would cut it.
+- **Large read responses.** Both games now offer `get_config` with
+  `detail: "raw"` for current inputs and `list_available_supports` with
+  `detail: "names"` for ordered names. Both retain full metadata by default.
+  A `sections` / `keys` filter could still narrow config metadata.
 - **Unbounded growth** of `stderrLines` and labelled snapshots.
 
 ## Probe engine follow-ups
@@ -214,12 +216,11 @@ None gives wrong numbers today.
 Left for later by the PoE2 support goal (`docs/superpowers/specs/2026-11-29-poe2-support-design.md`,
 merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says so.
 
-- **PoE2 1.0 phase (do when PoB-PoE2 ships 1.0 support; the game launches
-  2026-12-11).** Bump `POB2_TAG` in `.github/workflows/ci.yml` from v0.23.1,
-  add a fixture on the `1_0` passive tree, add `new_build` checks for the new
-  classes (Duelist, Shadow) and their ascendancies, then fix the fallout.
-  Class, ascendancy, slot, gem and tree lists are read from PoB, so the code
-  change should be small.
+- **PoE2 1.0 support shipped.** CI pins PoB-PoE2 v0.25.0. The suite covers
+  the native `1_0` fixture (`Release.xml`), Duelist and Shadow ascendancies,
+  and the optional third weapon set. PoE2 sample snapshots use format 3.
+  The loader handles guarded `continue` and short functions on older LuaJIT.
+  Base lookups use PoB's default for duplicate display names.
 - **`set_config` undo of a newly added key can reorder the exported config**
   (pre-existing, PoE1 too; see the `set_config` item above): undoing a
   `set_config` that added a key the config tables did not hold yet takes it
@@ -229,7 +230,9 @@ merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says
   category the bridge substitutes (`armour.buckler`, for PoB-PoE2's
   `armour.shield`) and the charm searches' base-type filter (PoB-PoE2's trade
   data has no charm category) were built from PoB-PoE2's code, not checked on
-  pathofexile.com/trade2.
+  pathofexile.com/trade2. Offline generation accepts the v0.25.0 callback's
+  bare query table and older wrapped JSON, with a 35-filter fallback when
+  the generator has no `MAX_FILTERS`.
 - **Desecrated mods are not listed** by `list_item_mods` / accepted by
   `build_item` on PoE2 (they are not in the item's affix lists PoB-PoE2's
   crafting reads); `data.itemMods.Desecrated` holds them.
