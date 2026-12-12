@@ -108,13 +108,14 @@ const OTHER_STATS = [
 /** PoE2's (PoB-PoE2 output keys): no spell suppression, ward or per-type DPS splits; deflection, evasion chance, thresholds, Spirit. */
 const POE2_OTHER_STATS = [
   'CombinedAvg', 'AverageDamage', 'AverageHit', 'Speed', 'HitSpeed', 'CritChance', 'CritMultiplier', 'HitChance', 'Accuracy',
-  'BleedDPS', 'PoisonDPS', 'IgniteDPS', 'TotalDotDPS', 'ImpaleDPS', 'WithBleedDPS', 'WithPoisonDPS', 'WithIgniteDPS', 'MirageDPS', 'ManaCost',
+  'BleedDPS', 'PoisonDPS', 'IgniteDPS', 'TotalDotDPS', 'ImpaleDPS', 'WithBleedDPS', 'WithPoisonDPS', 'WithIgniteDPS', 'ManaCost',
   'Evasion', 'Armour', 'DeflectionRating', 'DeflectChance', 'EvadeChance', 'PhysicalDamageReduction', 'BlockChance', 'SpellBlockChance',
   'StunThreshold', 'AilmentThreshold',
   'FireResist', 'ColdResist', 'LightningResist', 'ChaosResist',
   'FireResistOverCap', 'ColdResistOverCap', 'LightningResistOverCap', 'ChaosResistOverCap',
   'PhysicalMaximumHitTaken', 'FireMaximumHitTaken', 'ColdMaximumHitTaken', 'LightningMaximumHitTaken', 'ChaosMaximumHitTaken',
-  'LifeRegen', 'NetLifeRegen', 'LifeLeechGainRate', 'LifeRecoup', 'EnergyShieldRegen', 'ManaRegen', 'ManaLeechRate',
+  'LifeRegen', 'NetLifeRegen', 'LifeLeechGainRate', 'LifeRecoup', 'EnergyShieldRegen', 'ManaRegen',
+  'LifeLeechRateTotal', 'EnergyShieldLeechRateTotal', 'ManaLeechRateTotal',
   'EnduranceChargesMax', 'FrenzyChargesMax', 'PowerChargesMax', 'Spirit', 'SpiritUnreserved', 'Str', 'Dex', 'Int', 'EffectiveMovementSpeedMod',
 ];
 

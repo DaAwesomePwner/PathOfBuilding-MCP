@@ -174,7 +174,11 @@ return function(ctx)
 					local gemData = gem.gemData
 					if gem.enabled and not counts then
 						local effect = gem.grantedEffect or (gemData and gemData.grantedEffect)
-						counts = not (gem.fromItem or gem.fromTree or (effect and (effect.fromItem or effect.fromTree)))
+						-- A support on a granted skill (including Default Attack)
+						-- does not make the group occupy a skill slot.
+						if not (effect and effect.support) then
+							counts = not (gem.fromItem or gem.fromTree or (effect and (effect.fromItem or effect.fromTree)))
+						end
 					end
 					if gemData and gem.enabled and gemData.grantedEffect and gemData.grantedEffect.support and isLineage(gemData) then
 						local entry = lineage[gemData.name]

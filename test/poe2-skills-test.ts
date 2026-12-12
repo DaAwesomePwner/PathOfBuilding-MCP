@@ -40,7 +40,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BuildSession, EngineRestartedError, type SkillGroupInfo } from '../src/build-session.js';
+import { BuildSession, EngineRestartedError, type SkillEditResult, type SkillGroupInfo } from '../src/build-session.js';
 import { findOptimalLinks } from '../src/link-search.js';
 import type { ProbeRequest, ProbeResponse } from '../src/probe.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
@@ -181,6 +181,13 @@ async function group(session: BuildSession, index: number): Promise<SkillGroupIn
   const g = (await session.listSkillGroups())[index - 1];
   assert(g, `group ${index} exists`);
   return g;
+}
+
+// PoB can add granted groups (e.g. Default Attack) after the fixture's three groups.
+function createdIndex({ details }: SkillEditResult): number {
+  const { index, group } = details;
+  assert(typeof index === 'number' && index === (group as { index: number })?.index, `created group index: ${JSON.stringify(details)}`);
+  return index;
 }
 
 /** Numbers of `changes` applied for real with setGem (then the skills put back exactly). */
@@ -373,12 +380,15 @@ async function test3CompareSupports(bridge: LuaBridge): Promise<void> {
   assertSameState('after compare_supports', await state(session, bridge), base);
   // Two Pierce supports in one group: the candidate goes in the place of the later one (the one PoB applies)
   // and supersedes the earlier one.
-  await session.createSocketGroup({ gems: [{ name: 'Lightning Arrow' }, { name: 'Pierce I' }, { name: 'Lightning Penetration' }, { name: 'Pierce III' }] });
-  const two = await session.compareSupports(4, ['Pierce II']);
+  const created = await session.createSocketGroup({ setAsMain: true, gems: [{ name: 'Lightning Arrow' }, { name: 'Pierce I' }, { name: 'Lightning Penetration' }, { name: 'Pierce III' }] });
+  const groupIndex = createdIndex(created);
+  const added = await group(session, groupIndex);
+  assert(added.isMainGroup && added.gems[3]?.name === 'Pierce III', 'the returned index selects the new main group');
+  const two = await session.compareSupports(groupIndex, ['Pierce II']);
   const p2b = two.candidates[0];
   assert(p2b.replaces?.name === 'Pierce III' && p2b.replaces.gemIndex === 4, `replaces the later Pierce: ${JSON.stringify(p2b)}`);
   assert(p2b.supersedes?.length === 1 && p2b.supersedes[0].name === 'Pierce I' && p2b.supersedes[0].gemIndex === 2, `supersedes the earlier one: ${JSON.stringify(p2b.supersedes)}`);
-  assertSameStats('Pierce II in Pierce III\'s place vs setGem', { CombinedDPS: p2b.dps }, await setGemStats(session, bridge, [{ groupIndex: 4, gemIndex: 4, gemName: 'Pierce II', quality: 0 }]), ['CombinedDPS']);
+  assertSameStats('Pierce II in Pierce III\'s place vs setGem', { CombinedDPS: p2b.dps }, await setGemStats(session, bridge, [{ groupIndex, gemIndex: 4, gemName: 'Pierce II', quality: 0 }]), ['CombinedDPS']);
   await session.undoLastChange();
   assertSameState('after the two-Pierce group', await state(session, bridge), base);
   log('  ok');
@@ -430,9 +440,9 @@ async function test5OptimalLinks(bridge: LuaBridge): Promise<void> {
   await expectUserError('a meta gem', () => session.findOptimalLinks('Cast on Critical', 2), /is a meta gem/);
   await expectUserError('7 slots', () => session.findOptimalLinks('Lightning Arrow', 6), /at most 6/);
   // A lineage support another group already uses is flagged.
-  await session.createSocketGroup({ gems: [{ name: 'Herald of Ice' }, { name: "Garukhan's Resolve" }] });
+  const ice = await session.createSocketGroup({ gems: [{ name: 'Herald of Ice' }, { name: "Garukhan's Resolve" }] });
   const lineage = await session.findOptimalLinks('Lightning Arrow', 2, ["Garukhan's Resolve"]);
-  assert(lineage.lineageConflict?.[0]?.name === "Garukhan's Resolve" && lineage.lineageConflict[0].groups[0] === 4, `lineageConflict: ${JSON.stringify(lineage.lineageConflict)}`);
+  assert(lineage.lineageConflict?.[0]?.name === "Garukhan's Resolve" && lineage.lineageConflict[0].groups[0] === createdIndex(ice), `lineageConflict: ${JSON.stringify(lineage.lineageConflict)}`);
   await session.undoLastChange();
   assertSameState('after find_optimal_links', await state(session, bridge), base);
   // A corrupted main gem (+1 level): the group as it is still evaluates to the baseline.
@@ -456,7 +466,7 @@ async function test6SocketGroups(bridge: LuaBridge): Promise<void> {
   const created = await session.createSocketGroup({ gems: [{ name: 'Ball Lightning', statSet: 'fire-infused' }, { name: 'Chain II' }], label: 'Balls' });
   const gems = (created.details.group as { gems: Array<{ name: string; level: number; statSet?: number }> }).gems;
   assert(gems[0].level === 20 && gems[0].statSet === 2 && gems[1].level === 1, `natural maximum defaults and the stat set: ${JSON.stringify(gems)}`);
-  const listed = await group(session, 4);
+  const listed = await group(session, createdIndex(created));
   assert(listed.gems[0].statSet === 2 && listed.gems[0].statSets?.[1] === 'Fire-Infused', `listed: ${JSON.stringify(listed.gems[0])}`);
   await expectUserError('a stat set the gem lacks', () => session.createSocketGroup({ gems: [{ name: 'Ball Lightning', statSet: 4 }] }), /statSet 4 is out of range: Ball Lightning has 3 stat set\(s\)/);
   await expectUserError('a stat set on a support', () => session.createSocketGroup({ gems: [{ name: 'Ball Lightning' }, { name: 'Chain II', statSet: 1 }] }), /active skill gems only/);
@@ -468,12 +478,13 @@ async function test6SocketGroups(bridge: LuaBridge): Promise<void> {
   assert(crossProcessSkills(replayed.xml) === crossProcessSkills(afterCreate.xml), `the replayed skills export ${diffAt(crossProcessSkills(replayed.xml), crossProcessSkills(afterCreate.xml))}`);
   assertSameStats('replayed stats', replayed.stats, afterCreate.stats);
   // A second Garukhan's Resolve: the lineage warning, gone once the group is deleted.
-  await session.createSocketGroup({ gems: [{ name: 'Herald of Ice' }, { name: "Garukhan's Resolve" }] });
+  const first = await session.createSocketGroup({ gems: [{ name: 'Herald of Ice' }, { name: "Garukhan's Resolve" }] });
   const second = await session.createSocketGroup({ gems: [{ name: 'Lightning Arrow' }, { name: "Garukhan's Resolve" }] });
   const warned = second.details.warnings as string[] | undefined;
-  assert(warned?.some((w) => /Garukhan's Resolve is a lineage support socketed 2 times \(groups 5, 6\)/.test(w)), `lineage warning: ${JSON.stringify(warned)}`);
+  const conflict = `Garukhan's Resolve is a lineage support socketed 2 times (groups ${createdIndex(first)}, ${createdIndex(second)})`;
+  assert(warned?.some((w) => w.includes(conflict)), `lineage warning: ${JSON.stringify(warned)}`);
   assert((await session.listSkillGroupsReport()).warnings?.length === 1, 'list_skill_groups warns too');
-  const deleted = await session.deleteSocketGroup(6);
+  const deleted = await session.deleteSocketGroup(createdIndex(second));
   assert(deleted.details.warnings === undefined, `no warning after the delete: ${JSON.stringify(deleted.details.warnings)}`);
   await session.undoLastChange();
   await session.undoLastChange();
@@ -490,6 +501,16 @@ async function test6SocketGroups(bridge: LuaBridge): Promise<void> {
   await session.createSocketGroup({ gems: [{ name: 'Ball Lightning', statSet: 3 }] });
   await session.undoLastChange();
   assertSameState('undo create_socket_group', await state(session, bridge), reloaded);
+  // The two ordinary groups use slots. Supporting the granted Bow Shot does not.
+  const attack = (await session.listSkillGroups()).find((g) => g.source === 'Default Attack');
+  assert(attack?.gems[0].name === 'Bow Shot', 'PoB grants the bow default attack');
+  await bridge.send({ cmd: 'addGem', groupIndex: attack.index, gemName: 'Pierce I' });
+  for (let i = 0; i < 7; i++) await session.createSocketGroup({ gems: [{ name: 'Spark' }] });
+  assert((await group(session, attack.index)).gems[1]?.name === 'Pierce I', 'the granted attack is supported');
+  assert((await session.listSkillGroupsReport()).warnings === undefined, 'nine active skill gems fit');
+  const over = await session.createSocketGroup({ gems: [{ name: 'Spark' }] });
+  assert((over.details.warnings as string[])?.includes('10 skill groups use gem slots but the build has 9 skill slots'),
+    `only active gems use slots: ${JSON.stringify(over.details.warnings)}`);
   log('  ok');
 }
 
@@ -534,17 +555,18 @@ async function test7MainSkillStatSet(bridge: LuaBridge): Promise<void> {
   assertSameState('undo set_main_skill', await state(session, bridge), base);
   // A second Lightning Arrow on stat set 2 (the same table content as group 2's), a what-if that takes group 2's
   // table off and puts it back, then a commit and its undo: each gem gets its own table back, byte exact.
-  await session.createSocketGroup({ gems: [{ name: 'Lightning Arrow', statSet: 2 }] });
+  const otherArrow = createdIndex(await session.createSocketGroup({ gems: [{ name: 'Lightning Arrow', statSet: 2 }] }));
   const twoTables = await state(session, bridge);
-  await session.probe({ stats: STATS, variants: [{ mainSkill: { group: MAIN, statSet: 1 } }, { mainSkill: { group: 4, statSet: 1 } }] });
+  const both = await session.probe({ stats: STATS, variants: [{ mainSkill: { group: MAIN, statSet: 1 } }, { mainSkill: { group: otherArrow, statSet: 1 } }] });
+  assert(both.results.every((r) => !r.error), 'both Lightning Arrow stat set changes were evaluated');
   assertSameState('after the what-ifs on two same-content tables', await state(session, bridge), twoTables);
   await session.setMainSkill(MAIN, undefined, 1);
-  await session.setMainSkill(4, undefined, 1);
+  await session.setMainSkill(otherArrow, undefined, 1);
   await session.undoLastChange();
   await session.undoLastChange();
   assertSameState('undo both stat set changes', await state(session, bridge), twoTables);
-  await session.setMainSkill(4, undefined, 1);
-  assert((await group(session, MAIN)).gems[0].statSet === 2, 'group 2 keeps its stat set when group 4 changes');
+  await session.setMainSkill(otherArrow, undefined, 1);
+  assert((await group(session, MAIN)).gems[0].statSet === 2, 'the original Lightning Arrow keeps its stat set when the other changes');
   await session.undoLastChange();
   await session.undoLastChange();
   assertSameState('undo the second Lightning Arrow', await state(session, bridge), base);
@@ -625,6 +647,8 @@ async function test9Mcp(): Promise<void> {
     }
     await call('load_build', { source: fixtureXml });
     const listed = await call('list_skill_groups');
+    const attack = listed.groups.find((g: { source?: string }) => g.source === 'Default Attack');
+    assert(attack?.activeGems[0].name === 'Bow Shot', 'list_skill_groups identifies the granted attack');
     const la = listed.groups[MAIN - 1].activeGems[0];
     assert(la.statSet === 2 && la.statSets?.[1] === 'Beam', `list_skill_groups: ${JSON.stringify(la)}`);
     assert(listed.groups[MAIN - 1].supportGems[0].family === 'Pierce', 'support family over MCP');

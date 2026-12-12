@@ -26,6 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUFF_KEY_MAPS, BuildSession, SCENARIO_NAMES } from '../src/build-session.js';
+import { compareStatKeys } from '../src/compare-builds.js';
 import type { Game } from '../src/game.js';
 import { LuaBridge } from '../src/lua-bridge.js';
 import { resolvePaths } from '../src/paths.js';
@@ -251,7 +252,8 @@ async function test4Categories(bridge: LuaBridge): Promise<void> {
   log('Test 4: get_stats categories on PoE2');
   const session = new BuildSession(bridge);
   await session.loadBuild(fixtureXml);
-  const all = [...new Set(Object.values(POE2_STAT_CATEGORIES).flat())];
+  const comparison = compareStatKeys('poe2');
+  const all = [...new Set([...Object.values(POE2_STAT_CATEGORIES).flat(), ...comparison])];
   const { base } = await session.probe({ stats: all, variants: [] });
   const source = sourceOutputKeys();
   assert(source, 'PoB-PoE2 Modules found (POB2_SOURCE_PATH or POB2_PATH)');
@@ -264,6 +266,10 @@ async function test4Categories(bridge: LuaBridge): Promise<void> {
     assert(typeof base[k] === 'number', `${k} reported: ${base[k]}`);
   }
   assert(POE2_STAT_CATEGORIES.resources === RESOURCE_STATS && RESOURCE_STATS.includes('Spirit'), 'resources');
+  const defaults = await session.getStats();
+  for (const key of ['LifeLeechRateTotal', 'ManaLeechRateTotal', 'EnergyShieldLeechRateTotal']) {
+    assert(POE2_STAT_CATEGORIES.sustain.includes(key) && comparison.includes(key) && defaults[key] === 0, `${key} in sustain, comparisons and diffs`);
+  }
   log(`  ok (${all.length} keys, ${all.filter((k) => typeof base[k] === 'number').length} reported for the fixture)`);
 }
 
@@ -318,6 +324,17 @@ async function test5Mcp(): Promise<void> {
     const stats = await call('get_stats', { categories: ['defense', 'resources'] });
     assert(stats.resources.Spirit === 100 && stats.resources.SpiritUnreserved === 70 && stats.defense.StunThreshold > 0, `get_stats: ${JSON.stringify(stats)}`);
     assert(stats.defense.SpellSuppressionChance === undefined && stats.defense.MissingFireResist === 125, 'PoE2 defense keys');
+    // Lightning Arrow's projectile deals physical damage. Its beam cannot leech from physical hits.
+    await call('set_main_skill', { group: 2, statSet: 'Projectile' });
+    const changed = await call('set_config', { options: { customMods: [
+      'Leech 5% of Physical Attack Damage as Life', 'Leech 2% of Physical Attack Damage as Mana', 'Gain 5 Life per Enemy Hit with Attacks',
+    ].join('\n') } });
+    const { sustain } = await call('get_stats', { categories: ['sustain'] });
+    assert(sustain.LifeLeechRateTotal > 0 && sustain.ManaLeechRateTotal > 0 && sustain.LifeLeechGainRate > sustain.LifeLeechRateTotal,
+      `leech and gain on hit are distinct: ${JSON.stringify(sustain)}`);
+    for (const key of ['LifeLeechRateTotal', 'ManaLeechRateTotal']) {
+      assert(changed.diff.sustain[key]?.delta === sustain[key], `set_config reports the change from zero for ${key}`);
+    }
   } finally {
     await client.close();
     rmSync(configDir, { recursive: true, force: true });

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build ascendClassName="Assassin" characterLevelAutoMode="false" className="Shadow" level="45" mainSocketGroup="1" targetVersion="0_1" viewMode="TREE">
+		<TimelessData socketFilterDistance="0"/>
+	</Build>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default"/>
+	</Config>
+	<Items activeItemSet="1">
+		<ItemSet id="1" title="Default" weaponSet="1"/>
+		<TradeSearchWeights/>
+	</Items>
+	<Tree activeSpec="1">
+		<Spec ascendClassId="1" ascendancyInternalId="Shadow1" classId="4" classInternalId="4" masteryEffects="" nodes="5162,44683" treeVersion="1_0"/>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1">
+			<Skill enabled="true" includeInFullDPS="true" label="Spark" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="false" set3="false">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gems/SkillGemSpark" level="1" nameSpec="Spark" quality="0" skillId="SparkPlayer" variantId="Spark"/>
+			</Skill>
+		</SkillSet>
+	</Skills>
+</PathOfBuilding2>
