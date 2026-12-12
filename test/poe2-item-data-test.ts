@@ -79,9 +79,28 @@ async function testItemData(bridge: LuaBridge): Promise<void> {
   log('Test 1: search_items');
   const tabula = await search({ query: 'Tabula Rasa', kind: 'unique' });
   assert(tabula.results[0]?.name === 'Tabula Rasa' && tabula.results[0].slot === 'Body Armour', `Tabula Rasa: ${JSON.stringify(tabula.results[0])}`);
+  const garment = await text({ unique: tabula.results[0].name });
+  assert(tabula.results[0].base === 'Garment' && garment.base === 'Garment' && garment.jewelSockets === 6, 'unique base and jewel sockets');
   const buckler = await search({ query: 'Leather Buckler', kind: 'base', slot: 'Weapon 2' });
   assert(buckler.results[0]?.name === 'Leather Buckler' && buckler.results[0].slot === 'Weapon 2' && buckler.results[0].runeSockets > 0,
     `Leather Buckler: ${JSON.stringify(buckler.results[0])}`);
+  const name = buckler.results[0].name;
+  const plain = await text({ base: name.toLowerCase() });
+  const rollable = await mods({ base: name, query: 'life' });
+  assert(rollable.base === name && rollable.total > 0, 'display name finds buckler affixes');
+  const crafted = await build({ base: name, mods: [rollable.mods[0].id] });
+  assert(plain.base === name && crafted.base === name && crafted.affixes[0].id === rollable.mods[0].id &&
+    !JSON.stringify([buckler, plain, rollable, crafted, garment]).includes('Metadata/Items/'), 'display names through lookup, text and crafting');
+  const byId = await search({ query: 'Metadata/Items/', kind: 'base' });
+  assert(byId.total === 0, 'internal metadata paths are not searchable names');
+  // PoB can have two visible bases named Ornate Buckler. Its default
+  // must be the same in the search, in the item text and after parsing.
+  const ornate = await search({ query: 'Ornate Buckler', kind: 'base' });
+  const matches = ornate.results.filter((r: Row) => r.name === 'Ornate Buckler');
+  const shield = await text({ base: 'Ornate Buckler' });
+  assert(matches.length === 1 && shield.base === matches[0].name && shield.levelReq === matches[0].levelReq &&
+    !shield.text.includes('Metadata/Items/'), 'one round-trippable default for a shared base name');
+  await expectUserError('similar bases', () => text({ base: 'leather buck' }), /did you mean: Leather Buckler/);
   const mana = await search({ slot: 'Flask 2', kind: 'base', limit: 100 });
   assert(mana.total > 0 && mana.results.every((r: Row) => r.type === 'Flask' && r.subType === 'Mana' && r.slot === 'Flask 2'), 'Flask 2: mana flasks');
   const life = await search({ slot: 'Flask 1', kind: 'base', limit: 100 });
@@ -159,6 +178,7 @@ async function testItemData(bridge: LuaBridge): Promise<void> {
     ['a rare charm', { base: 'Stone Charm', rarity: 'rare' }, /cannot be rare/],
     ['a magic limb', { base: 'Guarding Arm', rarity: 'magic' }, /always normal/],
     ['a header implicit', { base: 'Rusted Greathelm', implicits: ['Charm Slots: 3'] }, /item header "Charm Slots"/],
+    ['a base id override', { base: 'Rusted Greathelm', implicits: ['Base Type Id: other'] }, /item header "Base Type Id"/],
     ['a flag name', { base: 'Rusted Greathelm', name: 'Sanctified' }, /flag line/],
     ['a flag implicit', { base: 'Rusted Greathelm', implicits: ['Twice Corrupted'] }, /flag line/],
     ['an augment type override', { base: 'Rusted Greathelm', implicits: ['This item gains bonuses from Socketed Items as though it was a Body Armour'] },

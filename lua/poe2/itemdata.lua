@@ -31,6 +31,15 @@ return function(ctx)
 
 	local function given(v) return v ~= nil and v ~= jsonNull end
 
+	-- Newer PoB keys itemBases by metadata ID. Its name index is sorted
+	-- visible first, then by level and ID: list[1] is getItemBase's default.
+	-- Keep one searchable, craftable result per name, without editing PoB.
+	if data.itemBasesByName then
+		local byName = { }
+		for name, list in pairs(data.itemBasesByName) do byName[name] = list[1] end
+		function itemData.bases() return byName end
+	end
+
 	-- A base PoB gives rune sockets (makeItem's check).
 	local function runeSocketed(base)
 		local tags = base.tags or { }
@@ -198,7 +207,8 @@ return function(ctx)
 	-- Item text checks
 	-- ------------------------------------------------------------------
 
-	for _, name in ipairs({ "Charm Slots", "Spirit", "Rune", "Critical Hit Chance", "Critical Hit Range", "Reload Time", "Requires",
+	for _, name in ipairs({ "Base Type Id", "Base Variant", "Selected Base Variant", "Charm Slots", "Spirit", "Rune",
+		"Critical Hit Chance", "Critical Hit Range", "Reload Time", "Requires",
 		"Cold Damage", "Fire Damage", "Lightning Damage" }) do
 		itemData.HEADER_SPECS[name] = true
 	end
@@ -247,7 +257,17 @@ return function(ctx)
 	local textResult = itemData.textResult
 	function itemData.textResult(item, expect)
 		local result = textResult(item, expect)
-		local ok, check = pcall(construct, "Item", result.text)
+		-- PoB writes an internal ID for bases sharing a name. Omit that
+		-- header only when the display text re-creates the exact same item.
+		local plain, removed = result.text:gsub("\nBase Type Id: Metadata/[^\n]+", "")
+		local ok, check = pcall(construct, "Item", plain)
+		if removed > 0 then
+			if ok and check and check.base and check:BuildRaw() == result.text then
+				result.text = plain
+			else
+				ok, check = pcall(construct, "Item", result.text)
+			end
+		end
 		if not (ok and check and check.base) then return result end
 		if (check.itemSocketCount or 0) > 0 then
 			result.sockets = check.itemSocketCount
@@ -281,7 +301,14 @@ return function(ctx)
 	local slotFilter = itemData.slotFilter
 	function itemData.slotFilter(slot)
 		if not given(slot) then return nil end
-		local s = itemData.lower(slot):gsub(" swap$", "")
+		local s = itemData.lower(slot)
+		local third = s:match("^weapon ([12]) set 3$")
+		if third then
+			ctx.slotChecks.usableSlot("Weapon " .. third .. " Set 3", true)
+			s = "weapon " .. third
+		else
+			s = s:gsub(" swap$", "")
+		end
 		if s == "flask 1" then return function(b) return b.type == "Flask" and b.subType == "Life" end end
 		if s == "flask 2" then return function(b) return b.type == "Flask" and b.subType == "Mana" end end
 		if s:match("^charm %d+$") then return function(b) return b.type == "Charm" end end
@@ -293,7 +320,7 @@ return function(ctx)
 				return b.type == "Shield" or b.type == "Quiver" or b.type == "Focus" or (b.weapon ~= nil and info ~= nil and info.oneHand == true)
 			end
 		end
-		return slotFilter(slot)
+		return slotFilter(third and s or slot)
 	end
 
 	local describeBase = itemData.describeBase

@@ -26,11 +26,11 @@
 --     is a minimum of rune sockets (equipment_filters.rune_sockets). No
 --     influences, links, scourge, eldritch or talisman options; options.account
 --     is never set (FinishQuery would index a missing trade_filters table).
---   - Its callback gets the query as a JSON string, with an empty "and" group.
+--   - Its callback gets a query table or, on older engines, wrapped JSON.
 --   - Special uniques: Megalomaniac (its "Allocates X" notables weighed as
 --     passive nodes), Heart of the Well and Against the Darkness (their mod
 --     lists), all on a passive-tree jewel socket.
---   - MAX_FILTERS (35) is an upvalue of FinishQuery.
+--   - FinishQuery has either a complexity budget or a MAX_FILTERS upvalue.
 --   - The charm limit (lua/poe2/items.lua): every weight is a what-if, so a
 --     search on a build over the limit is refused, as is one that would
 --     evaluate an inactive charm slot active past the limit.
@@ -116,9 +116,10 @@ return function(ctx)
 	-- The blank flask an empty flask slot's search tries mods on (PoB would
 	-- try them on a Diamond): the named base, else the highest-level one.
 	local function standIn(info)
-		if data.itemBases[info.standIn] then return info.standIn end
+		local bases = ctx.itemData.bases()
+		if bases[info.standIn] then return info.standIn end
 		local best, bestLevel = nil, -1
-		for name, base in pairs(data.itemBases) do
+		for name, base in pairs(bases) do
 			local level = base.req and base.req.level or 0
 			if base.type == "Flask" and base.subType == info.subType and not base.hidden
 				and (level > bestLevel or (level == bestLevel and name < best)) then
@@ -363,13 +364,14 @@ return function(ctx)
 		if tester and gen.calcContext and gen.calcContext.testItem == tester then tester.implicitModLines = { } end
 	end
 
-	-- The JSON string PoB hands the callback, without its empty "and" group
+	-- Wrap a bare query or retain the older JSON envelope, without empty groups
 	-- (and with `filters` an object, also when PoB leaves it empty).
-	function tradeCompat.normaliseQuery(json, _influenceIds)
-		if type(json) ~= "string" then return json end
-		local decoded = dkjson.decode(json)
+	function tradeCompat.normaliseQuery(value, _influenceIds)
+		local decoded
+		if type(value) == "table" then decoded = { query = value }
+		elseif type(value) == "string" then decoded = dkjson.decode(value) end
 		local query = type(decoded) == "table" and decoded.query
-		if type(query) ~= "table" then return json end
+		if type(query) ~= "table" then return nil end
 		local kept = { }
 		for i, group in ipairs(query.stats or { }) do
 			if i == 1 or #(group.filters or { }) > 0 then kept[#kept + 1] = group end
@@ -383,7 +385,8 @@ return function(ctx)
 
 	function tradeCompat.maxFilters(gen)
 		local _, value = findUpvalue(gen.FinishQuery, "MAX_FILTERS")
-		return type(value) == "number" and value or nil
+		-- Keep the PoE2 filter budget after lifting the newer complexity cap.
+		return type(value) == "number" and value or 35
 	end
 
 	-- ------------------------------------------------------------------

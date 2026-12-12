@@ -81,7 +81,17 @@ async function expectUserError(label: string, fn: () => Promise<unknown> | unkno
   throw new Error(`${label}: expected a UserError`);
 }
 
-type Query = { query: { filters: Record<string, any>; stats: { type: string; filters: { id: string }[] }[]; type?: string; name?: string } };
+type Query = {
+  engine: string;
+  sort: Record<string, string>;
+  query: {
+    status: { option: string };
+    filters: Record<string, any>;
+    stats: { type: string; filters: { id: string; value?: { weight?: number; min?: number } }[] }[];
+    type?: string;
+    name?: string;
+  };
+};
 
 /** The query of a trade2 link. */
 function decodeUrl(url: string): Query {
@@ -125,6 +135,10 @@ async function test1Gear(bridge: LuaBridge): Promise<void> {
   const bow = await unchanged('bow', () => search({ slot: 'Weapon 1', league: 'Standard' }));
   assert(bow.realm === 'poe2' && bow.itemCategory === 'Bow', `bow: ${bow.realm} ${bow.itemCategory}`);
   const q = decodeUrl(bow.url);
+  assert(q.engine === 'new' && q.sort['statgroup.0'] === 'desc' && q.query.status.option === 'available', 'weighted trade query envelope and status');
+  assert(Array.isArray(q.query.stats) && Array.isArray(q.query.stats[0].filters) && q.query.stats[0].filters.length === bow.filters.length &&
+    q.query.stats[0].filters.every((f, i) => f.id === bow.filters[i].tradeId && f.value?.weight === bow.filters[i].weight),
+    'the link contains the reported weighted filters');
   assert(q.query.filters.type_filters.filters.category.option === 'weapon.bow', 'weapon.bow category');
   assert(q.query.stats.length === 1 && q.query.stats[0].type === 'weight', `no empty "and" group: ${JSON.stringify(q.query.stats.map((g) => g.type))}`);
   assert(bow.filterBudget === 33, `budget 35 - 2: ${bow.filterBudget}`);
@@ -147,7 +161,8 @@ async function test1Gear(bridge: LuaBridge): Promise<void> {
   const rgq = decodeUrl(ring.url);
   assert(rgq.query.filters.type_filters.filters.category.option === 'accessory.ring', 'ring category');
   assert(ring.filters.some((f: any) => f.tradeId === FIRE_RES && f.weight === 3 && f.mappedFrom === undefined), 'fire res adjusted on its own id');
-  assert(rgq.query.stats[1]?.type === 'and' && rgq.query.stats[1].filters[0].id === FIRE_RES, 'required fire res');
+  assert(rgq.query.stats.length === 2 && rgq.query.stats[1]?.type === 'and' && rgq.query.stats[1].filters[0].id === FIRE_RES &&
+    rgq.query.stats[1].filters[0].value?.min === 10, 'required fire res minimum, no empty groups');
   assert(rgq.query.filters.trade_filters.filters.price.option === 'divine', 'price in divine');
   assert(!ring.filters.some((f: any) => f.tradeId.startsWith('pseudo.')), 'no pseudo filters');
   const exalt = await search({ slot: 'Ring 1', league: 'Standard', maxPrice: { amount: 5 } });
@@ -200,6 +215,8 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
   const charm = await unchanged('Charm 1', () => raw({ slot: 'Charm 1', league: 'Standard' }));
   assert(charm.itemCategory === 'Charm' && charm.baseType === 'Stone Charm' && charm.flaskType === 'charm', `Charm 1: ${JSON.stringify(charm).slice(0, 300)}`);
   const cq = JSON.parse(charm.queryJson) as Query;
+  assert(cq.query.stats.length === 1 && cq.query.stats[0].type === 'weight' && Array.isArray(cq.query.stats[0].filters) &&
+    cq.query.stats[0].filters.length === 0, 'an empty weight group keeps its array of filters');
   assert(cq.query.type === 'Stone Charm' && cq.query.filters.type_filters.filters.category === undefined, 'filtered by base type, no category');
   const charmMods = await session.searchTradeMods('Charm 1', 'guard', 100);
   assert(charmMods.itemCategory === 'Charm' && charmMods.total > 0, 'charm mods');

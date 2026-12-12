@@ -28,7 +28,7 @@ export interface TradeQueryRaw {
   unique?: (typeof UNIQUES)[number];
   /** The slot the search ran against (null: a Megalomaniac search on a build without a usable socket). */
   slot?: string | null;
-  /** PoE2: the generator's own filter limit (its MAX_FILTERS, 35); absent on PoE1 (the server's 36). */
+  /** PoE2: the generator's MAX_FILTERS or the same 35-filter limit on complexity-based engines. Absent on PoE1. */
   maxFilters?: number;
   /** PoE2: notes on how the search was built (e.g. charm slot mods left out). */
   notes?: string[] | Record<string, never>;
@@ -101,7 +101,7 @@ export const UNIQUES = ["Watcher's Eye", 'Megalomaniac', 'Pearl of Tsoatha', 'He
 export const POE1_UNIQUES: readonly string[] = ["Watcher's Eye", 'Megalomaniac', 'Pearl of Tsoatha'];
 export const POE2_UNIQUES: readonly string[] = ['Megalomaniac', 'Heart of the Well', 'Against the Darkness'];
 /** PoE2: the slots PoB-PoE2's trade popup offers rune weights on (includeRunes) and the slots it offers no socket filter on. */
-export const RUNE_SLOT_RE = /^(Weapon [12]( Swap)?|Helmet|Body Armour|Gloves|Boots)$/;
+export const RUNE_SLOT_RE = /^(Weapon [12](?: Swap| Set 3)?|Helmet|Body Armour|Gloves|Boots)$/;
 export const POE2_NO_SOCKETS_RE = /Flask|Belt|Ring|Amulet|Charm/;
 /** PoE2 gear jewel sockets ("Body Armour Jewel Socket 1") and passive-tree sockets. */
 export const POE2_JEWEL_SLOT_RE = /^Jewel \d+$|Jewel Socket \d+$/;
