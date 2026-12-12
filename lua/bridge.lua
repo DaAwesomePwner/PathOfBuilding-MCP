@@ -7118,6 +7118,9 @@ do
 		return t
 	end
 
+	-- Base data keyed by the names used in item text (PoE2 can key it by ID).
+	function itemData.bases() return data.itemBases end
+
 	-- `slot` as list_valid_slots names it ("Ring 1", "Weapon 2 Swap") or an item
 	-- type ("Body Armour", "Two Handed Sword", "Flask", "Jewel: Abyss").
 	function itemData.slotFilter(slot)
@@ -7138,7 +7141,7 @@ do
 			if base.subType and (base.subType:lower() == key or (t .. ": " .. base.subType:lower()) == key) then return true end
 			return false
 		end
-		for _, base in pairs(data.itemBases) do
+		for _, base in pairs(itemData.bases()) do
 			if matches(base) then return matches end
 		end
 		userError("No item base fits slot or item type \"" .. itemData.trim(slot) .. "\" (use a slot name such as \"Body Armour\", \"Ring 1\", \"Weapon 1\" or an item type such as \"Two Handed Sword\")")
@@ -7239,7 +7242,7 @@ do
 			end
 		end
 		if kind ~= "unique" then
-			for name, base in pairs(data.itemBases) do
+			for name, base in pairs(itemData.bases()) do
 				if not base.hidden and (not slotOk or slotOk(base)) then
 					local rank = itemData.rank(needle, name, { base.type, base.subType })
 					if rank and (not modNeedle or tostring(base.implicit or ""):lower():find(modNeedle, 1, true)) then
@@ -7289,10 +7292,11 @@ do
 	-- A base by exact name, then case-insensitively.
 	function itemData.findBase(name)
 		local wanted = itemData.trim(name)
-		if data.itemBases[wanted] then return wanted, data.itemBases[wanted] end
+		local bases = itemData.bases()
+		if bases[wanted] then return wanted, bases[wanted] end
 		local low = wanted:lower()
 		local similar = { }
-		for baseName, base in pairs(data.itemBases) do
+		for baseName, base in pairs(bases) do
 			if baseName:lower() == low then return baseName, base end
 			if not base.hidden and #low > 0 and baseName:lower():find(low, 1, true) then similar[#similar + 1] = baseName end
 		end

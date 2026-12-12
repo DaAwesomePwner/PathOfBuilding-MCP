@@ -36,6 +36,8 @@ import { BuildSession, EngineRestartedError } from '../src/build-session.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
 import type { ProbeVariant } from '../src/probe.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
+import { tradeQueryCommand } from '../src/trade-search-command.js';
+import { buildTradeSearch } from '../src/trade-search-response.js';
 import { UserError } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
 
@@ -247,12 +249,22 @@ async function test1Slots(bridge: LuaBridge): Promise<void> {
   await session.undoLastChange();
   assertSameState('undo the body swaps', await state(session, bridge), base);
   assert(!byName.has('Weapon 1 Set 3'), 'locked third weapon set is not offered');
-  await expectUserError('locked third set', () => session.swapItemWithDiff('Weapon 1 Set 3', RUNE_BOW), /unavailable|Unknown slot/);
-  await expectUserError('locked upgrade', () => session.suggestUpgrades('Weapon 1 Set 3', { modSlots: 0 }), /unavailable|Unknown slot/);
+  const numeric = /<ItemSet [^>]*weaponSet="/.test(base.xml);
+  const locked = numeric ? /weapon set 3 is unavailable on this build/ : /Unknown slot: Weapon 1 Set 3/;
+  await expectUserError('locked third set', () => session.swapItemWithDiff('Weapon 1 Set 3', RUNE_BOW), locked);
+  await expectUserError('locked upgrade', () => session.suggestUpgrades('Weapon 1 Set 3', { modSlots: 0 }), locked);
+  if (numeric) {
+    await expectUserError('locked trade', () => session.generateTradeQuery(runeQuery('Weapon 1 Set 3')), locked);
+    await expectUserError('locked mod list', () => session.searchTradeMods('Weapon 2 Set 3', '', 5), locked);
+    await expectUserError('locked bases', () => session.readItemData({ cmd: 'itemSearch', slot: 'Weapon 1 Set 3', kind: 'base' }), locked);
+  }
   assertSameState('locked weapon set', await state(session, bridge), base);
   await testWeaponSlots(session, bridge);
   log('  ok');
 }
+
+const runeArgs = (slot: string) => ({ slot, league: 'Standard', includeRunes: true, sockets: 2, tradeType: 'securable' as const });
+const runeQuery = (slot: string) => tradeQueryCommand(runeArgs(slot), 'poe2');
 
 async function testWeaponSlots(session: BuildSession, bridge: LuaBridge): Promise<void> {
   const { latestTreeVersion } = await session.getBuildInfo();
@@ -281,10 +293,24 @@ async function testWeaponSlots(session: BuildSession, bridge: LuaBridge): Promis
     assert(!active.note && active.candidates[0].diff.CombinedDPS?.delta > 0, `active ${slot} changes DPS`);
     await assertParity(session, bridge, base, slot, { items: [{ slot, itemText }] }, null);
     if (set === 3) {
+      const raw = await session.generateTradeQuery(runeQuery(slot));
+      const search = buildTradeSearch(runeArgs(slot), raw, 'poe2');
+      const { query } = JSON.parse(new URL(String(search.url)).searchParams.get('q')!);
+      assert(raw.slot === slot && raw.itemCategory === 'Bow' && query.status.option === 'securable' &&
+        query.filters.type_filters.filters.category.option === 'weapon.bow' && query.filters.equipment_filters.filters.rune_sockets.min === 2 &&
+        query.stats[0].filters.some((f: { id: string }) => f.id.startsWith('rune.')), 'active third-set bow search with rune weights');
+      const offhand = await session.readItemData<{ results: { name: string; slot: string }[] }>({
+        cmd: 'itemSearch', slot: 'Weapon 2 Set 3', kind: 'base', query: 'Leather Buckler',
+      });
+      // Runeforged and Runemastered bases also match the substring.
+      assert(offhand.results[0]?.name === 'Leather Buckler' && offhand.results.every((b) => b.slot === 'Weapon 2') &&
+        offhand.results.filter((b) => b.name === 'Leather Buckler').length === 1, 'third-set off-hand bases');
+      assertSameState('third-set searches', await state(session, bridge), base);
       // A main group restricted to set 1 overrides the item tab's selection.
       await session.loadBuild((await session.exportXML()).replace(/(<Skill [^>]*label="Main"[^>]*?)set3="true"/, '$1set3="false"'));
       const restricted = await session.compareItems(slot, [itemText]);
       assert(restricted.note?.includes('uses weapon set 1'), `main skill weapon set: ${restricted.note}`);
+      await expectUserError('inactive third set trade', () => session.generateTradeQuery(runeQuery(slot)), /uses weapon set 1/);
     }
   }
 }

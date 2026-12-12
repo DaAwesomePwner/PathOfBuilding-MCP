@@ -171,8 +171,10 @@ async function test2SuggestUpgrades(bridge: LuaBridge): Promise<void> {
     `targeted Belt = untargeted: ${JSON.stringify(targetedBelt)} vs ${JSON.stringify(belt)}`);
   // Suggested mods for the highest-priority gear slots, from PoB-PoE2's generator.
   const queried = rows.filter((s) => s.modsQueried);
-  assert(queried.length === 2 && queried.every((s) => s.kind === 'gear' && (s.suggestedMods?.length ?? 0) > 0), `queried: ${JSON.stringify(queried.map((s) => s.slot))}`);
-  assert(queried.every((s) => s.suggestedMods!.every((m) => m.weight > 0 && typeof m.mod === 'string')), 'mods with weights');
+  assert(queried.length === 2 && queried.every((s) => s.kind === 'gear' && !s.modsError && (s.suggestedMods?.length ?? 0) > 0),
+    `queried: ${JSON.stringify(queried.map((s) => [s.slot, s.modsError]))}`);
+  assert(queried.every((s) => s.suggestedMods!.every((m) => Number.isFinite(m.weight) && m.weight > 0 && typeof m.mod === 'string' &&
+    m.mod.length > 0 && !m.mod.includes('Metadata/Items/'))), 'mods with names and positive weights');
 
   // A charm slot asked for runs the search; its mods weigh nothing on this build.
   const target = await unchanged('Charm 1 target', session, bridge, () => session.suggestUpgrades('Charm 1'));
