@@ -179,7 +179,7 @@ function gameCompat.snapshotItem(_item, _row) end
 function gameCompat.snapshotGem(_gem, _row) end
 -- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
 -- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
-function gameCompat.gapGearSockets(_useSecond) return nil end
+function gameCompat.gapGearSockets(_weaponSet) return nil end
 
 -- The name of an XML document's root element (after the declaration,
 -- comments and a doctype), matched exactly; nil when there is none.
@@ -1155,12 +1155,26 @@ function slotChecks.hiddenReason(slot)
 		gate.what, gate.tree, (tostring(treeVersion):gsub("_", ".")))
 end
 
+-- PoB-PoE2 creates all three pairs of slots even before the third set is unlocked.
+function slotChecks.weaponSetCount()
+	local tab = build.itemsTab
+	return tab.GetWeaponSetCount and tab:GetWeaponSetCount() or 2
+end
+
+function slotChecks.unavailableWeaponSet(slot)
+	local set = slot.weaponSet or (slot.parentSlot and slot.parentSlot.weaponSet)
+	return set and set > 2 and set > slotChecks.weaponSetCount()
+end
+
 -- The slot named `slotName`. Unknown slots are refused; with `equipping`,
 -- so is a slot PoB hides (removing an item from one is always allowed).
 function slotChecks.usableSlot(slotName, equipping)
 	local slot = build.itemsTab.slots[slotName]
 	if not slot then
 		userError("Unknown slot: " .. tostring(slotName))
+	end
+	if equipping and slotChecks.unavailableWeaponSet(slot) then
+		userError("Cannot equip an item in " .. slotName .. ": weapon set 3 is unavailable on this build")
 	end
 	local reason = equipping and slotChecks.hiddenReason(slot)
 	if reason then
@@ -1252,8 +1266,8 @@ function slotChecks.refusalReason(tab, item, slotName)
 		end
 		return "the item in " .. parent.slotName .. " does not take this jewel"
 	end
-	if slotName == "Weapon 2" or slotName == "Weapon 2 Swap" then
-		local mainSlot = slotName == "Weapon 2" and "Weapon 1" or "Weapon 1 Swap"
+	if slot and not slot.parentSlot and slotName:match("^Weapon 2") then
+		local mainSlot = slotName:gsub("^Weapon 2", "Weapon 1")
 		local entry = tab.activeItemSet[mainSlot]
 		local mainItem = entry and tab.items[entry.selItemId or 0]
 		if mainItem then
@@ -1353,19 +1367,29 @@ function slotChecks.inactiveFlaskText(slotName, remedy)
 		.. "and charges-related stats stay off) and the comparison would show next to no difference. %s", slotName, remedy)
 end
 
--- The weapon set (1 or 2) of a weapon slot, or of an abyssal socket on one,
+-- CalcSetup may resolve a different set for a main skill restricted to one.
+-- Older PoB and PoE1 select the second set with a boolean.
+function slotChecks.activeWeaponSet()
+	local itemSet = build.itemsTab.activeItemSet
+	if itemSet and itemSet.weaponSet then
+		local env = build.calcsTab and build.calcsTab.mainEnv
+		return env and env.weaponSet or itemSet.weaponSet
+	end
+	return itemSet and itemSet.useSecondWeaponSet and 2 or 1
+end
+
+-- The weapon set of a weapon slot, or of a socket on one,
 -- when the build does not use that set, else nil. PoB's CalcSetup skips
 -- such a slot: an item there counts for nothing.
 function slotChecks.inactiveWeaponSet(slot)
 	local set = slot.weaponSet or (slot.parentSlot and slot.parentSlot.weaponSet)
-	local itemSet = build.itemsTab.activeItemSet
-	if set and set ~= ((itemSet and itemSet.useSecondWeaponSet) and 2 or 1) then return set end
+	if set and set ~= slotChecks.activeWeaponSet() then return set end
 	return nil
 end
 
 function slotChecks.inactiveWeaponSetText(slotName, set)
 	return string.format("%s belongs to weapon set %d, which the build does not use (it uses weapon set %d), so Path of "
-		.. "Building ignores an item there", slotName, set, set == 1 and 2 or 1)
+		.. "Building ignores an item there", slotName, set, slotChecks.activeWeaponSet())
 end
 
 -- Flask slots in trade searches. PoB's TradeHelpers maps every flask slot to
@@ -1884,8 +1908,19 @@ local function functionArity(fn)
 	return nil
 end
 
+-- CountAllocNodes returns the raw total, then (after sockets) one count
+-- per weapon set. Build charges the main pool only for the largest set.
+function gameCompat.pointCounts(spec)
+	if not (spec and spec.CountAllocNodes) then return 0, 0, 0 end
+	local used, asc, secondary, _, first, second, third = spec:CountAllocNodes()
+	if type(build.maxWeaponSets) == "number" and first and second then
+		used = used - first - second - (third or 0) + math.max(first, second, third or 0)
+	end
+	return used, asc, secondary, first, second, third
+end
+
 -- PoB-PoE2 weapon-set passives: each spec node has an `allocMode` (0 the
--- main tree, 1 / 2 weapon set 1 / 2); PoB has none (nil). Item-granted
+-- main tree, positive for a weapon set); PoB has none (nil). Item-granted
 -- passives (`isGrantedPassive` + `isFreeAllocate`, PoB-PoE2) are allocated by
 -- every full recalculation from the items, and PoB-PoE2's save leaves them
 -- out, so tree states leave them out too.
@@ -2267,7 +2302,7 @@ local function convertTreeToLatest()
 	local state = captureSpecState(oldSpec)
 	local oldNodes = { }
 	for id, node in pairs(oldSpec.allocNodes) do oldNodes[id] = node end
-	local oldPoints = oldSpec.CountAllocNodes and oldSpec:CountAllocNodes() or nil
+	local oldPoints = oldSpec.CountAllocNodes and gameCompat.pointCounts(oldSpec) or nil
 
 	local overrideNames = { }
 	for nodeId, node in pairs(state.hashOverrides) do overrideNames[nodeId] = node.dn end
@@ -2310,7 +2345,7 @@ local function convertTreeToLatest()
 	local changedShown, changedOmitted = cappedList(changed)
 	local masteryShown, masteryOmitted = cappedList(droppedMasteries)
 	local tattooShown, tattooOmitted = cappedList(droppedOverrides)
-	local newPoints = newSpec.CountAllocNodes and newSpec:CountAllocNodes() or nil
+	local newPoints = newSpec.CountAllocNodes and gameCompat.pointCounts(newSpec) or nil
 	local result = {
 		converted = true,
 		fromVersion = fromVersion,
@@ -3845,11 +3880,7 @@ local function isTreeConnected()
 end
 
 local function getPassiveTreeSummary()
-	local pointsUsed, ascUsed, secondaryAscUsed, weaponSet1Used, weaponSet2Used = 0, 0, 0, nil, nil
-	if build and build.spec and build.spec.CountAllocNodes then
-		local _sockets
-		pointsUsed, ascUsed, secondaryAscUsed, _sockets, weaponSet1Used, weaponSet2Used = build.spec:CountAllocNodes()
-	end
+	local pointsUsed, ascUsed, secondaryAscUsed, weaponSet1Used, weaponSet2Used, weaponSet3Used = gameCompat.pointCounts(build.spec)
 	pumpAndRead()
 	local extra = (build.calcsTab and build.calcsTab.mainOutput and build.calcsTab.mainOutput.ExtraPoints) or 0
 	local maxNormal = 99 + 23 + extra
@@ -3857,15 +3888,16 @@ local function getPassiveTreeSummary()
 	-- PoB-PoE2 (Build:EstimatePlayerProgress): 99 points plus the quest points
 	-- (build.maxWeaponSets) plus extra ones; each weapon set has the quest
 	-- points (plus PassivePointsToWeaponSetPoints) of its own, and the points
-	-- both sets spend on the same count come from the main pool once.
+	-- shared between sets come from the main pool once.
 	local weaponSets = nil
 	if type(build.maxWeaponSets) == "number" and type(weaponSet1Used) == "number" and type(weaponSet2Used) == "number" then
 		maxNormal = 99 + build.maxWeaponSets + extra
-		pointsUsed = pointsUsed - math.min(weaponSet1Used, weaponSet2Used)
 		local mainOutput = build.calcsTab and build.calcsTab.mainOutput or { }
 		weaponSets = {
 			set1Points = weaponSet1Used,
 			set2Points = weaponSet2Used,
+			-- As in Build, show a locked set too when it still holds allocations.
+			set3Points = weaponSet3Used and (weaponSet3Used > 0 or slotChecks.weaponSetCount() >= 3) and weaponSet3Used or nil,
 			maxPoints = build.maxWeaponSets + (mainOutput.PassivePointsToWeaponSetPoints or 0),
 		}
 	end
@@ -3916,7 +3948,7 @@ local function getValidSlots()
 	-- `parentSlot`); passive-tree jewel sockets say whether they are allocated.
 	for _, slot in ipairs(build.itemsTab.orderedSlots) do
 		local index, count, parent = slotChecks.abyssalSocket(slot)
-		if slot.slotName and not slotChecks.hiddenReason(slot) and not (parent and index > count) then
+		if slot.slotName and not slotChecks.unavailableWeaponSet(slot) and not slotChecks.hiddenReason(slot) and not (parent and index > count) then
 			local itemId = slot.selItemId or 0
 			local item = (itemId ~= 0) and build.itemsTab.items[itemId] or nil
 			local allocated, clusterParent, active = nil, nil, nil
@@ -4876,7 +4908,9 @@ function buildEdit.createSocketGroup(cmd)
 			gems[i].statSet = { [effect.id] = index }
 		end
 	end
-	if cmd.slot ~= nil and not buildEdit.GROUP_SLOTS[cmd.slot] then
+	if cmd.slot == "Weapon 1 Set 3" or cmd.slot == "Weapon 2 Set 3" then
+		slotChecks.usableSlot(cmd.slot, true)
+	elseif cmd.slot ~= nil and not buildEdit.GROUP_SLOTS[cmd.slot] then
 		userError("slot must be one of the slots a socket group can be socketed in (Weapon 1, Weapon 2, Helmet, Body Armour, Gloves, Boots, Amulet, Ring 1-3, Belt, or a weapon swap slot), got " .. tostring(cmd.slot))
 	end
 	if cmd.label ~= nil and type(cmd.label) ~= "string" then userError("label must be a string") end
@@ -6245,7 +6279,7 @@ local DISPATCH = {
 			end
 			for _, slot in ipairs(tab and tab.orderedSlots or { }) do
 				local name = slot.slotName
-				if name and not slotChecks.inactiveWeaponSet(slot) and not slotChecks.hiddenReason(slot) then
+				if name and not slotChecks.unavailableWeaponSet(slot) and not slotChecks.inactiveWeaponSet(slot) and not slotChecks.hiddenReason(slot) then
 					local item = tab.items[slot.selItemId or 0]
 					local index, count, parent = slotChecks.abyssalSocket(slot)
 					local row = nil
@@ -6824,12 +6858,11 @@ do
 		handler = function(cmd)
 			local stats = probe.probe({ stats = cmd.stats or statKeys }).base
 			local spec = build.spec
-			local points, ascPoints = 0, 0
-			if spec and spec.CountAllocNodes then points, ascPoints = spec:CountAllocNodes() end
+			local points, ascPoints = gameCompat.pointCounts(spec)
 			local nodes = { }
 			for id, node in pairs(spec and spec.allocNodes or { }) do
 				local effectId = node.type == "Mastery" and spec.masterySelections and spec.masterySelections[id] or nil
-				-- PoE2: the weapon set a node is in (1 / 2; absent on the main
+				-- PoE2: the weapon set a node is in (1 / 2 / 3; absent on the main
 				-- tree), an attribute node's chosen attribute, and passives an
 				-- item grants (PoB allocates them from the items). Never set on PoE1.
 				local mode = gameCompat.allocModeOf(spec, id, node)
@@ -6905,7 +6938,7 @@ do
 				gameCompat.snapshotItem(item, row)
 				items[#items + 1] = row
 			end
-			local useSecond = tab and tab.activeItemSet and tab.activeItemSet.useSecondWeaponSet
+			local activeSet = slotChecks.activeWeaponSet()
 			for _, slot in ipairs(tab and tab.orderedSlots or { }) do
 				-- Passive-tree socket slots ("Jewel <nodeId>") keep their item
 				-- after the socket is deallocated: they are listed from
@@ -6914,7 +6947,7 @@ do
 					local inactive = nil
 					-- The weapon set not in use, and an abyss jewel in a socket
 					-- its parent item does not have: PoB's CalcSetup skips both.
-					if slot.weaponSet and slot.weaponSet ~= (useSecond and 2 or 1) then inactive = true end
+					if slotChecks.inactiveWeaponSet(slot) or slotChecks.unavailableWeaponSet(slot) then inactive = true end
 					if slot.parentSlot then
 						local parentId = slot.parentSlot.selItemId or 0
 						local parent = parentId ~= 0 and tab.items[parentId] or nil
@@ -6926,7 +6959,7 @@ do
 					if slotChecks.isFlaskSlot(slot) then flaskActive = slot.active == true end
 					addItem(slot.slotName, slot.selItemId, {
 						hidden = slotChecks.hiddenGate(slot) and true or nil,
-						swap = slot.weaponSet == 2 or nil,
+						swap = slot.weaponSet and slot.weaponSet > 1 or nil,
 						inactive = inactive,
 						flaskActive = flaskActive,
 					})
@@ -6971,6 +7004,7 @@ do
 				info = getBuildInfo(),
 				stats = stats,
 				tree = { points = points, ascendancyPoints = ascPoints, nodes = nodes },
+				weaponSet = GAME == "poe2" and activeSet or nil,
 				items = items,
 				groups = groups,
 				config = ConfigTables.fullInput(),
@@ -6981,7 +7015,7 @@ do
 			-- cluster size it takes: 0 small, 1 medium, 2 large and any) and
 			-- `charm` (charm-only).
 			if cmd.gapContext then
-				result.weaponSet = useSecond and 2 or 1
+				result.weaponSet = activeSet
 				local sockets = { }
 				for _, slot in ipairs(tab and tab.orderedSlots or { }) do
 					local id = slot.nodeId
@@ -6997,7 +7031,7 @@ do
 				end
 				table.sort(sockets, function(a, b) return a.id < b.id end)
 				result.sockets = sockets
-				result.gearSockets = gameCompat.gapGearSockets(useSecond)
+				result.gearSockets = gameCompat.gapGearSockets(activeSet)
 			end
 			return result
 		end,

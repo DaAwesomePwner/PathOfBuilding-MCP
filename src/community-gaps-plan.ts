@@ -6,6 +6,7 @@
  * list_valid_slots' flask, charm (PoE2), abyssal-socket (PoE1) and gear
  * jewel socket (PoE2) data); nothing here changes it.
  */
+import type { WeaponSet } from './poe2-tree.js';
 import type { BuildSession, NamedProbeVariant, SlotInfo } from './build-session.js';
 import { activeSlot, type GapCandidate, type ItemCopy, mainGroupIndex, type SampleEntry } from './community-gaps-shares.js';
 import { type BuildSnapshot, normalizeSnapshot, type RawSnapshot } from './compare-builds.js';
@@ -71,8 +72,8 @@ export interface GearJewelSocket {
 export interface LoadedContext {
   game: Game;
   snapshot: BuildSnapshot;
-  /** PoB's weapon set in use (`useSecondWeaponSet`). */
-  weaponSet: 1 | 2;
+  /** PoB's weapon set in use. */
+  weaponSet: WeaponSet;
   /** Items by their actual slot name. */
   bySlot: Map<string, string>;
   flaskSlots: SlotInfo[];
@@ -86,19 +87,19 @@ export interface LoadedContext {
 }
 
 /** "Weapon 1" / "Weapon 2" as the weapon set in use names them. */
-export function weaponSlot(weaponSet: 1 | 2, slot: 'Weapon 1' | 'Weapon 2'): string {
-  return weaponSet === 2 ? `${slot} Swap` : slot;
+export function weaponSlot(weaponSet: WeaponSet, slot: 'Weapon 1' | 'Weapon 2'): string {
+  return weaponSet === 3 ? `${slot} Set 3` : weaponSet === 2 ? `${slot} Swap` : slot;
 }
 
-type GapSnapshot = RawSnapshot & { weaponSet?: number; sockets?: TreeSocket[]; gearSockets?: GearJewelSocket[] | Record<string, never> };
+type GapSnapshot = RawSnapshot & { sockets?: TreeSocket[]; gearSockets?: GearJewelSocket[] | Record<string, never> };
 
 export async function loadedContext(session: BuildSession): Promise<LoadedContext> {
   const raw = await session.compareSnapshot<GapSnapshot>(['Life'], { gapContext: true });
   const snapshot = normalizeSnapshot(raw);
-  const weaponSet: 1 | 2 = raw.weaponSet === 2 ? 2 : 1;
+  const weaponSet: WeaponSet = raw.weaponSet ?? 1;
   const slots = await session.getValidSlots();
   // Abyssal sockets of the weapon set not in use count for nothing.
-  const inUse = (parent: string): boolean => !parent.startsWith('Weapon') || parent.includes(' Swap') === (weaponSet === 2);
+  const inUse = (parent: string): boolean => !parent.startsWith('Weapon') || parent === weaponSlot(weaponSet, 'Weapon 1') || parent === weaponSlot(weaponSet, 'Weapon 2');
   const game = session.game;
   // PoE1's abyssal sockets (PoE2's gear jewel sockets come from gapContext, with the bases they take).
   const abyss = game === 'poe1' ? slots.find((s) => s.parentSlot !== undefined && !s.occupied && inUse(s.parentSlot)) : undefined;

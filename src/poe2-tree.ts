@@ -10,13 +10,14 @@ import type { Game } from './game.js';
 /** Most attribute choices in one call (the bridge's limit). */
 export const MAX_ATTRIBUTE_CHOICES = 100;
 
-export const weaponSetSchema = z.union([z.literal(1), z.literal(2)]);
+export const weaponSetSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+export type WeaponSet = z.infer<typeof weaponSetSchema>;
 
 export const attributeSchema = z.enum(['str', 'dex', 'int']);
 
 /** `weaponSet` on the tools that allocate nodes. */
 export const weaponSetArg = weaponSetSchema.describe(
-  '[PoE2 only] Allocate in weapon set 1 or 2 (weapon-set passives: they count only while that weapon set is in use, and are paid from its own points) instead of the main tree. ' +
+  '[PoE2 only] Allocate in set 1, set 2 or an unlocked set 3. Passives use that set\'s points and count only while the set is in use. ' +
     'Paths run through the main tree and that weapon set only; keystones, jewel sockets and ascendancy nodes are refused there (Path of Building allocates them on the main tree only). Omitted: the main tree.',
 );
 

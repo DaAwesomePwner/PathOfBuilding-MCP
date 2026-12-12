@@ -7,6 +7,7 @@
  * (`rankBy`) or a weighted `objective`, as evaluate_changes ranks. Stale sample
  * snapshots are re-read first (freshSampleSnapshots: one temporary engine).
  */
+import type { WeaponSet } from './poe2-tree.js';
 import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import { clip, loadedContext, planRow, type Probe, type Row, treeVariant } from './community-gaps-plan.js';
@@ -168,7 +169,7 @@ const addNote = (out: Record<string, unknown>, note: string): void => {
   out.note = typeof out.note === 'string' ? `${out.note} ${note}` : note;
 };
 
-function buildRow(row: Row, rank: Ranking, base: Stats, weaponSetInUse: 1 | 2): BuiltRow {
+function buildRow(row: Row, rank: Ranking, base: Stats, weaponSetInUse: WeaponSet): BuiltRow {
   const { c } = row;
   const head: Record<string, unknown> = {
     kind: c.kind,

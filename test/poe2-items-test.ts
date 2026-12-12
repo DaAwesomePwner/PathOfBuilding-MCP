@@ -246,7 +246,47 @@ async function test1Slots(bridge: LuaBridge): Promise<void> {
   await session.undoLastChange();
   await session.undoLastChange();
   assertSameState('undo the body swaps', await state(session, bridge), base);
+  assert(!byName.has('Weapon 1 Set 3'), 'locked third weapon set is not offered');
+  await expectUserError('locked third set', () => session.swapItemWithDiff('Weapon 1 Set 3', RUNE_BOW), /unavailable|Unknown slot/);
+  await expectUserError('locked upgrade', () => session.suggestUpgrades('Weapon 1 Set 3', { modSlots: 0 }), /unavailable|Unknown slot/);
+  assertSameState('locked weapon set', await state(session, bridge), base);
+  await testWeaponSlots(session, bridge);
   log('  ok');
+}
+
+async function testWeaponSlots(session: BuildSession, bridge: LuaBridge): Promise<void> {
+  const { latestTreeVersion } = await session.getBuildInfo();
+  const exported = await session.exportXML();
+  const numeric = /<ItemSet [^>]*weaponSet="/.test(exported);
+  assert(latestTreeVersion, 'latest tree');
+  const latest = exported.replace(/treeVersion="[^"]+"/g, `treeVersion="${latestTreeVersion}"`);
+  for (const set of numeric ? [2, 3] : [2]) {
+    const slot = set === 2 ? 'Weapon 1 Swap' : 'Weapon 1 Set 3';
+    const selected = numeric ? latest.replaceAll('weaponSet="1"', `weaponSet="${set}"`)
+      : latest.replaceAll('useSecondWeaponSet="false"', 'useSecondWeaponSet="true"');
+    // Populate the selected slot on load so PoB keeps Lightning Arrow enabled in that set.
+    await session.loadBuild(selected.replace(/<Slot [^>]*\/>/g, (tag) =>
+      tag.includes(`name="${slot}"`) ? tag.replace('itemId="0"', 'itemId="1"') : tag));
+    await session.swapItemWithDiff(slot, RUNE_BOW);
+    await session.loadBuild(await session.exportXML());
+    const base = await state(session, bridge);
+    const upgrades = (await session.suggestUpgrades(undefined, { modSlots: 0 })).filter((u) => /^Weapon /.test(u.slot));
+    assert(upgrades.length === 2 && upgrades.some((u) => u.slot === slot && Number(u.dpsContribution) > 0)
+      && upgrades.some((u) => u.slot === slot.replace('Weapon 1', 'Weapon 2')), `upgrade slots: ${JSON.stringify(upgrades.map((u) => [u.slot, u.dpsContribution]))}`);
+    const inactive = await session.compareItems('Weapon 1', [RUNE_BOW]);
+    assert(inactive.note?.includes(`uses weapon set ${set}`) && !Object.keys(inactive.candidates[0].diff).length,
+      `inactive weapon comparison: ${inactive.note}`);
+    const itemText = RUNE_BOW.replace('50%', '110%');
+    const active = await session.compareItems(slot, [itemText]);
+    assert(!active.note && active.candidates[0].diff.CombinedDPS?.delta > 0, `active ${slot} changes DPS`);
+    await assertParity(session, bridge, base, slot, { items: [{ slot, itemText }] }, null);
+    if (set === 3) {
+      // A main group restricted to set 1 overrides the item tab's selection.
+      await session.loadBuild((await session.exportXML()).replace(/(<Skill [^>]*label="Main"[^>]*?)set3="true"/, '$1set3="false"'));
+      const restricted = await session.compareItems(slot, [itemText]);
+      assert(restricted.note?.includes('uses weapon set 1'), `main skill weapon set: ${restricted.note}`);
+    }
+  }
 }
 
 async function test2Charms(bridge: LuaBridge): Promise<void> {

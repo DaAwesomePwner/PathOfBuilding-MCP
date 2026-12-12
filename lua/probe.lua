@@ -335,8 +335,7 @@ return function(ctx)
 	-- an abyssal socket (assertItemFitsSlot / ItemSlot:Populate).
 	local function governingSlotName(slot)
 		if slot.parentSlot then return slot.parentSlot.slotName end
-		if slot.slotName == "Weapon 2" then return "Weapon 1" end
-		if slot.slotName == "Weapon 2 Swap" then return "Weapon 1 Swap" end
+		if slot.slotName:match("^Weapon 2") then return (slot.slotName:gsub("^Weapon 2", "Weapon 1")) end
 		return nil
 	end
 
@@ -352,8 +351,9 @@ return function(ctx)
 			for _, socket in ipairs(s.abyssalSocketList or s.jewelSocketList or { }) do out[#out + 1] = socket end
 		end
 		addWithSockets(slot)
-		if slot.slotName == "Weapon 1" then addWithSockets(tab.slots["Weapon 2"]) end
-		if slot.slotName == "Weapon 1 Swap" then addWithSockets(tab.slots["Weapon 2 Swap"]) end
+		if not slot.parentSlot and slot.slotName:match("^Weapon 1") then
+			addWithSockets(tab.slots[slot.slotName:gsub("^Weapon 1", "Weapon 2")])
+		end
 		return out
 	end
 
@@ -976,6 +976,8 @@ return function(ctx)
 			end
 			table.sort(modes)
 			add("weaponSets", table.concat(modes, ","))
+			local itemSet = build.itemsTab.activeItemSet
+			add("activeWeaponSet", itemSet.weaponSet or (itemSet.useSecondWeaponSet and 2 or 1), build.calcsTab.mainEnv.weaponSet)
 			local overrides = { }
 			for nodeId, node in pairs(build.spec.hashOverrides or { }) do
 				overrides[#overrides + 1] = nodeId .. "=" .. tostring(node.dn) .. (byValue and "" or ("@" .. tostring(node)))

@@ -145,7 +145,7 @@ return function(ctx)
 		local supported = { }
 		for _, s in ipairs(build.itemsTab.orderedSlots or { }) do
 			local name = s.slotName
-			if name and not s.nodeId and not s.parentSlot then
+			if name and not s.nodeId and not s.parentSlot and not slotChecks.unavailableWeaponSet(s) then
 				local _, category = helpers.getTradeCategory(name, nil)
 				if category then supported[#supported + 1] = name end
 			end
@@ -164,6 +164,7 @@ return function(ctx)
 			userError("flaskType is PoE1 only: on Path of Exile 2 the slot decides the flask (Flask 1 holds life flasks, "
 				.. "Flask 2 mana flasks; charm slots charms); leave it out")
 		end
+		if slot and slotChecks.unavailableWeaponSet(slot) then userError(what .. "weapon set 3 is unavailable on this build") end
 		local weaponSet = slot and not forMods and slotChecks.inactiveWeaponSet(slot)
 		if weaponSet then
 			userError(what .. slotChecks.inactiveWeaponSetText(slotName, weaponSet) .. " and weighs every mod at 0. "

@@ -268,7 +268,7 @@ return function(ctx)
 			return nil
 		end
 		-- PoB's own reason for an off-hand (bridge.lua's) names the main hand.
-		if slotName == "Weapon 2" or slotName == "Weapon 2 Swap" then return nil end
+		if slotName:match("^Weapon 2") then return nil end
 		local where = slotsTaking(tab, item)
 		if where then return "a " .. tostring(item.baseName or item.type) .. " goes in " .. where end
 		return nil
@@ -306,6 +306,10 @@ return function(ctx)
 
 	function gameCompat.slotRow(slot, row, item)
 		row.kind = kindOf(slot)
+		if slotChecks.unavailableWeaponSet(slot) then
+			row.hidden = true
+			addNote(row, "Weapon set 3 is unavailable on this build. unequip_item removes this item")
+		end
 		if hiddenForBuild(slot) then
 			addNote(row, "Path of Building hides " .. ((slot.parentSlot or slot).slotName) .. " for this build (it needs an "
 				.. "additional ring slot), and its calculations ignore an item there")
@@ -349,14 +353,14 @@ return function(ctx)
 	-- item has, of the weapon set in use, with `takes`: the jewel bases the
 	-- parent takes when it restricts them (its canSocketJewelBase, as
 	-- refusalReason reads it; absent: any non-unique jewel).
-	function gameCompat.gapGearSockets(useSecond)
+	function gameCompat.gapGearSockets(activeSet)
 		local out = { }
 		local tab = build.itemsTab
 		for _, slot in ipairs(tab and tab.orderedSlots or { }) do
 			local parent = slot.parentSlot
 			if parent and parent.jewelSocketList and not slot.nodeId then
 				local index, count = slotChecks.abyssalSocket(slot)
-				local inUse = not parent.weaponSet or parent.weaponSet == (useSecond and 2 or 1)
+				local inUse = not parent.weaponSet or parent.weaponSet == activeSet and not slotChecks.unavailableWeaponSet(parent)
 				if inUse and index > 0 and index <= count then
 					local parentItem = tab.items[parent.selItemId or 0]
 					local takes

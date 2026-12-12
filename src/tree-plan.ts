@@ -23,7 +23,7 @@
 // (MAX_PLAN_FALLBACKS); a time budget (PLAN_TIME_BUDGET_MS, checked between
 // probe chunks too) stops the search, and the best plan already applied is
 // returned. Both are reported. Callers hold the session lock.
-// PoE2: `weaponSet` plans in weapon set 1 or 2 (every step allocated there,
+// PoE2: `weaponSet` plans in set 1, set 2 or an unlocked set 3 (every step allocated there,
 // its budget the weapon set's points) and `attribute` sets the paths'
 // attribute nodes; an attribute node itself is a candidate once per
 // attribute (Strength, Dexterity, Intelligence) unless `attribute` is given,
@@ -270,13 +270,13 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
   }
   const summary = (
     await deps.send<{
-      summary?: { totalPoints?: number; maxNormalPoints?: number; weaponSets?: { set1Points?: number; set2Points?: number; maxPoints?: number } };
+      summary?: { totalPoints?: number; maxNormalPoints?: number; weaponSets?: { set1Points?: number; set2Points?: number; set3Points?: number; maxPoints?: number } };
     }>({ cmd: 'getPassiveTreeSummary' })
   ).summary ?? {};
   // A weapon-set plan (PoE2) spends that weapon set's points.
   const sets = summary.weaponSets;
   const remainingBefore = opts.weaponSet !== undefined && sets
-    ? toNumber(sets.maxPoints) - toNumber(opts.weaponSet === 1 ? sets.set1Points : sets.set2Points)
+    ? toNumber(sets.maxPoints) - toNumber(sets[`set${opts.weaponSet}Points`])
     : toNumber(summary.maxNormalPoints) - toNumber(summary.totalPoints);
   const treeFields = searchTreeFields(opts);
   if (opts.points > remainingBefore) warnings.push(`the build has ${remainingBefore} unspent passive points; the plan may spend up to ${opts.points}`);
@@ -751,7 +751,7 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
         excludeNodes: z.array(nodeRef).max(100).optional().describe('Node ids or names (every node of that name) never to allocate.'),
         weaponSet: weaponSetSchema
           .optional()
-          .describe("[PoE2 only] Plan in weapon set 1 or 2: every step is allocated there (its budget is that weapon set's points; keystones and jewel sockets are skipped). Omitted: the main tree."),
+          .describe("[PoE2 only] Plan in weapon set 1, 2 or 3 (when available): every step is allocated there (its budget is that weapon set's points; keystones and jewel sockets are skipped). Omitted: the main tree."),
         attribute: attributeSchema
           .optional()
           .describe("[PoE2 only] The attribute every attribute node of the plan gets. Omitted: path attribute nodes get Path of Building's default (Strength) and an attribute node as a step is tried as each attribute."),

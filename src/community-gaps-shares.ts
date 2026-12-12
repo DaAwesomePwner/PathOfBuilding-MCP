@@ -6,6 +6,7 @@
  * from the loaded build) and the loaded build's uncommon choices. Nothing here
  * touches the engine; src/community-gaps.ts measures the gaps.
  */
+import type { WeaponSet } from './poe2-tree.js';
 import type { ConfigVarMetadata } from './build-session.js';
 import type { BuildSnapshot, SnapshotGroup, SnapshotItem, SnapshotNode } from './compare-builds.js';
 import type { Game } from './game.js';
@@ -68,7 +69,7 @@ export interface GapCandidate {
   /** tree: node ids the sample has it on, most common first. */
   nodeIds?: number[];
   /** tree, PoE2: the weapon set the sample allocates it in (absent: the main tree). */
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
   /** attribute (PoE2): an attribute node both allocate, the sample's attribute on it and yours. */
   attribute?: { node: number; value: AttributeKey; yours: AttributeKey };
   /** mastery: the mastery name and effect text. */
@@ -168,7 +169,7 @@ const CLUSTER_SKILL_RE = /^(?:\{[a-z]+\})*(Added Small Passive Skills grant: .*)
 /** The slot an item counts in (the weapon set in use is "Weapon 1" / "Weapon 2"), or null when PoB ignores it. */
 export function activeSlot(item: SnapshotItem): string | null {
   if (item.inactive) return null;
-  return item.slot.replace(' Swap', '');
+  return item.slot.replace(/^(Weapon [12])(?: Swap| Set 3)(?= |$)/, '$1');
 }
 
 /** Unique / relic: its name; cluster jewel: base + its small passive line; else the base type. */
@@ -314,7 +315,7 @@ type TreeKey = {
   name: string;
   mastery?: { name: string; effect: string };
   /** PoE2: the weapon set it is allocated in (absent: the main tree); a node in each place is a gap of its own. */
-  weaponSet?: 1 | 2;
+  weaponSet?: WeaponSet;
 };
 
 /** The node as a tree gap, or null (normal nodes, starts, and PoE2 passives an item grants: the item brings them). */
@@ -330,7 +331,7 @@ function treeKey(n: SnapshotNode): TreeKey | null {
 /** The node's identity without its place on the tree. */
 const placeless = (k: TreeKey): string => `${k.kind}|${lower(k.name)}`;
 const treeId = (k: TreeKey): string => `${placeless(k)}${k.weaponSet ? `|ws${k.weaponSet}` : ''}`;
-const placeText = (ws: 1 | 2 | undefined): string => (ws ? `weapon set ${ws}` : 'the main tree');
+const placeText = (ws: WeaponSet | undefined): string => (ws ? `weapon set ${ws}` : 'the main tree');
 const ATTRIBUTE_NAMES: Record<AttributeKey, string> = { str: 'Strength', dex: 'Dexterity', int: 'Intelligence' };
 
 // ---------------------------------------------------------------------------
@@ -531,7 +532,7 @@ export function sampleShares(loaded: BuildSnapshot, builds: SampleEntry[], opts:
     }
     const yours = new Map<string, TreeKey>();
     // PoE2: where (main tree / weapon set) the loaded build has each node.
-    const yourPlaces = new Map<string, 1 | 2 | undefined>();
+    const yourPlaces = new Map<string, WeaponSet | undefined>();
     for (const node of loaded.tree.nodes) {
       const key = treeKey(node);
       if (!key) continue;

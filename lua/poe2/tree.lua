@@ -5,7 +5,7 @@
 -- hooks defined in lua/bridge.lua (no-ops on PoE1).
 --
 -- Weapon sets: PoB-PoE2 gives every spec node an allocMode (0 the main tree,
--- 1 / 2 weapon set 1 / 2). PassiveSpec:AllocNode gives the nodes it allocates
+-- positive for a weapon set). PassiveSpec:AllocNode gives the nodes it allocates
 -- spec.allocMode, except keystones, jewel sockets, nodes holding a jewel
 -- socket and every node of an ascendancy node's path (always 0), along
 -- PassiveSpec:GetEffectiveAllocationPath: a weapon set paths from the main
@@ -124,7 +124,7 @@ return function(ctx)
 		local out = { weaponSets = { }, attributes = { } }
 		for _, pair in ipairs(type(exact.weaponSets) == "table" and exact.weaponSets or { }) do
 			local id, mode = tonumber(pair[1]), tonumber(pair[2])
-			if not (id and (mode == 1 or mode == 2)) then error("exactTree: malformed weaponSets entry", 0) end
+			if not (id and (mode == 1 or mode == 2 or mode == 3)) then error("exactTree: malformed weaponSets entry", 0) end
 			out.weaponSets[id] = mode
 		end
 		for _, pair in ipairs(type(exact.attributes) == "table" and exact.attributes or { }) do
@@ -144,7 +144,12 @@ return function(ctx)
 		if weaponSet == nil and attribute == nil and list == nil and exact == nil then return nil end
 		local opts = { weaponSet = 0, attributes = { }, listed = { } }
 		if weaponSet ~= nil then
-			if weaponSet ~= 1 and weaponSet ~= 2 then userError("weaponSet must be 1 or 2 (leave it out for the main tree)") end
+			if weaponSet ~= 1 and weaponSet ~= 2 and weaponSet ~= 3 then
+				userError("weaponSet must be 1, 2 or 3 (leave it out for the main tree)")
+			end
+			if weaponSet > ctx.slotChecks.weaponSetCount() then
+				userError("weaponSet 3 is unavailable on this build (requires an additional weapon set)")
+			end
 			opts.weaponSet = weaponSet
 		end
 		if attribute ~= nil then

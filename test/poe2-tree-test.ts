@@ -237,7 +237,7 @@ async function test1WeaponSets(bridge: LuaBridge): Promise<void> {
   const keystone = far.nodes.find((n) => n.type === 'Keystone');
   assert(keystone, 'a reachable keystone');
   await expectUserError('keystone in a weapon set', () => session.allocateNodes([keystone.id], [], { weaponSet: 2 }), /cannot go in weapon set 2: .*keystones/);
-  await expectUserError('weaponSet 3', () => session.allocateNodes([NOTABLE], [], { weaponSet: 3 as 1 }), /weaponSet must be 1 or 2/);
+  await expectUserError('weaponSet 3', () => session.allocateNodes([NOTABLE], [], { weaponSet: 3 }), /weaponSet 3 is unavailable/);
   // Weapon set 2 does not path through weapon set 1: 48585 is reached through 20831 only... or from the main tree.
   const ws2 = await bridge.send<{ nodes: Array<{ id: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 40, weaponSet: 2 });
   const ws1 = await bridge.send<{ nodes: Array<{ id: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 40, weaponSet: 1 });
@@ -493,7 +493,7 @@ async function test5Searches(bridge: LuaBridge): Promise<void> {
   const plan = await session.planPassivePoints({ points: 3, optimizeFor: 'Evasion', weaponSet: 1 });
   assert(plan.steps.length > 0 && plan.allocateNodes.weaponSet === 1, `plan: ${JSON.stringify(plan.allocateNodes)}`);
   assertSameState('after plan_passive_points', await state(session, bridge), base);
-  const { nodes, weaponSet, attribute, attributes } = plan.allocateNodes as { nodes: number[]; weaponSet?: 1 | 2; attribute?: 'str'; attributes?: Array<{ node: number; attribute: 'str' }> };
+  const { nodes, weaponSet, attribute, attributes } = plan.allocateNodes as { nodes: number[]; weaponSet?: 1 | 2 | 3; attribute?: 'str'; attributes?: Array<{ node: number; attribute: 'str' }> };
   const applied = await session.allocateNodes(nodes, [], { weaponSet, attribute, attributes });
   assert(applied.added.every((n) => n.weaponSet === 1), `the plan's nodes are in weapon set 1: ${JSON.stringify(applied.added)}`);
   const after = await session.getStats();
@@ -521,6 +521,49 @@ async function test6PoE1Only(bridge: LuaBridge): Promise<void> {
   const res = await session.probe({ variants: [{ masteries: [{ node: 1, effect: 1 }] }] });
   assert(res.results[0].userError === true && /PoE1 only/.test(res.results[0].error ?? ''), `probe masteries: ${res.results[0].error}`);
   log('  ok');
+}
+
+/** The installed engine exports the numeric selection on both Items and ItemSet. */
+async function testThirdSet(bridge: LuaBridge): Promise<void> {
+  const session = new BuildSession(bridge);
+  const { latestTreeVersion } = await session.loadBuild(fixtureXml);
+  const exported = await session.exportXML();
+  if (!/<ItemSet [^>]*weaponSet="/.test(exported)) return; // older two-set engine
+  log('Third weapon set on the latest tree');
+  assert(latestTreeVersion, 'latest PoE2 tree');
+  const selected = exported.replace(/treeVersion="[^"]+"/g, `treeVersion="${latestTreeVersion}"`)
+    .replaceAll('weaponSet="1"', 'weaponSet="3"')
+    .replace(/<Slot [^>]*\/>/g, (tag) => tag.includes('name="Weapon 1 Set 3"') ? tag.replace('itemId="0"', 'itemId="1"') : tag);
+  await session.loadBuild(selected);
+  await session.loadBuild(await session.exportXML());
+  const base = await state(session, bridge);
+  const before = (await session.getPassiveTree()).summary;
+  assert(before.weaponSets?.set3Points === 0, 'selected third set is available');
+  const plan = await session.planPassivePoints({ points: 1, maxPathCost: 1, optimizeFor: 'Evasion', weaponSet: 3 });
+  assert(plan.pointsRemaining.before === before.weaponSets.maxPoints && plan.allocateNodes.weaponSet === 3 && plan.steps.length === 1,
+    `set 3 budget and plan: ${JSON.stringify(plan.allocateNodes)}`);
+  assertSameState('after set 3 plan', await state(session, bridge), base);
+  await assertParity(session, bridge, base, 'set 3 calculator', { allocate: [13828], weaponSet: 3 });
+  const allocate = () => session.applyChanges({ allocate: [NOTABLE, 13828], weaponSet: 3 });
+  const result = await allocate();
+  const committed = await state(session, bridge);
+  const summary = (await session.getPassiveTree()).summary;
+  assert(result.added?.length === 3 && result.added.every((n) => n.weaponSet === 3), 'whole path in set 3');
+  assert(summary.weaponSets?.set3Points === 3 && summary.weaponSets.set1Points === 2 && summary.weaponSets.set2Points === 2 &&
+    summary.totalPoints === before.totalPoints + 1, `only largest set charged: ${JSON.stringify(summary)}`);
+  const saved = await session.exportXML();
+  await undoAndReplay(bridge, session, 'set 3', base, committed, allocate);
+  assert(/<WeaponSet3 nodes=/.test(committed.xml), 'export has WeaponSet3');
+  await session.loadBuild(saved);
+  assert(JSON.stringify(await specState(bridge)) === JSON.stringify(committed.spec), 'all sets survive export and reload');
+  // A build that lost its unlock keeps the third set, but cannot add to it.
+  await session.loadBuild(saved.replaceAll('weaponSet="3"', 'weaponSet="2"'));
+  assert((await session.getPassiveTree()).summary.weaponSets?.set3Points === 3, 'locked set still counts');
+  const locked = await state(session, bridge);
+  const probed = await session.probe({ variants: [{ allocate: [18548], weaponSet: 3 }] });
+  assert(probed.results[0].userError && /unavailable/.test(probed.results[0].error ?? ''), 'locked set refused in probe');
+  await expectUserError('locked set search', () => session.findBestNextNodes(5, 'Evasion', false, 1, 'total', { weaponSet: 3 }), /unavailable/);
+  assertSameState('locked set refusal', await state(session, bridge), locked);
 }
 
 interface ToolResult {
@@ -591,7 +634,23 @@ async function test7Mcp(): Promise<void> {
     const refused = await raw('allocate_nodes', { game: 'poe2', masteries: [{ node: 'Life Mastery', effect: 1 }] });
     assert(refused.isError && /PoE1 only/.test(refused.content?.[0]?.text ?? ''), 'masteries refused over MCP');
     const ws3 = await raw('allocate_nodes', { game: 'poe2', nodes: [NOTABLE], weaponSet: 3 });
-    assert(ws3.isError, 'weaponSet 3 refused by the schema');
+    assert(ws3.isError && /weaponSet 3 is unavailable/.test(ws3.content?.[0]?.text ?? ''), 'locked weapon set 3 refused by the engine');
+    const ws4 = await raw('allocate_nodes', { game: 'poe2', nodes: [NOTABLE], weaponSet: 4 });
+    assert(ws4.isError && /invalid|schema/i.test(ws4.content?.[0]?.text ?? ''), 'weaponSet 4 refused by the schema');
+    const xml = await raw('export_build', { game: 'poe2', format: 'xml' });
+    assert(!xml.isError && xml.content?.[0]?.text, 'PoB export over MCP');
+    if (/<ItemSet [^>]*weaponSet="/.test(xml.content[0].text)) {
+      await call('set_config', { options: { customMods: 'Gain an additional Weapon Set' } });
+      assert((await call('get_passive_tree')).summary.weaponSets.set3Points === 0, 'additional set modifier unlocks set 3');
+      const third = await call('allocate_nodes', { nodes: [NOTABLE], weaponSet: 3 });
+      assert(third.points.weaponSets.set3Points === 2 && third.added.every((n: any) => n.weaponSet === 3), 'set 3 allocation over MCP');
+      await call('undo_last_change');
+      const variant = { allocate: [NOTABLE], weaponSet: 3 };
+      const probe = await call('evaluate_changes', { variants: [variant], stats: ['Life'] });
+      assert(!probe.results[0].error, 'set 3 evaluated over MCP');
+      const applied = await call('apply_changes', { variant });
+      assert(applied.added.some((n: any) => n.id === NOTABLE && n.weaponSet === 3), 'set 3 applied over MCP');
+    }
   } finally {
     await client.close();
     rmSync(configDir, { recursive: true, force: true });
@@ -601,7 +660,7 @@ async function test7Mcp(): Promise<void> {
 
 async function main(): Promise<void> {
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test4ClassesAndCosts, test5Searches, test6PoE1Only]) {
+  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {
