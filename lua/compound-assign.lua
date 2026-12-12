@@ -7,9 +7,8 @@
 -- a file exactly as `loadfile` does and, only when that fails, retries after
 -- rewriting each `<recv>?.<chain>` into a nil-checked call (`M.rewriteNav`,
 -- below) and then each compound assignment `<lhs> <op>= <rhs>` into
--- `<lhs> = <lhs> <op> (<rhs>)`. The other backported extensions (bit
--- operators, `!=` / `&&` / `||`, `?:`, `??`, `continue`, `const`, short
--- functions, `1_000`) are not rewritten: no PoB release uses them yet.
+-- `<lhs> = <lhs> <op> (<rhs>)`. PoB-PoE2 also uses guarded `continue`
+-- statements and a short function in a table field (see rewriteControl).
 --
 -- The compound rewrite is a small scanner, not a parser. It skips short strings
 -- (including `\z` escapes), long brackets (`[[ ]]`, `[==[ ]==]`) and comments,
@@ -405,18 +404,77 @@ function M.rewriteNav(src)
 	return "local " .. NAV_HELPER .. " = function(r, f) if r == nil then return nil end return (f(r)) end " .. src, count
 end
 
---- Rewrites every syntax extension this module handles (safe navigation,
---- then compound assignments). Returns the new source and the number of
---- constructs rewritten.
+-- PoB-PoE2 0.25 uses two more extensions. Handle just the forms it uses:
+--   for/while ... do ... if test then continue end ... end
+-- jumps to the end of the innermost loop. Enclose the body in a do block
+-- so the jump never enters the scope of a later local or follows a return.
+--   { __index = |a, b| -> expression }
+-- is a single-line final table field (no nested constructors or commas).
+local function rewriteControl(src)
+	if not src:find("continue", 1, true) and not src:find("|%s*%->") then return src, 0 end
+	local toks = tokenize(src)
+	local stack, edits, count = {}, {}, 0
+	local function word(i)
+		local t = toks[i]
+		return t and src:sub(t.s, t.e)
+	end
+	for i, tok in ipairs(toks) do
+		local top = stack[#stack]
+		local w = word(i)
+		if w == "for" or w == "while" then
+			stack[#stack + 1] = { header = true }
+		elseif w == "do" and top and top.header then
+			top.header, top.body = nil, i
+		elseif BLOCK_OPEN[w] or w == "repeat" then
+			stack[#stack + 1] = { boundary = w == "function" or w == "repeat" }
+		elseif w == "continue" and word(i - 1) == "then" and word(i + 1) == "end" then
+			for j = #stack, 1, -1 do
+				local loop = stack[j]
+				if loop.boundary then break end
+				if loop.body then
+					loop.label = "__pobmcp_next_" .. loop.body
+					edits[loop.body] = "do do"
+					edits[i] = "goto " .. loop.label
+					count = count + 1
+					break
+				end
+			end
+		elseif (w == "end" or w == "until") and top then
+			if top.label then edits[i] = "end ::" .. top.label .. ":: end" end
+			table.remove(stack)
+		elseif w == "|" and word(i - 1) == "=" and toks[i + 1] and toks[i + 1].t == "name"
+			and word(i + 2) == "," and toks[i + 3] and toks[i + 3].t == "name"
+			and word(i + 4) == "|" and word(i + 5) == "-" and word(i + 6) == ">" then
+			local j = i + 7
+			while toks[j] and not word(j):find("^[{},;]$") do j = j + 1 end
+			if word(j) == "}" and not src:sub(tok.s, toks[j].s):find("[\r\n]") then
+				edits[i], edits[i + 4] = "function(", ")"
+				edits[i + 5], edits[i + 6], edits[j] = "return ", "", " end }"
+				count = count + 1
+			end
+		end
+	end
+	if count == 0 then return src, 0 end
+	local out, pos = {}, 1
+	for i, tok in ipairs(toks) do
+		if edits[i] then
+			out[#out + 1] = src:sub(pos, tok.s - 1) .. edits[i]
+			pos = tok.e + 1
+		end
+	end
+	return table.concat(out) .. src:sub(pos), count
+end
+
+--- Returns the new source and the number of constructs rewritten.
 function M.rewrite(src)
-	local navSrc, navCount = M.rewriteNav(src)
+	local controlSrc, controlCount = rewriteControl(src)
+	local navSrc, navCount = M.rewriteNav(controlSrc)
 	local out, count = M.rewriteCompound(navSrc)
-	return out, navCount + count
+	return out, controlCount + navCount + count
 end
 
 --- Drop-in for `loadfile(path)`: same results for any file that parses
---- untouched; otherwise retries with `M.rewrite` (safe navigation and
---- compound assignments rewritten), keeping
+--- untouched; otherwise retries with `M.rewrite`, keeping
 --- the chunk name `@path` and, if the retry also fails, the original error.
 function M.loadfile(path)
 	local func, err = loadfile(path)

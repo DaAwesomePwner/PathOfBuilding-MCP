@@ -46,7 +46,7 @@ interface Case {
   src: string;
   /** Exact rewritten source (omit to skip the check). */
   out?: string;
-  /** Number of constructs (`?.` and compound assignments) expected to be rewritten. */
+  /** Number of syntax extensions expected to be rewritten. */
   count: number;
   /** Expected run result: "OK:..." exact string, or a RegExp for "ERR:..." messages. */
   run: string | RegExp;
@@ -62,6 +62,51 @@ interface Case {
 const NAV = 'local __pobmcp_nav = function(r, f) if r == nil then return nil end return (f(r)) end ';
 
 const cases: Case[] = [
+  {
+    name: 'poe2-guarded-continue',
+    src: `local total = 0
+for i = 1, 4 do
+  if i > 0 then
+    if i == 2 then continue end
+    local group = { value = i }
+    local j = 0
+    while j < 3 do
+      j = j + 1
+      if j == 1 then
+        -- nested guard, before a local
+        continue
+      end
+      if j == 3 then continue end
+      local n = group?.value
+      total += n
+    end
+  end
+end
+return total`,
+    count: 5,
+    run: 'OK:8',
+  },
+  {
+    name: 'poe2-crit-metatable',
+    src: `local skillCfg, cfg = { skillCond = { hit = 1 } }, { skillCond = { hit = 2, crit = 3 } }
+local mt = { __index = |_, key| -> skillCfg.skillCond[key] or cfg.skillCond[key] }
+local t = setmetatable({}, mt)
+return t.hit, t.crit, t.missing`,
+    count: 1,
+    run: 'OK:1|3|nil',
+  },
+  {
+    name: 'poe2-control-literals-and-labels',
+    src: `-- if x then continue end
+local s = [[{ __index = |_, key| -> t[key] }]]
+for i = 1, 2 do
+  if i == 1 then goto nextRow end
+  ::nextRow::
+end
+return s`,
+    count: 0,
+    run: 'OK:{ __index = |_, key| -> t[key] }',
+  },
   {
     name: 'add',
     src: 'local x = 1\nx += 1\nreturn x',
