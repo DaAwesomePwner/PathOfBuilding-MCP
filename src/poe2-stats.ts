@@ -5,7 +5,7 @@
  * maximum hit) are left out; PoE2's deflection, evade chances per hit kind,
  * stun / ailment thresholds, per-type maximum hits and missing resistance
  * (max − current, PoB's Missing<Elem>Resist) are added. A key the build does
- * not produce (no rage, no mirage) is null in PoB's output and left out of
+ * not produce (for example, no rage) is null in PoB's output and left out of
  * the reply, as on PoE1.
  */
 
@@ -22,7 +22,7 @@ export const POE2_STAT_CATEGORIES: Record<string, string[]> = {
     'CritChance', 'PreEffectiveCritChance', 'CritMultiplier', 'HitChance', 'AccuracyHitChanceUncapped', 'Accuracy',
     'BleedDPS', 'PoisonDPS', 'IgniteDPS', 'TotalDot', 'TotalDotDPS', 'FullDotDPS', 'ImpaleDPS',
     'WithBleedDPS', 'WithPoisonDPS', 'WithIgniteDPS',
-    'CullingDPS', 'ReservationDPS', 'MirageDPS', 'CorruptingBloodDPS',
+    'CullingDPS', 'ReservationDPS', 'CorruptingBloodDPS',
     'ManaCost', 'FullDPS',
   ],
   defense: [
@@ -38,10 +38,11 @@ export const POE2_STAT_CATEGORIES: Record<string, string[]> = {
     'ChaosMaximumHitTaken',
   ],
   sustain: [
-    'LifeRegen', 'LifeRegenRecovery', 'NetLifeRegen', 'LifeLeechGainRate', 'LifeLeechRate', 'LifeRecoup',
+    // LeechRateTotal combines instant and ongoing leech. LeechGainRate also counts gain on hit.
+    'LifeRegen', 'LifeRegenRecovery', 'NetLifeRegen', 'LifeLeechGainRate', 'LifeLeechRateTotal', 'LifeRecoup',
     'EnergyShieldRegen', 'EnergyShieldRegenRecovery', 'NetEnergyShieldRegen', 'EnergyShieldRecharge', 'EnergyShieldRechargeDelay',
-    'EnergyShieldLeechRate', 'EnergyShieldRecoup',
-    'ManaRegen', 'ManaRegenRecovery', 'NetManaRegen', 'ManaLeechRate', 'ManaRecoup',
+    'EnergyShieldLeechRateTotal', 'EnergyShieldRecoup',
+    'ManaRegen', 'ManaRegenRecovery', 'NetManaRegen', 'ManaLeechRateTotal', 'ManaRecoup',
     'TotalNetRegen',
   ],
   charges: [

@@ -7,7 +7,7 @@
 // sockets, Tabula Rasa (six gear jewel sockets) with a jewel in socket 1, a
 // belt with charm slots, an active charm and life flask, Lightning Arrow on
 // stat set 2 with two supports (group 2, the main group) and Herald of Thunder
-// (Spirit) in group 3.
+// (Spirit) in group 3. Release.xml is a native 1_0 Assassin with Spark.
 //
 //   1. Boot: the ready line is exactly {"ok":true,"ready":true,"game":"poe2"};
 //      PoB-PoE2's "missing node" boot lines are filtered.
@@ -53,6 +53,7 @@ import { setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
 const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+const releaseXml = readFileSync(new URL('./fixtures/poe2/Release.xml', import.meta.url), 'utf8');
 
 const SET1 = [20831, 29843];
 const SET2 = [37408, 60738];
@@ -213,6 +214,34 @@ async function test2RoundTrip(bridge: LuaBridge): Promise<void> {
   const overrides = Object.fromEntries(spec.hashOverrides.map((o) => [o.nodeId, o.dn]));
   for (const [id, dn] of Object.entries(ATTRIBUTES)) assert(overrides[Number(id)] === dn, `attribute node ${id} is ${overrides[Number(id)]}, expected ${dn}`);
   assert(/<StatSetIndex (?=[^>]*grantedEffect="LightningArrowPlayer")(?=[^>]*index="2")/.test(x2), 'stat set choice kept');
+  log('  ok');
+}
+
+async function testRelease(bridge: LuaBridge): Promise<void> {
+  log('PoE2 1.0: native tree, skills and new ascendancies');
+  const session = new BuildSession(bridge);
+  const info = await session.loadBuild(releaseXml);
+  assert(info.treeVersion === '1_0' && info.class === 'Shadow' && info.ascendancy === 'Assassin' && info.mainSkill === 'Spark',
+    `native build: ${JSON.stringify(info)}`);
+  const stats = await session.getStats();
+  assert(Number(stats.CombinedDPS) > 0 && stats.FullDPS === stats.CombinedDPS, 'Spark contributes to Full DPS');
+  const exported = await session.exportXML();
+  const reloaded = await session.loadBuild(exported);
+  assert(reloaded.treeVersion === '1_0' && reloaded.mainSkill === 'Spark', 'native tree and skill survive export');
+  assertSameStats('native build round trip', await session.getStats(), stats);
+  assert((await fingerprint(bridge)).includes('groupWeaponSets|1|1|true|false|false'), 'fingerprint keeps Spark restricted to set 1');
+  assertSameExport('native build re-export', await session.exportXML(), exported);
+
+  for (const [className, ascendancy] of [
+    ['Duelist', 'Master at Arms'], ['Duelist', 'Knight'], ['Shadow', 'Assassin'], ['Shadow', 'Infiltrator'],
+  ]) {
+    const created = await session.newBuild({ className, ascendancy, level: 45, treeVersion: '1_0' });
+    const restored = await session.loadBuild(await session.exportXML());
+    for (const build of [created, restored]) {
+      assert(build.class === className && build.ascendancy === ascendancy && build.level === 45 && build.treeVersion === '1_0',
+        `${className} ${ascendancy} round trip: ${JSON.stringify(build)}`);
+    }
+  }
   log('  ok');
 }
 
@@ -491,6 +520,7 @@ async function main(): Promise<void> {
   await bridge.start();
   try {
     await test2RoundTrip(bridge);
+    await testRelease(bridge);
     await test3Roots(bridge);
     await test4TreeRestore(bridge);
     await test5WeaponSet2Only(bridge);

@@ -248,7 +248,10 @@ return function(ctx)
 
 	local have = { }
 	for _, key in ipairs(ctx.statKeys) do have[key] = true end
-	for _, key in ipairs({ "Spirit", "SpiritUnreserved", "DeflectionRating", "DeflectChance" }) do
+	for _, key in ipairs({
+		"Spirit", "SpiritUnreserved", "DeflectionRating", "DeflectChance",
+		"LifeLeechRateTotal", "EnergyShieldLeechRateTotal", "ManaLeechRateTotal",
+	}) do
 		if not have[key] then table.insert(ctx.statKeys, key) end
 	end
 end

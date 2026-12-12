@@ -1006,7 +1006,15 @@ return function(ctx)
 		end
 		table.sort(itemIds)
 		add("items", table.concat(itemIds, ","), table.concat(tab.itemOrderList, ","))
+		-- PoE2 groups can be disabled independently in each weapon set.
+		-- Check those flags both during calculator probes and after restores.
+		local function groupWeaponSets(setId, gi, group)
+			if group.set1 ~= nil or group.set2 ~= nil or group.set3 ~= nil then
+				add("groupWeaponSets", setId, gi, group.set1, group.set2, group.set3)
+			end
+		end
 		for gi, group in ipairs(build.skillsTab.socketGroupList) do
+			groupWeaponSets(build.skillsTab.activeSkillSetId, gi, group)
 			if byValue then
 				local vals = { }
 				for k, f in ipairs(GROUP_FIELDS) do vals[k] = tostring(group[f]) end
@@ -1030,6 +1038,7 @@ return function(ctx)
 			add("skillSet", setId, set and set.title, set and #set.socketGroupList)
 			if set and set.socketGroupList ~= skillsTab.socketGroupList then
 				for gi, group in ipairs(set.socketGroupList) do
+					groupWeaponSets(setId, gi, group)
 					local vals = { }
 					for k, f in ipairs(GROUP_FIELDS) do vals[k] = tostring(group[f]) end
 					add("setGroup", setId, gi, table.concat(vals, ","), #group.gemList)

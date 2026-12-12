@@ -859,6 +859,7 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
       'List every socket group (skill setup) with active gems, support gems, slot, label, and which group is the main skill. ' +
       'Each gem has its `index` in the group (the 1-based index swap_gem and evaluate_changes take), name, level and quality, plus `enabled: false` / `count` / `errMsg` only when they apply; ' +
       '`detail: "full"` returns every gem field (gem and skill ids, color, isSupport). ' +
+      'On Path of Exile 2, `source` identifies granted groups such as Default Attack. ' +
       'Path of Exile 2: gems also carry `family` (support family), `isLineage`, `superseded` (a later support of the same family in the group replaces it: Path of Building applies one per family), `corrupted` / `corruptLevel`, an active gem with several stat sets its `statSets` labels and chosen `statSet` (set_main_skill `statSet` changes it), and `spiritReservation`; `warnings` lists what Path of Building warns about (a lineage support socketed more than once in the build, more skill groups than skill slots).',
     inputSchema: {
       detail: detailSchema.optional().describe('"summary" (default) or "full" (every gem field).'),
@@ -873,6 +874,7 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
       slot: g.slotName,
       enabled: g.enabled,
       isMainSkill: g.isMainGroup,
+      ...(session.game === 'poe2' && g.source ? { source: g.source } : {}),
       activeGems: gems(g.gems.filter((gem) => !gem.isSupport)),
       supportGems: gems(g.gems.filter((gem) => gem.isSupport)),
     }));
