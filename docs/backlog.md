@@ -173,7 +173,7 @@ Raised by reviewers on 2026-11-13 (merged up to `c9b63635`) and left for later.
 - **Fixture is pinned to tree `3_13`** (`test/fixtures/OccVortex.xml`) with
   hardcoded gem names in `test/phase5-test.ts`; assert on structure, add a
   current-league fixture.
-- **No tests** for stdin-EOF shutdown, or that all tools are registered.
+- **No test** checks that all tools are registered.
   `test/` is not type-checked.
 - **Nightly run against PoB's `dev` branch** to catch internal API changes early.
 
