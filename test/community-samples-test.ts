@@ -41,6 +41,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { TrackedBridge } from './_tracked-bridge.js';
 import type { BuildSession } from '../src/build-session.js';
 import { encodeBuildCode } from '../src/build-source.js';
 import {
@@ -86,23 +87,6 @@ async function expectError<T extends Error>(p: Promise<unknown>, cls: new (...a:
   throw new Error(`${label}: expected an error`);
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function waitDead(pid: number): Promise<boolean> {
-  for (let i = 0; i < 40; i++) {
-    if (!pidAlive(pid)) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return false;
-}
-
 /** JSON with object keys sorted (Lua's pairs() order is not stable across processes). */
 function canonical(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
@@ -133,21 +117,16 @@ async function main(): Promise<void> {
   const masteriesXml = readFileSync(path.join(path.dirname(fixturePath), 'ConvertTreeMasteries.xml'), 'utf8').trim();
   const itemSetsXml = readFileSync(path.join(path.dirname(fixturePath), 'OccVortexItemSets.xml'), 'utf8').trim();
 
-  const temp: Array<{ bridge: LuaBridge; pid?: number }> = [];
+  const temp: TrackedBridge[] = [];
   // Runs once, right after the next temporary engine started (a write by "another call" mid-refresh).
   let onTemporaryStart: (() => Promise<void>) | null = null;
   const engine = new EngineManager({
     temporaryBridgeFactory: (p, o) => {
-      const bridge = new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults });
-      const rec: { bridge: LuaBridge; pid?: number } = { bridge };
-      temp.push(rec);
+      const bridge = new TrackedBridge(p, o.timeoutMs, { testFaults: o.testFaults });
+      temp.push(bridge);
       const start = bridge.start.bind(bridge);
       bridge.start = async () => {
-        try {
-          await start();
-        } finally {
-          rec.pid = bridge.getPid() ?? rec.pid;
-        }
+        await start();
         const hook = onTemporaryStart;
         onTemporaryStart = null;
         if (hook) await hook();
@@ -166,10 +145,7 @@ async function main(): Promise<void> {
     run(async (s) => JSON.stringify([await s.exportXML(), s.undoStackDepth(), liveBridge(s).getRecoveryState(), liveBridge(s).getSpawnCount()]));
   const allTempDead = async (label: string): Promise<void> => {
     assert(engine.temporaryEngineCount() === 0, `${label}: a temporary engine is still registered`);
-    for (const t of temp) {
-      assert(!t.bridge.isRunning(), `${label}: a temporary bridge still runs`);
-      if (t.pid !== undefined) assert(await waitDead(t.pid), `${label}: temporary LuaJIT process ${t.pid} is still alive`);
-    }
+    for (const bridge of temp) await bridge.assertStopped(label);
   };
 
   async function crossGameTests(): Promise<void> {
@@ -260,22 +236,13 @@ async function main(): Promise<void> {
       return;
     }
     const env2 = setupTestEnv('poe2');
-    const temp2: Array<{ bridge: LuaBridge; pid?: number }> = [];
+    const temp2: TrackedBridge[] = [];
     const engine2 = new EngineManager({
       game: 'poe2',
       env: { ...process.env, POB2_PATH: env2.paths.pobPath, LUAJIT_PATH: env2.paths.luajitPath },
       temporaryBridgeFactory: (p, o) => {
-        const bridge = new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game });
-        const rec: { bridge: LuaBridge; pid?: number } = { bridge };
-        temp2.push(rec);
-        const start = bridge.start.bind(bridge);
-        bridge.start = async () => {
-          try {
-            await start();
-          } finally {
-            rec.pid = bridge.getPid() ?? rec.pid;
-          }
-        };
+        const bridge = new TrackedBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game });
+        temp2.push(bridge);
         return bridge;
       },
     });
@@ -287,10 +254,7 @@ async function main(): Promise<void> {
       return eng.run(() => addSampleBuilds(eng, store, routed.args, opts)) as unknown as Promise<AddResult>;
     };
     const allDead = async (label: string): Promise<void> => {
-      for (const t of temp2) {
-        assert(!t.bridge.isRunning(), `${label}: a temporary PoE2 bridge still runs`);
-        if (t.pid !== undefined) assert(await waitDead(t.pid), `${label}: temporary LuaJIT process ${t.pid} is still alive`);
-      }
+      for (const bridge of temp2) await bridge.assertStopped(label);
       assert(engine2.temporaryEngineCount() === 0, `${label}: a PoE2 temporary engine is still registered`);
     };
     try {
