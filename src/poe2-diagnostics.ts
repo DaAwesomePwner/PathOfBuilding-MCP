@@ -15,7 +15,7 @@
  *     apply; unreserved Spirit is noted instead.
  */
 import type { DiagnosticCheck, EquippedItem, PassiveTreeInfo, SkillGroupInfo, WeaponSetStatus } from './build-session.js';
-import type { Stats } from './lua-bridge.js';
+import type { FixedCampaignReward, Stats } from './lua-bridge.js';
 import { toNumber } from './stat-values.js';
 
 /** PoB-PoE2 output keys the checks read besides the bridge's default stat list. */
@@ -43,6 +43,17 @@ export function runPoE2WeaponDiagnostics({
       (excluded.length ? `PoB excludes ${excluded.join(', ')} from calculations, including any defenses they grant.`
         : 'PoB excludes the selected weapon set from calculations.'),
     suggestion: 'Check the main skill’s weapon requirements and enabled sets in PoB. Use set_weapon_set to select a compatible set.',
+  }];
+}
+
+export function runPoE2CampaignDiagnostics(disabledFixed?: FixedCampaignReward[]): DiagnosticCheck[] {
+  if (!disabledFixed?.length) return [];
+  const missing = disabledFixed.map(({ label, stat }) => `${label} (${stat})`).join(', ');
+  return [{
+    category: 'resources',
+    severity: 'warning',
+    message: `PoB excludes these disabled fixed campaign rewards from calculations: ${missing}.`,
+    suggestion: 'Check get_config({ detail: "campaign" }). If you earned all fixed rewards, use set_config({ enableFixedCampaignRewards: true }).',
   }];
 }
 

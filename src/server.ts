@@ -166,7 +166,7 @@ tools.engine<{ source: string }>(
     description:
       'Load a Path of Building character from a build code (base64), pastebin.com URL, pobb.in URL or raw XML. Use new_build to start from scratch. ' +
       "The game comes from the build (a Path of Exile 2 build loads into the PoE2 engine) and becomes the active game; the reply carries `game`. A `game` argument that disagrees with the build is refused. " +
-      "PoE2 reports campaign rewards and the resistance penalty used by PoB. Check unselected choices before advising on resistances.",
+      "PoE2 reports campaign rewards and the resistance penalty used by PoB. Check disabled fixed rewards and unselected choices before advising on resistances.",
     inputSchema: {
       source: z
         .string()
@@ -1033,7 +1033,7 @@ tools.engine<{ detail?: 'raw' | 'full' | 'campaign' }>(
   {
     description:
       'Use `detail: "raw"` for current config inputs only (`raw`). The default also lists all options in `sections` with types, labels, values and valid choices. ' +
-      'PoE2 only, `detail: "campaign"` shows the resistance penalty and quest rewards including Act 4 choices. Use the returned keys and values in evaluate_changes or set_config.',
+      'PoE2 only, `detail: "campaign"` shows the resistance penalty and quest rewards including disabled fixed rewards and Act 4 choices. Use the returned keys and values in evaluate_changes or set_config.',
     inputSchema: {
       detail: z.enum(['raw', 'full', 'campaign']).optional().describe('Raw inputs, full metadata (default) or PoE2 campaign rewards.'),
     },
@@ -1045,20 +1045,28 @@ tools.engine<{ detail?: 'raw' | 'full' | 'campaign' }>(
   },
 );
 
-tools.engine<{ options: Record<string, boolean | number | string> }>(
+tools.engine<{ options?: Record<string, boolean | number | string>; enableFixedCampaignRewards?: boolean }>(
   'set_config',
   {
     description:
-      'PERMANENTLY apply config changes (with undo). Returns a categorized stat diff. Pair with `undo_last_change` to revert. Pass raw PoB config keys (e.g. {"enemyIsBoss":"Pinnacle","usePowerCharges":true}).',
+      'PERMANENTLY apply config changes (with undo). Returns a categorized stat diff. Pair with `undo_last_change` to revert. Pass raw PoB config keys (e.g. {"enemyIsBoss":"Pinnacle","usePowerCharges":true}) or enableFixedCampaignRewards: true (PoE2 only).',
     inputSchema: {
       options: z
         .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
-        .describe('Map of config key → value (boolean / number / string).'),
+        .optional()
+        .describe('Map of config key → value (boolean / number / string). Explicit values take precedence.'),
+      enableFixedCampaignRewards: z.boolean().optional().describe(
+        '[PoE2 only] Enable disabled fixed campaign rewards in one step and list them in enabledCampaignRewards. Keeps choice rewards and the resistance penalty unless overridden in options.',
+      ),
     },
   },
-  async ({ options }, session) => {
-    const result = await session.setConfigWithUndo(options);
-    return summarizeStatDiff(result, session.game);
+  async ({ options, enableFixedCampaignRewards }, session) => {
+    const result = await session.setConfigWithUndo(options, enableFixedCampaignRewards);
+    return {
+      ...(summarizeStatDiff(result, session.game) as object),
+      ...(result.enabledCampaignRewards && { enabledCampaignRewards: result.enabledCampaignRewards }),
+      ...(result.unchanged && { unchanged: true }),
+    };
   },
 );
 
@@ -1157,7 +1165,7 @@ tools.engine<{ focus?: 'defense' | 'offense' | 'qol' | 'balance' }>(
   {
     description:
       'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found. ' +
-      'Path of Exile 2: a warning under every focus identifies main skill weapon set overrides and excluded equipment. Resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical (category resources, reported under every focus), a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
+      'Path of Exile 2: warnings under every focus identify disabled fixed campaign rewards, main skill weapon set overrides and excluded equipment. Resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical (category resources, reported under every focus), a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
     inputSchema: {
       focus: z
         .enum(['defense', 'offense', 'qol', 'balance'])

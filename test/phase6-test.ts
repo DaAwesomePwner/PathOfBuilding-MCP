@@ -225,6 +225,10 @@ async function main(): Promise<void> {
     assert(isError(badResp), 'unknown config keys should be rejected');
     const badText = (badResp as { content?: ToolTextContent[] }).content?.[0]?.text ?? '';
     assert(badText.includes('someUnknownConfigKey'), `error should name the bad key, got: ${badText}`);
+    for (const args of [{}, { options: {} }]) {
+      const empty = await call(client, 'set_config', args);
+      assert(isError(empty), 'set_config needs non-empty options on PoE1');
+    }
     const cfgAfterBad = await getRawConfig(client);
     assert(JSON.stringify(cfgBeforeBad) === JSON.stringify(cfgAfterBad), 'rejected set_config must not change config');
     log('PASS: unknown config key rejected without side effects');

@@ -21,15 +21,15 @@
 //   5. End to end over MCP with game: 'poe2'.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { deepStrictEqual } from 'node:assert';
+import { deepStrictEqual, rejects } from 'node:assert';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BUFF_KEY_MAPS, BuildSession, SCENARIO_NAMES } from '../src/build-session.js';
+import { BUFF_KEY_MAPS, BuildSession, EngineRestartedError, SCENARIO_NAMES } from '../src/build-session.js';
 import { compareStatKeys } from '../src/compare-builds.js';
 import type { Game } from '../src/game.js';
-import { LuaBridge } from '../src/lua-bridge.js';
+import { type FixedCampaignReward, LuaBridge } from '../src/lua-bridge.js';
 import { resolvePaths } from '../src/paths.js';
 import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS } from '../src/poe2-presets.js';
 import { POE2_STAT_CATEGORIES, RESOURCE_STATS } from '../src/poe2-stats.js';
@@ -292,6 +292,7 @@ async function campaignChecks(
   deepStrictEqual(res.map((k) => before[k]), [-50, -50, -50]);
   assert(before.Spirit === 100 && baseline.campaign.resistancePenalty === -60, 'PoB defaults and penalty');
   const all = await campaign();
+  assert(!('disabledFixed' in all) && !('disabledFixed' in baseline.campaign), 'no disabled list on a default build');
   const full = (await call('get_config')).sections['Quest Rewards'];
   deepStrictEqual(all.rewards.map((r: any) => r.key), full.map((r: any) => r.key));
   for (const row of all.rewards) {
@@ -340,6 +341,88 @@ async function campaignChecks(
   deepStrictEqual((await call('reset_build')).campaign, loaded.campaign);
   await call('load_build', { source: (await exportXml()).content![0].text });
   deepStrictEqual(await stats(), saved);
+
+  // Model an import without quest_stats. Keep the chosen rewards and a non-default penalty.
+  const fixed: FixedCampaignReward[] = all.rewards.filter((r: any) => r.stat)
+    .map(({ key, label, area, stat }: FixedCampaignReward) => ({ key, label, area, stat }));
+  const off = Object.fromEntries(fixed.map(({ key }) => [key, false]));
+  await call('set_config', { options: { ...off, resistancePenalty: -30 } });
+  const imported = await call('load_build', { source: (await exportXml()).content![0].text });
+  const disabled = await campaign();
+  const help = 'set_config({ enableFixedCampaignRewards: true })';
+  for (const view of [imported.campaign, disabled]) {
+    deepStrictEqual(view.disabledFixed, fixed);
+    assert(view.note.includes(help) && view.note.includes('disabled'), 'explain how to enable fixed rewards');
+  }
+  const missing = await stats();
+  deepStrictEqual(res.map((k) => missing[k]), [-25, -25, -25]);
+  // PoB-PoE2 v0.25.0 reports 1 Spirit for this fixture without any Spirit rewards.
+  assert(missing.Spirit === 1 && missing.Life === 570, 'load honors disabled Spirit and Life');
+  const warnings = async (focus: string) => (await call('diagnose_build', { focus })).checks
+    .filter((c: any) => /fixed campaign rewards/i.test(c.message));
+  for (const focus of ['defense', 'offense', 'qol', 'balance']) {
+    const checks = await warnings(focus);
+    assert(checks.length === 1 && checks[0].severity === 'warning' && checks[0].suggestion.includes(help), focus);
+    for (const { label, stat } of fixed) assert(checks[0].message.includes(label) && checks[0].message.includes(stat), label);
+  }
+  const enable = { enableFixedCampaignRewards: true };
+  const report = fixed.map(({ key, label, stat }) => ({ key, label, stat }));
+  const enabled = await call('set_config', enable);
+  deepStrictEqual(enabled.enabledCampaignRewards, report);
+  deepStrictEqual(res.map((k) => enabled.diff.defense[k].delta), [10, 10, 10]);
+  assert(enabled.diff.resources.Spirit.delta === before.Spirit - missing.Spirit && enabled.keyDeltas.Life === before.Life - missing.Life, 'Spirit and Life diff');
+  const restored = await campaign();
+  assert(!('disabledFixed' in restored) && restored.resistancePenalty === -30, 'all fixed rewards enabled, penalty kept');
+  deepStrictEqual(restored.rewards, disabled.rewards.map((r: any) => r.stat ? { ...r, value: true } : r));
+  deepStrictEqual(await warnings('balance'), []);
+  const restoredStats = await stats();
+  assert(restoredStats.Spirit === before.Spirit && restoredStats.Life === before.Life, 'Spirit and Life restored');
+  const restoredXml = (await exportXml()).content![0].text;
+  const again = await call('set_config', enable);
+  assert(again.unchanged && again.keyDeltas.Life === 0, 'already enabled is a no-op');
+  deepStrictEqual(again.enabledCampaignRewards, []);
+  deepStrictEqual(again.diff, {});
+  await call('undo_last_change');
+  deepStrictEqual(await campaign(), disabled);
+  deepStrictEqual(await stats(), missing);
+
+  const partial = await call('set_config', { ...enable, options: { [fixed[0].key]: false, [fixed[1].key]: true } });
+  deepStrictEqual(partial.enabledCampaignRewards, report.slice(1));
+  deepStrictEqual((await campaign()).disabledFixed, fixed.slice(0, 1));
+  await call('undo_last_change');
+  deepStrictEqual(await campaign(), disabled);
+  await call('load_build', { source: restoredXml });
+  deepStrictEqual(await campaign(), restored);
+  deepStrictEqual(await stats(), restoredStats);
+}
+
+async function campaignReplay(bridge: LuaBridge): Promise<void> {
+  log('Campaign rewards: validation, journal and crash replay');
+  const session = new BuildSession(bridge);
+  await session.loadBuild(fixtureXml);
+  const { rewards } = (await session.getCampaignConfig()).campaign;
+  const fixed = rewards.filter((r) => r.stat);
+  await session.setConfigWithUndo(Object.fromEntries(fixed.map(({ key }) => [key, false])));
+  await session.loadBuild(await session.exportXML());
+  for (const options of [{ unknownKey: true }, { [fixed[0].key]: 'yes' }]) {
+    await unchanged('invalid merged options', session, bridge, () =>
+      expectUserError('invalid config', () => session.setConfigWithUndo(options, true), /config key/));
+  }
+  assert(bridge.committedCount() === 0, 'no rejected commands journaled');
+  const result = await session.setConfigWithUndo({ resistancePenalty: -30 }, true);
+  assert(result.enabledCampaignRewards?.length === fixed.length, 'all fixed rewards enabled');
+  const committed = await session.getCampaignConfig();
+  assert(committed.campaign.resistancePenalty === -30, 'explicit penalty applied');
+  await unchanged('already enabled', session, bridge, () => session.setConfigWithUndo({}, true));
+  assert(session.undoStackDepth() === 1 && bridge.committedCount() === 1, 'one undo and one journal entry');
+  const pid = bridge.getPid();
+  assert(pid !== undefined && bridge.isRunning(), 'test engine running');
+  process.kill(pid, 'SIGKILL');
+  const deadline = Date.now() + 10_000;
+  while (bridge.isRunning() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+  await rejects(session.getStats(), EngineRestartedError);
+  deepStrictEqual(await session.getCampaignConfig(), committed);
+  sameStats(await session.getStats(), result.after, 'campaign crash replay');
 }
 
 async function test5Mcp(): Promise<void> {
@@ -429,7 +512,7 @@ async function test5Mcp(): Promise<void> {
 
 async function main(): Promise<void> {
   await test1Keys();
-  for (const test of [test2Scenarios, test3Diagnostics, test4Categories]) {
+  for (const test of [test2Scenarios, test3Diagnostics, test4Categories, campaignReplay]) {
     const bridge = new LuaBridge(env.paths, 120_000, { game: 'poe2' });
     await bridge.start();
     try {

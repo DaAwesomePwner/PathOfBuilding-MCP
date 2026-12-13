@@ -415,6 +415,9 @@ async function main(): Promise<void> {
       assert(r.isError === true && pattern.test(msg) && !/Internal error/.test(msg), `${name} ${JSON.stringify(args)}: ${msg}`);
     };
     await poe2Only('allocate_nodes', { nodes: [2841], weaponSet: 1 }, /PoE2 only/);
+    for (const enableFixedCampaignRewards of [true, false]) {
+      await poe2Only('set_config', { enableFixedCampaignRewards, options: { usePowerCharges: true } }, /enableFixedCampaignRewards is PoE2 only/);
+    }
     const evalRes = JSON.parse(await text('evaluate_changes', { variants: [{ allocate: [], attribute: 'dex' }] })) as { results: Array<{ error?: string }> };
     assert(/PoE2 only/.test(evalRes.results[0].error ?? ''), `evaluate_changes attribute on PoE1: ${JSON.stringify(evalRes.results)}`);
     await poe2Only('find_best_next_nodes', { weaponSet: 2 }, /PoE2 only/);
