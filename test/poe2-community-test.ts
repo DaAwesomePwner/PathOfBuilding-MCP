@@ -546,11 +546,16 @@ async function test6Mcp(): Promise<void> {
     }
     const loaded = await call('load_build', { source: fixtureXml, game: 'poe2' });
     assert(!loaded.isError, `load_build: ${loaded.text}`);
-    const changed = fixtureXml.replace('level="70"', 'level="69"');
-    assert(changed !== fixtureXml, 'level edit of the fixture');
+    const lowerLevel = fixtureXml.replace('level="70"', 'level="69"');
+    assert(lowerLevel !== fixtureXml, 'level edit of the fixture');
+    const changed = lowerLevel.replace('</ConfigSet>',
+      '<Input name="questAct 4Halls Of The DeadNgamahu&#39;s Test" string="+5% to Fire Resistance"/></ConfigSet>');
     const cmp = await call('compare_builds', { source: changed, game: 'poe2' });
     assert(!cmp.isError && !cmp.text.includes('\n'), `compare_builds: ${cmp.text.slice(0, 300)}`);
-    const cmpOut = JSON.parse(cmp.text) as { meta: { a: { level: number }; b: { level: number } }; tree: { weaponSetNodes?: unknown } };
+    const cmpOut = JSON.parse(cmp.text) as {
+      meta: { a: { level: number }; b: { level: number } }; tree: { weaponSetNodes?: unknown }; stats: { FireResist: { delta: number } };
+    };
+    assert(cmpOut.stats.FireResist.delta === 5, 'the temporary engine loads the encoded quest choice');
     assert(cmpOut.meta.a.level === 70 && cmpOut.meta.b.level === 69 && cmpOut.tree.weaponSetNodes !== undefined, `compare_builds over MCP: ${cmp.text.slice(0, 300)}`);
     const add = await call('add_sample_builds', { sample: 'MCP PoE2', builds: [{ source: fixtureXml }, { source: changed }] });
     assert(!add.isError && JSON.parse(add.text).game === 'poe2', `add_sample_builds: ${add.text.slice(0, 300)}`);

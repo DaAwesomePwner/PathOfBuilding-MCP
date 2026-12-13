@@ -17,6 +17,8 @@ export interface BuildInfo {
   treeVersion?: string;
   /** Latest tree version known to the running PoB, when the bridge reports it. */
   latestTreeVersion?: string;
+  /** PoE2 config at load time only. Subsequent changes require a fresh read. */
+  campaign?: { resistancePenalty?: number; rewards: Record<string, string>; note: string };
   /**
    * Set only on a load result: the engine had stopped unexpectedly and was
    * restarted for this load (the one-time strike notice for that path).

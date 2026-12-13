@@ -248,9 +248,9 @@ async function probeThenRestore<T>(probe: () => Promise<T>, restore: () => Promi
   return result;
 }
 
-/** A load result's one-time engine-restart note is not part of the cached build info. */
-function withoutRestartNote(info: BuildInfo): BuildInfo {
-  const { engineRestart: _note, ...rest } = info;
+/** Keep transient load state out of the cached build info. */
+function cachedBuildInfo(info: BuildInfo): BuildInfo {
+  const { engineRestart: _note, campaign: _campaign, ...rest } = info;
   return rest;
 }
 
@@ -540,7 +540,7 @@ export class BuildSession {
     // `newBuild`: a new_build request's expected result (the bridge adds it to the load's info).
     const { newBuild, ...info } = (await this.bridge.loadBuildXML(xml)) as BuildInfo & { newBuild?: NewBuildExpected };
     this.originalXML = xml;
-    this.buildInfo = withoutRestartNote(info);
+    this.buildInfo = cachedBuildInfo(info);
     this.configMetaCache = null;
     this.undoStack.length = 0;
     this.undoClearedByRestart = false;
@@ -2877,6 +2877,18 @@ export class BuildSession {
 
   async getRawConfig(): Promise<Record<string, unknown>> {
     return this.withLock(() => this.bridge.getConfig());
+  }
+
+  async getCampaignConfig() {
+    if (this.game !== 'poe2') throw new UserError('Campaign rewards require Path of Exile 2.');
+    return this.withLock(async () => {
+      const { campaign } = await this.bridge.send<{ campaign: {
+        resistancePenalty?: number;
+        rewards: Array<{ key: string; label: string; area: string; value: boolean | string; stat?: string; validValues?: string[] }>;
+        note: string;
+      } }>({ cmd: 'getCampaign' });
+      return { campaign };
+    });
   }
 
   async getConfigOrganized(): Promise<OrganizedConfig> {

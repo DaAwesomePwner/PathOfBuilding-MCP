@@ -89,7 +89,9 @@ async function main(): Promise<void> {
     log(`PASS: phase6 tools registered (total tools: ${tools.length})`);
 
     log('Loading build');
-    await call(client, 'load_build', { source: xml });
+    const loaded = JSON.parse(extractText(await call(client, 'load_build', { source: xml })));
+    assert(!('campaign' in loaded), 'PoE1 load reply has no PoE2 rewards');
+    assert(isError(await call(client, 'get_config', { detail: 'campaign' })), 'PoE2 campaign view refused on PoE1');
     const baseline = await getKeyStats(client);
     log(`Baseline: Life=${baseline.Life}, DPS=${baseline.CombinedDPS}, EHP=${baseline.TotalEHP}`);
 
