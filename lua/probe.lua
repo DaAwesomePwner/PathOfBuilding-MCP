@@ -966,6 +966,8 @@ return function(ctx)
 		for nodeId, effectId in pairs(build.spec.masterySelections or { }) do masteries[#masteries + 1] = nodeId .. "=" .. tostring(effectId) end
 		table.sort(masteries)
 		add("masteries", table.concat(masteries, ","))
+		-- Include the selection on both games, even for two empty sets.
+		add("activeWeaponSet", ctx.selectedWeaponSet(), build.calcsTab.mainEnv.weaponSet)
 		-- PoB-PoE2 only (PoB has no node allocMode): the allocated nodes'
 		-- weapon sets and the attribute choices (hash overrides) by name.
 		if build.spec.allocMode ~= nil then
@@ -976,8 +978,6 @@ return function(ctx)
 			end
 			table.sort(modes)
 			add("weaponSets", table.concat(modes, ","))
-			local itemSet = build.itemsTab.activeItemSet
-			add("activeWeaponSet", itemSet.weaponSet or (itemSet.useSecondWeaponSet and 2 or 1), build.calcsTab.mainEnv.weaponSet)
 			local overrides = { }
 			for nodeId, node in pairs(build.spec.hashOverrides or { }) do
 				overrides[#overrides + 1] = nodeId .. "=" .. tostring(node.dn) .. (byValue and "" or ("@" .. tostring(node)))
@@ -1122,6 +1122,10 @@ return function(ctx)
 		-- variant is applied (such variants always take the fallback path).
 		local socketItems = 0
 		for _, p in ipairs(parsedItems) do
+			-- Full fallback snapshots items AND skills (including set1/2/3).
+			-- Keep this separate from itemReason: reconciliation alone cannot
+			-- add/remove groups and does not invalidate a mainSkill index.
+			if ctx.gameCompat.weaponProbeReason then reason = reason or ctx.gameCompat.weaponProbeReason(p.slot) end
 			if p.slot.nodeId then socketItems = socketItems + 1 end
 		end
 		local mayAllocate = #addList + #masteries > 0

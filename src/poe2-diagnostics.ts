@@ -14,7 +14,7 @@
  *   - The PoE1 quality-of-life checks (Flame Dash, guard skills) do not
  *     apply; unreserved Spirit is noted instead.
  */
-import type { DiagnosticCheck, PassiveTreeInfo, SkillGroupInfo } from './build-session.js';
+import type { DiagnosticCheck, EquippedItem, PassiveTreeInfo, SkillGroupInfo, WeaponSetStatus } from './build-session.js';
 import type { Stats } from './lua-bridge.js';
 import { toNumber } from './stat-values.js';
 
@@ -29,6 +29,22 @@ export const POE2_DIAGNOSTIC_EXTRA_STATS = [
 
 const pct = (n: Stats[string]): number => Math.round(toNumber(n));
 const has = (stats: Stats, key: string): boolean => typeof stats[key] === 'number';
+
+export function runPoE2WeaponDiagnostics({
+  items, selectedWeaponSet, effectiveWeaponSet,
+}: WeaponSetStatus & { items: EquippedItem[] }): DiagnosticCheck[] {
+  if (selectedWeaponSet === effectiveWeaponSet) return [];
+  const excluded = items.filter((item) => item.weaponSet === selectedWeaponSet && item.active === false)
+    .map((item) => item.slot);
+  return [{
+    category: 'defense',
+    severity: 'warning',
+    message: `Weapon set ${selectedWeaponSet} is selected, but the main skill uses weapon set ${effectiveWeaponSet}. ` +
+      (excluded.length ? `PoB excludes ${excluded.join(', ')} from calculations, including any defenses they grant.`
+        : 'PoB excludes the selected weapon set from calculations.'),
+    suggestion: 'Check the main skill’s weapon requirements and enabled sets in PoB. Use set_weapon_set to select a compatible set.',
+  }];
+}
 
 export function runPoE2DefenseDiagnostics(stats: Stats): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];

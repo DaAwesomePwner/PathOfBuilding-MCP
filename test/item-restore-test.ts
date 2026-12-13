@@ -40,7 +40,7 @@
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { BuildSession } from '../src/build-session.js';
+import { BuildSession, EngineRestartedError } from '../src/build-session.js';
 import { LuaBridge, Stats } from '../src/lua-bridge.js';
 import { UserError } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
@@ -792,6 +792,42 @@ async function main(): Promise<void> {
     }
     log('PASS: the first failed load keeps undo working back to the loaded build');
 
+    log('Test 15: weapon set selection, undo, replay and export');
+    await session.loadBuild(occXml);
+    const original = await buildState(session);
+    const snapshot = await session.snapshotAll();
+    assert(snapshot.items.useSecondWeaponSet === false, 'first weapon set captured');
+    await expectUserError('third set', () => session.setWeaponSet(3), 'unavailable');
+    await expectUserError('invalid selection', () => session.setWeaponSet(0), 'weaponSet');
+    const selected = await session.setWeaponSet(2);
+    assert(selected.selectedWeaponSet === 2 && selected.effectiveWeaponSet === 2 && !selected.unchanged &&
+      Object.keys(selected.diff).length > 0, 'second set changes stats');
+    assert((await session.setWeaponSet(2)).unchanged && session.undoStackDepth() === 1 && bridge.committedCount() === 1,
+      'only the changed selection is recorded');
+    const { useSecondWeaponSet: _old, ...legacy } = snapshot.items;
+    const restored = await bridge.send<{ exact: boolean }>({ cmd: 'restoreItemsState', state: legacy });
+    assert(restored.exact && (await session.snapshotAll()).items.useSecondWeaponSet, 'legacy snapshot leaves selection alone');
+    await session.undoLastChange();
+    assertSameBuild('undo selection', await buildState(session), original);
+    assert(bridge.committedCount() === 0, 'undo clears journal');
+
+    const added = await session.swapItemWithDiff('Weapon 1 Swap', STAFF);
+    const removed = await session.unequipItemWithDiff('Weapon 1 Swap');
+    assert(added.note?.includes('uses weapon set 1') && removed.note?.includes('uses weapon set 1'), 'inactive slot notes');
+    await session.undoLastChange();
+    await session.undoLastChange();
+    await session.setWeaponSet(2);
+    const second = await buildState(session);
+    const pid = bridge.getPid();
+    assert(pid, 'engine running');
+    process.kill(pid, 'SIGKILL');
+    const deadline = Date.now() + 10_000;
+    while (bridge.isRunning() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+    const notice = await session.getStats().catch((error: unknown) => error);
+    assert(notice instanceof EngineRestartedError && /build was restored/.test(notice.message), 'restart notice');
+    assertSameBuild('selection replay', await buildState(session), second, 'rebuilt');
+    await session.loadBuild(await session.exportXML());
+    assert((await session.validSlotsWithWeaponSets()).effectiveWeaponSet === 2, 'second set survives export');
     log('ALL ITEM RESTORE TESTS PASSED');
   } finally {
     await bridge.shutdown();
