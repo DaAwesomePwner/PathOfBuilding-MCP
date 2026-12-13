@@ -276,6 +276,72 @@ async function test4Categories(bridge: LuaBridge): Promise<void> {
 
 interface ToolResult { content?: { type: string; text: string }[]; isError?: boolean }
 
+async function campaignChecks(
+  call: (name: string, args?: Record<string, unknown>) => Promise<Record<string, any>>,
+  exportXml: () => Promise<ToolResult>,
+): Promise<void> {
+  const xml = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8');
+  const campaign = async () => (await call('get_config', { detail: 'campaign' })).campaign;
+  const res = ['FireResist', 'ColdResist', 'LightningResist'];
+  const stats = async () => (await call('get_stats', { stats: [...res, 'Spirit', 'Life', 'Mana', 'Str'] })).stats;
+  const fresh = await call('new_build', { className: 'Shadow' });
+  const fire = "Act 4 - Ngamahu's Test";
+  assert(fresh.campaign.rewards[fire] === 'None', 'no choice inferred for a blank build');
+  const baseline = await call('load_build', { source: xml });
+  const before = await stats();
+  deepStrictEqual(res.map((k) => before[k]), [-50, -50, -50]);
+  assert(before.Spirit === 100 && baseline.campaign.resistancePenalty === -60, 'PoB defaults and penalty');
+  const all = await campaign();
+  const full = (await call('get_config')).sections['Quest Rewards'];
+  deepStrictEqual(all.rewards.map((r: any) => r.key), full.map((r: any) => r.key));
+  for (const row of all.rewards) {
+    const entry = full.find((r: any) => r.key === row.key);
+    deepStrictEqual(row.value, entry.value);
+    if (row.stat) assert(baseline.campaign.rewards[row.label] === row.stat, row.key);
+    else deepStrictEqual(row.validValues, entry.validValues.map((v: any) => v.val));
+  }
+
+  // Re-serialized XML can encode apostrophes, line breaks and tabs numerically.
+  const example = '<Notes><![CDATA[<Input name="questExample&#39;s Test"/>]]></Notes>';
+  const source = xml.replace('</Build>', '</Build>' + example).replace('<ConfigSet id="1" title="Default"/>', [
+    '<ConfigSet id="1" title="Default">',
+    '<Input name="questAct 4Halls Of The DeadNgamahu&#39;s Test" string="+5% to Fire Resistance"/>',
+    '<Input name="questAct 4Halls Of The DeadTasalio&#x27;s Test" string="+5% to Cold Resistance"/>',
+    '<Input name="questAct 4Halls Of The DeadTawhoa&apos;s Test" string="+5% to Lightning Resistance"/>',
+    '<Input name="questAct 2Valley of the TitansMedallion" string="30% increased Charm Charges Gained&#10;&#x9;+1 Charm Slot"/>',
+    '<Input name="questAct 1FreythornKing In The Mists" boolean="false"/>',
+    '</ConfigSet>',
+  ].join('\n'));
+  const loaded = await call('load_build', { source });
+  assert(loaded.campaign.rewards[fire] === '+5% to Fire Resistance', 'saved Act 4 choice');
+  assert(loaded.campaign.rewards['Act 1 - King In The Mists'] === 'Disabled', 'disabled reward');
+  assert(loaded.campaign.rewards['Act 2 - Medallion'] === '30% increased Charm Charges Gained\n\t+1 Charm Slot', 'multiline reward');
+  const saved = await stats();
+  deepStrictEqual(res.map((k) => saved[k]), [-45, -45, -45]);
+  assert(saved.Spirit === 70, 'disabled Spirit is excluded');
+  assert((await exportXml()).content![0].text.includes('questExample&amp;#39;s Test'), 'preserve literal XML in notes');
+  const key = all.rewards.find((r: any) => r.label === fire).key;
+  const options = {
+    [key]: '+5 to Strength', 'questInterlude 2QimahSeven Pillars': '+5% to all Elemental Resistances',
+    'questAct 4Eye of HinekoraSilent Hall': false, 'questInterlude 2Khari CrossingMolten Shrine': false,
+  };
+  const probe = await call('evaluate_changes', { stats: res, rankBy: 'FireResist', variants: [{ config: options }] });
+  deepStrictEqual(res.map((k) => probe.results[0].delta[k]), [0, 5, 5]);
+  deepStrictEqual(await stats(), saved);
+  await call('set_config', { options });
+  const changed = await stats();
+  deepStrictEqual(res.map((k) => changed[k]), [-45, -40, -40]);
+  assert(changed.Str === saved.Str + 5 && changed.Life < saved.Life && changed.Mana < saved.Mana, 'alternative and fixed rewards');
+  assert((await campaign()).rewards.find((r: any) => r.key === key).value === '+5 to Strength', 'live choice');
+  await call('undo_last_change');
+  deepStrictEqual(await stats(), saved);
+  await call('set_config', { options: { resistancePenalty: -30 } });
+  assert((await campaign()).resistancePenalty === -30 && (await stats()).FireResist === -15, 'Act 4 penalty and selected bonus');
+  deepStrictEqual((await call('reset_build')).campaign, loaded.campaign);
+  await call('load_build', { source: (await exportXml()).content![0].text });
+  deepStrictEqual(await stats(), saved);
+}
+
 async function test5Mcp(): Promise<void> {
   log('Test 5: end to end over MCP (game: poe2)');
   for (const t of ['toggle_buffs', 'simulate_scenario', 'compare_scenarios', 'list_scenarios', 'diagnose_build', 'get_stats']) {
@@ -353,6 +419,7 @@ async function test5Mcp(): Promise<void> {
     for (const key of ['LifeLeechRateTotal', 'ManaLeechRateTotal']) {
       assert(changed.diff.sustain[key]?.delta === sustain[key], `set_config reports the change from zero for ${key}`);
     }
+    await campaignChecks(call, exportXml);
   } finally {
     await client.close();
     rmSync(configDir, { recursive: true, force: true });

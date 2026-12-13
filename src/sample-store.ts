@@ -19,9 +19,10 @@ export const SAMPLE_SNAPSHOT_FORMAT = 1;
  * The snapshot format of each game's samples. PoE2 snapshots gained weapon
  * sets, attribute choices, granted passives, runes and stat sets (format 2);
  * format 3 tracks the calculated weapon set and shared passive point totals.
+ * Format 4 re-reads PoE2 quest keys and values containing numeric XML references.
  * PoE1 snapshots did not change, so PoE1 samples are not re-read.
  */
-export const SAMPLE_SNAPSHOT_FORMATS: Readonly<Record<Game, number>> = { poe1: SAMPLE_SNAPSHOT_FORMAT, poe2: 3 };
+export const SAMPLE_SNAPSHOT_FORMATS: Readonly<Record<Game, number>> = { poe1: SAMPLE_SNAPSHOT_FORMAT, poe2: 4 };
 
 export function sampleSnapshotFormat(game: Game): number {
   return SAMPLE_SNAPSHOT_FORMATS[game];

@@ -165,7 +165,8 @@ tools.engine<{ source: string }>(
   {
     description:
       'Load a Path of Building character from a build code (base64), pastebin.com URL, pobb.in URL or raw XML. Use new_build to start from scratch. ' +
-      "The game comes from the build (a Path of Exile 2 build loads into the PoE2 engine) and becomes the active game; the reply carries `game`. A `game` argument that disagrees with the build is refused.",
+      "The game comes from the build (a Path of Exile 2 build loads into the PoE2 engine) and becomes the active game; the reply carries `game`. A `game` argument that disagrees with the build is refused. " +
+      "PoE2 reports campaign rewards and the resistance penalty used by PoB. Check unselected choices before advising on resistances.",
     inputSchema: {
       source: z
         .string()
@@ -180,6 +181,7 @@ tools.engine<{ source: string }>(
     const info = await session.loadBuild(source);
     return {
       status: 'loaded',
+      ...(info.campaign && { campaign: info.campaign }),
       class: info.class,
       ascendancy: info.ascendancy,
       level: info.level,
@@ -223,6 +225,7 @@ tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: st
     const info = (await session.newBuild(args)) as BuildInfo & { secondaryAscendancy?: string };
     return {
       status: 'created',
+      ...(info.campaign && { campaign: info.campaign }),
       class: info.class,
       ascendancy: info.ascendancy,
       ...(info.secondaryAscendancy ? { secondaryAscendancy: info.secondaryAscendancy } : {}),
@@ -242,6 +245,7 @@ tools.engine<{
     description:
       'Get calculated stats for the currently loaded build, organized by category. Categories: offense, defense, sustain, charges, attributes, movement, resources (unreserved Life / Mana, Spirit, Rage). Returns only non-zero stats. ' +
       "Each game has its own keys per category (Path of Exile 2: deflection, evade chances, stun / ailment thresholds, per-type maximum hits, missing resistance to the cap, Spirit; no spell suppression or dodge). " +
+      "PoE2 already includes configured campaign bonuses. Check get_config with detail 'campaign' for missing choices. " +
       'Pass `stats` instead to read exactly those Path of Building output keys (any key PoB calculates, e.g. ["CombinedDPS","Life","CritChance"]): the result is then `{ stats: { key: value } }` with null for a key PoB does not have, and `categories` is ignored.',
     inputSchema: {
       categories: z
@@ -1021,17 +1025,19 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
 // Phase 6 tools: configuration and combat scenarios
 // ---------------------------------------------------------------------------
 
-tools.engine<{ detail?: 'raw' | 'full' }>(
+tools.engine<{ detail?: 'raw' | 'full' | 'campaign' }>(
   'get_config',
   {
     description:
-      'Use `detail: "raw"` for current config inputs only (`raw`). The default also lists all options in `sections` with types, labels, values and valid choices.',
+      'Use `detail: "raw"` for current config inputs only (`raw`). The default also lists all options in `sections` with types, labels, values and valid choices. ' +
+      'PoE2 only, `detail: "campaign"` shows the resistance penalty and quest rewards including Act 4 choices. Use the returned keys and values in evaluate_changes or set_config.',
     inputSchema: {
-      detail: z.enum(['raw', 'full']).optional().describe('Return raw inputs only or include full option metadata (default).'),
+      detail: z.enum(['raw', 'full', 'campaign']).optional().describe('Raw inputs, full metadata (default) or PoE2 campaign rewards.'),
     },
   },
   async ({ detail }, session) => {
     if (detail === 'raw') return { raw: await session.getRawConfig() };
+    if (detail === 'campaign') return session.getCampaignConfig();
     return session.getConfigOrganized();
   },
 );
@@ -1278,6 +1284,7 @@ tools.engine<Record<string, never>>(
     const info = await session.resetBuild();
     return {
       status: 'reset',
+      ...(info.campaign && { campaign: info.campaign }),
       class: info.class,
       ascendancy: info.ascendancy,
       level: info.level,

@@ -29,6 +29,7 @@
 --     spec.allocNodes and each node's allocMode exactly as that Save collects
 --     them, for the duration of one save (no PoB file is changed).
 --   statKeys: PoE2 outputs (Spirit, deflection).
+--   lua/poe2/campaign.lua: quest inputs on load and the live reward list.
 --   lua/poe2/tree.lua: weapon-set passives, attribute node choices, the
 --     setAttributeNodes command (gameCompat.treeOptions and the allocation
 --     hooks, afterCommand, fingerprintLines).
@@ -49,6 +50,7 @@ return function(ctx)
 	local userError = ctx.userError
 	local basics = ctx.basics
 
+	dofile(ctx.dir .. "/campaign.lua")(ctx)
 	dofile(ctx.dir .. "/tree.lua")(ctx)
 	dofile(ctx.dir .. "/items.lua")(ctx)
 	dofile(ctx.dir .. "/skills.lua")(ctx)
