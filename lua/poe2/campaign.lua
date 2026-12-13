@@ -29,6 +29,10 @@ local function campaign(detail)
 			local key = "quest" .. q.Description .. q.Area .. q.Info
 			local value = input[key]
 			local label = q.Description .. " - " .. q.Info
+			if q.Stat and not value then
+				result.disabledFixed = result.disabledFixed or {}
+				table.insert(result.disabledFixed, { key = key, label = label, area = q.Area, stat = q.Stat })
+			end
 			if detail then
 				local row = { key = key, label = label, area = q.Area, value = value, stat = q.Stat }
 				if q.Options then
@@ -47,10 +51,18 @@ local function campaign(detail)
 	result.note = "Stats use PoB's configured rewards and resistance penalty. Defaults may differ from the character. "
 		.. "None means no choice selected. " .. (detail and "Use key and value with set_config or evaluate_changes."
 			or "Check choices with get_config detail 'campaign'.")
+	if result.disabledFixed then
+		result.note = result.note .. " Some fixed campaign rewards are disabled. If earned, re-enable them with set_config({ enableFixedCampaignRewards: true })."
+	end
 	return result
 end
 
 return function(ctx)
+	function ctx.gameCompat.diagnoseCampaign()
+		local current = campaign(false)
+		return current and current.disabledFixed
+	end
+
 	local load = ctx.DISPATCH.loadXML.handler
 	ctx.DISPATCH.loadXML.handler = function(cmd)
 		if cmd.xml then cmd.xml = questInputs(cmd.xml) end

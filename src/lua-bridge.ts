@@ -8,6 +8,20 @@ import { inspectPoBInstall } from './pob-install.js';
 import { startTimer } from './timing.js';
 import { UserError } from './validation.js';
 
+export interface FixedCampaignReward {
+  key: string;
+  label: string;
+  area: string;
+  stat: string;
+}
+
+interface Campaign<Rewards> {
+  resistancePenalty?: number;
+  rewards: Rewards;
+  disabledFixed?: FixedCampaignReward[];
+  note: string;
+}
+
 export interface BuildInfo {
   class?: string;
   ascendancy?: string;
@@ -18,7 +32,7 @@ export interface BuildInfo {
   /** Latest tree version known to the running PoB, when the bridge reports it. */
   latestTreeVersion?: string;
   /** PoE2 config at load time only. Subsequent changes require a fresh read. */
-  campaign?: { resistancePenalty?: number; rewards: Record<string, string>; note: string };
+  campaign?: Campaign<Record<string, string>>;
   /**
    * Set only on a load result: the engine had stopped unexpectedly and was
    * restarted for this load (the one-time strike notice for that path).
@@ -441,6 +455,13 @@ export class LuaBridge {
   async getConfig(): Promise<Record<string, unknown>> {
     const result = await this.send<{ ok: true; config: Record<string, unknown> }>({ cmd: 'getConfig' });
     return result.config;
+  }
+
+  async getCampaign() {
+    const { campaign } = await this.send<{ campaign: Campaign<Array<{
+      key: string; label: string; area: string; value: boolean | string; stat?: string; validValues?: string[];
+    }>> }>({ cmd: 'getCampaign' });
+    return campaign;
   }
 
   async setConfig(options: Record<string, unknown>): Promise<Stats> {

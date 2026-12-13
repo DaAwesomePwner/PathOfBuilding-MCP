@@ -6739,6 +6739,7 @@ local DISPATCH = {
 	diagnoseSnapshot = {
 		handler = function(_cmd)
 			return slotChecks.weaponSetStatus({
+				disabledFixed = gameCompat.diagnoseCampaign and gameCompat.diagnoseCampaign(),
 				stats = getStats(),
 				items = listEquippedItems(),
 				groups = getSocketGroups(),

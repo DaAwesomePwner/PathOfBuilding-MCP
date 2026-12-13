@@ -1,13 +1,13 @@
 import type { WeaponSet } from './poe2-tree.js';
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
-import { BuildInfo, EngineCommandError, LuaBridge, Stats } from './lua-bridge.js';
+import { BuildInfo, EngineCommandError, FixedCampaignReward, LuaBridge, Stats } from './lua-bridge.js';
 import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
   POE2_DIAGNOSTIC_EXTRA_STATS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
-  runPoE2WeaponDiagnostics,
+  runPoE2CampaignDiagnostics, runPoE2WeaponDiagnostics,
 } from './poe2-diagnostics.js';
 import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
 import {
@@ -2908,14 +2908,7 @@ export class BuildSession {
 
   async getCampaignConfig() {
     if (this.game !== 'poe2') throw new UserError('Campaign rewards require Path of Exile 2.');
-    return this.withLock(async () => {
-      const { campaign } = await this.bridge.send<{ campaign: {
-        resistancePenalty?: number;
-        rewards: Array<{ key: string; label: string; area: string; value: boolean | string; stat?: string; validValues?: string[] }>;
-        note: string;
-      } }>({ cmd: 'getCampaign' });
-      return { campaign };
-    });
+    return this.withLock(async () => ({ campaign: await this.bridge.getCampaign() }));
   }
 
   async getConfigOrganized(): Promise<OrganizedConfig> {
@@ -2963,9 +2956,31 @@ export class BuildSession {
    * the change can be reverted via undoLastChange.
    */
   async setConfigWithUndo(
-    options: Record<string, unknown>,
-  ): Promise<StatDiffResult> {
+    explicit: Record<string, unknown> = {},
+    enableFixedCampaignRewards?: boolean,
+  ): Promise<ConfigChangeResult> {
+    if (enableFixedCampaignRewards !== undefined && this.game !== 'poe2') {
+      throw new UserError('enableFixedCampaignRewards is PoE2 only.');
+    }
+    if (!enableFixedCampaignRewards && !Object.keys(explicit).length) {
+      throw new UserError('set_config requires non-empty options or enableFixedCampaignRewards: true (PoE2 only).');
+    }
     return this.withLock(async () => {
+      // Resolve disabled rewards once under the lock. Replay gets only concrete config keys.
+      const options = { ...explicit };
+      const result: Pick<ConfigChangeResult, 'enabledCampaignRewards'> = {};
+      if (enableFixedCampaignRewards) {
+        const { disabledFixed = [] } = await this.bridge.getCampaign();
+        result.enabledCampaignRewards = [];
+        for (const { key, label, stat } of disabledFixed) {
+          if (!Object.hasOwn(options, key)) options[key] = true;
+          if (options[key] === true) result.enabledCampaignRewards.push({ key, label, stat });
+        }
+        if (!Object.keys(options).length) {
+          const before = await this.bridge.getStats();
+          return { before, after: before, diff: {}, unchanged: true, ...result };
+        }
+      }
       // Validate before the undo push so a rejected call changes nothing.
       await this.validateConfigOptionsUnlocked(options);
       const entry: UndoEntry = { kind: 'config', snapshot: await this.snapshotConfigUnlocked() };
@@ -2978,9 +2993,9 @@ export class BuildSession {
         if (this.bridge.isRunning()) this.pushUndoEntryUnlocked(entry, journal);
         throw err;
       }
-      return this.commitAfterUnlocked(entry, journal, { cmd: 'setConfig', options: { ...options } }, async () => {
+      return this.commitAfterUnlocked(entry, journal, { cmd: 'setConfig', options }, async () => {
         const after = await this.bridge.getStats();
-        return { before, after, diff: computeDiff(before, after), ...(await this.commitNoteUnlocked()) };
+        return { before, after, diff: computeDiff(before, after), ...result, ...(await this.commitNoteUnlocked()) };
       });
     });
   }
@@ -3110,6 +3125,7 @@ export class BuildSession {
     return this.withLock(async () => {
       const snap = await this.bridge.send<WeaponSetStatus & {
         ok: true;
+        disabledFixed?: FixedCampaignReward[];
         stats: Stats;
         items: EquippedItem[];
         groups: SkillGroupInfo[];
@@ -3143,6 +3159,7 @@ export class BuildSession {
 
       if (poe2) {
         checks.push(...runPoE2WeaponDiagnostics(snap));
+        checks.push(...runPoE2CampaignDiagnostics(snap.disabledFixed));
         // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
         checks.push(...runPoE2ResourceDiagnostics(diagStats));
         if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
@@ -3715,6 +3732,11 @@ export interface StatDiffResult {
   diff: StatDiff;
   /** Calculation caveats, including inactive slots and main-skill weapon set overrides. */
   note?: string;
+}
+
+export interface ConfigChangeResult extends StatDiffResult {
+  enabledCampaignRewards?: Omit<FixedCampaignReward, 'area'>[];
+  unchanged?: boolean;
 }
 
 export interface ComparisonCandidate {
