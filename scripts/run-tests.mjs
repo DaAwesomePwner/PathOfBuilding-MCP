@@ -11,7 +11,7 @@
 // not interleave. Exit code is 1 when any script fails.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,11 +73,18 @@ function fail(message) {
 function discover() {
   const scripts = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).scripts ?? {};
   const tests = new Map();
+  const files = new Set(readdirSync(path.join(root, 'test')).map((file) => `test/${file}`));
   for (const [name, command] of Object.entries(scripts)) {
-    if (!name.startsWith('test:') || name === 'test:all') continue;
+    // Both aggregate scripts invoke this runner. Only schedule individual tests.
+    if (!name.startsWith('test:') || name === 'test:all' || name === 'test:fast') continue;
     const m = /^tsx (test\/[\w.-]+\.ts)$/.exec(command);
     if (!m) fail(`cannot run "${name}": expected "tsx test/<file>.ts", got "${command}"`);
+    if (!files.has(m[1])) fail(`"${name}" refers to missing file ${m[1]}`);
     tests.set(name.slice('test:'.length), m[1]);
+  }
+  const registered = new Set(tests.values());
+  for (const file of files) {
+    if (file.endsWith('-test.ts') && !registered.has(file)) fail(`register ${file} as a test:* script in package.json`);
   }
   return tests;
 }
@@ -119,9 +126,18 @@ function runOne(name, file) {
     running.add(child);
     child.stdout.on('data', (c) => chunks.push(c));
     child.stderr.on('data', (c) => chunks.push(c));
-    const done = (code, note) => resolve({
-      name, code, note, seconds: (Date.now() - started) / 1000, output: Buffer.concat(chunks).toString('utf8'),
-    });
+    const done = (code, note) => {
+      const output = Buffer.concat(chunks).toString('utf8');
+      // Match the line prefix from test/_skip.ts, even for a skipped part of a suite.
+      let status = code === 0 ? 'ok' : 'FAILED';
+      if (code === 0 && /^SKIPPED\b/m.test(output)) {
+        if (process.env.REQUIRE_POB === '1') {
+          status = 'FAILED';
+          note = 'REQUIRE_POB=1 forbids skips';
+        } else status = 'SKIPPED';
+      }
+      resolve({ name, status, code, note, seconds: (Date.now() - started) / 1000, output });
+    };
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; killTree(child); }, SCRIPT_TIMEOUT_MS);
     child.on('error', (e) => { clearTimeout(timer); running.delete(child); done(1, `could not start: ${e.message}`); });
@@ -136,10 +152,11 @@ function runOne(name, file) {
 
 function report(result) {
   const inActions = process.env.GITHUB_ACTIONS === 'true';
-  const status = result.code === 0 ? 'ok' : `FAILED (exit ${result.code}${result.note ? `, ${result.note}` : ''})`;
+  const details = [result.code && `exit ${result.code}`, result.note].filter(Boolean).join(', ');
+  const status = details ? `${result.status} (${details})` : result.status;
   const title = `test:${result.name} — ${status} — ${result.seconds.toFixed(1)}s`;
   // A failed script's output stays outside a folded group so it is seen at once.
-  const fold = inActions && result.code === 0;
+  const fold = inActions && result.status === 'ok';
   console.log(fold ? `::group::${title}` : `\n===== ${title} =====`);
   process.stdout.write(result.output.endsWith('\n') || result.output === '' ? result.output : `${result.output}\n`);
   if (fold) console.log('::endgroup::');
@@ -177,12 +194,13 @@ await new Promise((resolve) => {
 });
 for (const name of alone) await run(name);
 
-const failed = results.filter((r) => r.code !== 0);
-const skipped = results.filter((r) => r.code === 0 && /^SKIPPED/m.test(r.output));
-console.log(`\n===== summary: ${results.length - failed.length} passed, ${failed.length} failed, ${((Date.now() - startedAll) / 1000).toFixed(0)}s =====`);
+const failed = results.filter((r) => r.status === 'FAILED');
+const skipped = results.filter((r) => r.status === 'SKIPPED');
+const passed = results.length - failed.length - skipped.length;
+console.log(`\n===== summary: ${passed} passed, ${skipped.length} skipped, ${failed.length} failed, ${((Date.now() - startedAll) / 1000).toFixed(0)}s =====`);
 for (const r of results.sort((a, b) => b.seconds - a.seconds)) {
-  console.log(`${r.code === 0 ? 'ok    ' : 'FAILED'}  ${r.seconds.toFixed(1).padStart(6)}s  test:${r.name}`);
+  console.log(`${r.status.padEnd(7)}  ${r.seconds.toFixed(1).padStart(6)}s  test:${r.name}`);
 }
-if (skipped.length > 0) console.log(`printed SKIPPED: ${skipped.map((r) => `test:${r.name}`).join(', ')}`);
+if (skipped.length > 0) console.log(`SKIPPED: ${skipped.map((r) => `test:${r.name}`).join(', ')}`);
 if (failed.length > 0) console.log(`FAILED: ${failed.map((r) => `test:${r.name}`).join(', ')}`);
 process.exitCode = failed.length > 0 ? 1 : 0;

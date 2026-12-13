@@ -1,5 +1,6 @@
 import { Buffer } from 'buffer';
 import { readFileSync } from 'fs';
+import { rejects } from 'node:assert/strict';
 import { deflateRawSync } from 'zlib';
 import { decodeBuildCode, LuaBridge } from '../src/lua-bridge.js';
 import { setupTestEnv } from './_skip.js';
@@ -8,15 +9,6 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(message);
   }
-}
-
-async function expectRejects(fn: () => Promise<unknown> | unknown, message: string): Promise<void> {
-  try {
-    await fn();
-  } catch {
-    return;
-  }
-  throw new Error(message);
 }
 
 function encodeBuildCode(xml: string): string {
@@ -60,7 +52,15 @@ async function main(): Promise<void> {
     assert(Object.prototype.hasOwnProperty.call(stats, 'Life'), 'Stats should include Life');
     assert(Object.prototype.hasOwnProperty.call(stats, 'CombinedDPS'), 'Stats should include CombinedDPS');
     assert(Number(stats.Life ?? 0) > 0, `Expected non-zero Life, got ${stats.Life}`);
+    assert(Number(stats.Mana) > 0 && Number(stats.CombinedDPS) > 0, 'Expected fixture mana and damage');
     log(`PASS: Stats retrieved (Life=${stats.Life}, CombinedDPS=${stats.CombinedDPS})`);
+
+    const assertFixtureStats = async (label: string) => {
+      const actual = await bridge.getStats();
+      for (const key of ['Life', 'Mana', 'CombinedDPS']) {
+        assert(actual[key] === stats[key], `${label}: expected ${key}=${stats[key]}, got ${actual[key]}`);
+      }
+    };
 
     log('Test 5: Build code round-trip');
     const code = encodeBuildCode(xml);
@@ -68,6 +68,12 @@ async function main(): Promise<void> {
     log('PASS: Build code round-trip');
 
     log('Test 6: Error handling');
+    const spawns = bridge.getSpawnCount();
+    const expectRejects = async (fn: () => Promise<unknown>, message: string) => {
+      await rejects(fn, message);
+      await assertFixtureStats(message);
+      assert(bridge.getSpawnCount() === spawns, `${message} without restarting the engine`);
+    };
     await expectRejects(() => bridge.loadBuildCode(''), 'Empty build code should reject');
     await expectRejects(() => bridge.loadBuildXML('<not-valid'), 'Malformed XML should reject');
     // Passes the bridge's shape check but PoB itself fails to parse it.
@@ -82,12 +88,11 @@ async function main(): Promise<void> {
     log('PASS: Error handling');
 
     log('Test 7: Auto-restart');
-    await bridge.loadBuildXML(xml, 'OccVortex restart source');
-    log('Build loaded for restart test, killing process...');
+    // Do not reload here: the rejected loads must also leave the recovery build intact.
     bridge.killProcess();
     log('Process killed, requesting stats (should trigger restart)...');
-    const restartedStats = await bridge.getStats();
-    assert(Number(restartedStats.Life ?? 0) > 0, 'Auto-restart should reload build and return stats');
+    await assertFixtureStats('Auto-restart');
+    assert(bridge.getSpawnCount() === spawns + 1, 'Expected a fresh engine after killing the process');
     log('PASS: Auto-restart');
 
     // The fixture's item ids have a gap (1-7, 9-19), and PoB gives a new item

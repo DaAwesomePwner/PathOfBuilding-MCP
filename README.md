@@ -171,6 +171,7 @@ cd PathOfBuilding-MCP
 npm install
 npm run build        # tsc → dist/ (fails if tsc fails)
 npm run typecheck    # tsc --noEmit
+npm run test:fast    # offline: paths, sample-store, url and runner (no PoB or LuaJIT)
 ```
 
 Run tests against your local PoB install:
@@ -185,7 +186,9 @@ The PoE2 tests (`test:poe2-*`) need `POB2_PATH` pointing at a Path of Building C
 
 If `POB_PATH` is unset and auto-detect fails (or `POB2_PATH` is unset, for the PoE2 tests), the integration tests print `SKIPPED:` and exit 0 — unless `REQUIRE_POB=1` is set, in which case they fail. `test:source-clone` additionally needs `POB_SOURCE_PATH` pointing at a PoB git clone. `npm run test:paths` and the first two parts of `npm run test:startup` need no PoB install. The tests never read or write your real saved config (`test:startup` uses a temp `POB_MCP_CONFIG_DIR`).
 
-`test:all` runs the test scripts in parallel (`scripts/run-tests.mjs`). `npm run test:all -- bridge phase4` runs only those scripts, and `--jobs 1` (or `TEST_JOBS=1`) runs them one at a time.
+`test:all` runs the test scripts in parallel (`scripts/run-tests.mjs`), with `test:startup` alone at the end. `npm run test:all -- bridge phase4` runs only those scripts. Use `--jobs 1` or `TEST_JOBS=1` to run them one at a time.
+
+The runner reports passed, skipped and failed scripts separately. A script that exits 0 after printing a line starting with `SKIPPED` counts as skipped, even if it ran some checks. With `REQUIRE_POB=1`, a skip fails the run. Both full and focused runs check that every `test/*-test.ts` has a `test:*` script in `package.json`.
 
 Single test file:
 
@@ -193,7 +196,9 @@ Single test file:
 tsx test/bridge-test.ts
 ```
 
-CI: [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on pushes to `master` and on pull requests. On Ubuntu and Windows (Node 22) it type-checks, builds and runs `npm run test:all` with `REQUIRE_POB=1` against a pinned PoB release (`POB_TAG`) and a pinned PoB-PoE2 release (`POB2_TAG`, v0.25.0), each both as a git clone and flattened into the installer's layout, and LuaJIT (apt on Linux, built from source on Windows). A Node 20 job runs typecheck, build and `test:paths`.
+[GitHub Actions](./.github/workflows/ci.yml) builds and runs `npm run test:fast` on Ubuntu with Node 20 on every branch push, pull request and manual run. The build includes the TypeScript check. Feature branch pushes download neither PoB nor LuaJIT.
+
+Pushes to `master`, pull requests and manual runs also build and run `npm run test:all` with `REQUIRE_POB=1` on Ubuntu and Windows with Node 22. Each platform tests PoB v2.69.0 and PoB-PoE2 v0.25.0 as source clones and in the installer's flattened layout. CI installs LuaJIT via apt on Linux and builds it from source on Windows.
 
 ## License
 

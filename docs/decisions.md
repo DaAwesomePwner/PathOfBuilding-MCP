@@ -96,6 +96,7 @@ decisions, one line each, current state only.
 
 ## Repository and CI
 
+- Every branch push runs the Node 20 build and offline tests. Pull requests, pushes to `master` and manual runs also run the full PoE1 and PoE2 suite on Ubuntu and Windows. Why: catch build and test registration errors before a pull request without downloading both engines for every feature push. (2026-12-12, remote-ci-tests, 59742017)
 - The repository is public with its git history as it was; no history rewrite. Why: the user accepted the commit identities already in history, and GitHub keeps pull-request refs that a rewrite cannot clear. (2026-11-13, make-repo-public-add-ci, 4a5463fd)
 - CI runs the full suite with `REQUIRE_POB=1` against a pinned Path of Building release and a pinned LuaJIT, on Ubuntu and Windows; the workflow uses `pull_request` (never `pull_request_target`), read-only permissions, no secrets, and actions pinned to commit SHAs. Why: fork pull requests run it, and a silent skip must not pass. (2026-11-13, make-repo-public-add-ci, 4a5463fd)
 - CI pins PoB `v2.69.0` and PoB-PoE2 `v0.25.0` in one job per platform. Keep both the native `1_0` fixture and the older `0_5` build. Earlier engine versions remain best effort. Why: the fixtures exercise release behavior and tree conversion without duplicating CI jobs. (2026-12-12, poe2-1-0, 35522e98) Replaces: the PoB-PoE2 `v0.23.1` pin (2026-11-29)

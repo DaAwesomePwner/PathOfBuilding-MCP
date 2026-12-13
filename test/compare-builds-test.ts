@@ -33,6 +33,7 @@
 import { mkdtempSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { TrackedBridge } from './_tracked-bridge.js';
 import type { BuildSession } from '../src/build-session.js';
 import { type BuildSnapshot, compareBuilds, COMPARE_STAT_KEYS, diffBuilds, KEY_STATS, TemporaryEngineError } from '../src/compare-builds.js';
 import { EngineManager, EngineNotReadyError } from '../src/engine-manager.js';
@@ -99,23 +100,6 @@ async function expectError<T extends Error>(p: Promise<unknown>, cls: new (...a:
   throw new Error(`${label}: expected an error`);
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function waitDead(pid: number): Promise<boolean> {
-  for (let i = 0; i < 40; i++) {
-    if (!pidAlive(pid)) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return false;
-}
-
 function testBounds(): void {
   log('Test 0: output bounds');
   const long = 'x'.repeat(1000);
@@ -178,25 +162,16 @@ async function main(): Promise<void> {
   const { paths, fixturePath } = setupTestEnv();
   const fixtureXml = readFileSync(fixturePath, 'utf8');
 
-  // Every temporary engine: its pid once started; never two alive at once.
-  const temp: Array<{ bridge: LuaBridge; pid?: number }> = [];
+  // Track every temporary engine; never two alive at once.
+  const temp: TrackedBridge[] = [];
   // Created inside the temporary-engine mutex, so created and not yet disposed = alive.
   const count = { alive: 0, max: 0 };
   const engine = new EngineManager({
     temporaryBridgeFactory: (p, o) => {
-      const bridge = new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults });
-      const rec: { bridge: LuaBridge; pid?: number } = { bridge };
-      temp.push(rec);
+      const bridge = new TrackedBridge(p, o.timeoutMs, { testFaults: o.testFaults });
+      temp.push(bridge);
       count.alive++;
       count.max = Math.max(count.max, count.alive);
-      const start = bridge.start.bind(bridge);
-      bridge.start = async () => {
-        try {
-          await start();
-        } finally {
-          rec.pid = bridge.getPid() ?? rec.pid;
-        }
-      };
       const dispose = bridge.dispose.bind(bridge);
       bridge.dispose = async () => {
         await dispose();
@@ -211,10 +186,7 @@ async function main(): Promise<void> {
   const liveBridge = (s: BuildSession): LuaBridge => (s as unknown as { bridge: LuaBridge }).bridge;
   const allTempDead = async (label: string): Promise<void> => {
     assert(engine.temporaryEngineCount() === 0, `${label}: a temporary engine is still registered`);
-    for (const t of temp) {
-      assert(!t.bridge.isRunning(), `${label}: a temporary bridge still runs`);
-      if (t.pid !== undefined) assert(await waitDead(t.pid), `${label}: temporary LuaJIT process ${t.pid} is still alive`);
-    }
+    for (const bridge of temp) await bridge.assertStopped(label);
   };
   const statKeys = [...COMPARE_STAT_KEYS];
   const liveStats = (): Promise<Stats> => run(async (s) => (await s.probe({ stats: statKeys, variants: [] })).base as Stats);
@@ -303,7 +275,7 @@ async function main(): Promise<void> {
 
     log('Test 2: live build, undo and journal unchanged; no temporary engine left');
     assert((await liveState()) === stateBefore, 'compare_builds changed the live build, undo depth or journal');
-    assert(temp.length === 1 && temp[0].pid !== undefined, `temporary engines: ${temp.length}`);
+    assert(temp.length === 1, `temporary engines: ${temp.length}`);
     await allTempDead('after compare');
     log('PASS');
 
