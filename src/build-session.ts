@@ -7,6 +7,7 @@ import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
   POE2_DIAGNOSTIC_EXTRA_STATS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
+  runPoE2WeaponDiagnostics,
 } from './poe2-diagnostics.js';
 import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
 import {
@@ -177,6 +178,9 @@ export interface ItemSnapshot {
  * in order. Passive-tree jewel sockets are not in it: the tree state owns them.
  */
 export interface ItemsState {
+  weaponSet?: WeaponSet;
+  useSecondWeaponSet?: boolean;
+  unsetWeaponSet?: boolean;
   /** [slot name, item id] for every occupied non-socket slot. */
   slots: Array<[string, number]>;
   itemOrder: number[];
@@ -1185,13 +1189,26 @@ export class BuildSession {
     });
   }
 
-  async listEquippedItems(): Promise<EquippedItem[]> {
+  async equippedItemsWithWeaponSets(): Promise<WeaponSetStatus & { items: EquippedItem[] }> {
     return this.withLock(async () => {
-      const result = await this.bridge.send<{ ok: true; items: EquippedItem[] }>({
+      const { items, selectedWeaponSet, effectiveWeaponSet } = await this.bridge.send<WeaponSetStatus & { items: EquippedItem[] }>({
         cmd: 'listEquippedItems',
       });
-      return result.items;
+      return { items, selectedWeaponSet, effectiveWeaponSet };
     });
+  }
+
+  async listEquippedItems(): Promise<EquippedItem[]> {
+    return this.legacySlotActivity((await this.equippedItemsWithWeaponSets()).items);
+  }
+
+  // The original PoE1 array APIs reserve active for flask checkboxes.
+  // MCP uses the complete listings above/below, with weapon activity too.
+  private legacySlotActivity<T extends SlotInfo | EquippedItem>(rows: T[]): T[] {
+    if (this.game === 'poe1') {
+      for (const row of rows) if (row.weaponSet !== undefined) delete row.active;
+    }
+    return rows;
   }
 
   // ------------------------------------------------------------------
@@ -1300,13 +1317,17 @@ export class BuildSession {
   // Phase 3: item swap / compare
   // ------------------------------------------------------------------
 
-  async getValidSlots(): Promise<SlotInfo[]> {
+  async validSlotsWithWeaponSets(): Promise<WeaponSetStatus & { slots: SlotInfo[] }> {
     return this.withLock(async () => {
-      const result = await this.bridge.send<{ ok: true; slots: SlotInfo[] }>({
+      const { slots, selectedWeaponSet, effectiveWeaponSet } = await this.bridge.send<WeaponSetStatus & { slots: SlotInfo[] }>({
         cmd: 'getValidSlots',
       });
-      return result.slots;
+      return { slots, selectedWeaponSet, effectiveWeaponSet };
     });
+  }
+
+  async getValidSlots(): Promise<SlotInfo[]> {
+    return this.legacySlotActivity((await this.validSlotsWithWeaponSets()).slots);
   }
 
   async getItemInSlot(slot: string): Promise<SlotItem | null> {
@@ -1330,6 +1351,10 @@ export class BuildSession {
     return this.withLock(() => this.itemMutationWithUndoUnlocked({ cmd: 'unequipItem', slot }));
   }
 
+  async setWeaponSet(weaponSet: number): Promise<WeaponSetResult> {
+    return this.withLock(() => this.itemMutationWithUndoUnlocked({ cmd: 'setWeaponSet', weaponSet }));
+  }
+
   /**
    * A committed item change with a full undo entry. The replaced item stays in
    * the build, so undo re-selects it by id (and deletes the added one). The
@@ -1337,24 +1362,26 @@ export class BuildSession {
    * refuses the change with a UserError, which it does before touching the
    * build (unknown slot, item that does not fit, unparseable text).
    */
+  private async itemMutationWithUndoUnlocked(command: { cmd: 'setWeaponSet'; weaponSet: number }): Promise<WeaponSetResult>;
+  private async itemMutationWithUndoUnlocked(command: { cmd: 'equipItem' | 'unequipItem'; slot: string; itemText?: string }): Promise<StatDiffResult>;
   private async itemMutationWithUndoUnlocked(command: Record<string, unknown>): Promise<StatDiffResult> {
     const undoSnap = await this.snapshotAllUnlocked();
     const before = undoSnap.stats;
     const entry: UndoEntry = { kind: 'full', snapshot: undoSnap };
     const journal = this.bridge.committedCount();
-    let note: string | undefined;
+    let reply: { ok: true; stats: Stats; note?: string } & ({ unchanged?: never } | (WeaponSetStatus & { unchanged: boolean }));
     try {
-      const reply = await this.bridge.send<{ ok: true; note?: unknown }>(command);
-      // equipItem's note: a jewel put in an unallocated passive-tree socket counts for nothing yet.
-      if (typeof reply.note === 'string') note = reply.note;
+      reply = await this.bridge.send<typeof reply>(command);
     } catch (err) {
       // A refusal changed nothing; any other failure may have (undo reverts it) unless the engine is gone.
       if (!(err instanceof UserError) && this.bridge.isRunning()) this.pushUndoEntryUnlocked(entry, journal);
       throw err;
     }
+    const { ok: _ok, stats: _stats, ...details } = reply;
+    if (details.unchanged) return { before, after: before, diff: {}, ...details };
     return this.commitAfterUnlocked(entry, journal, command, async () => {
       const after = await this.bridge.getStats();
-      return { before, after, diff: computeDiff(before, after), ...(note !== undefined ? { note } : {}) };
+      return { before, after, diff: computeDiff(before, after), ...details };
     });
   }
 
@@ -3081,7 +3108,7 @@ export class BuildSession {
 
   async diagnoseBuild(focus?: string): Promise<DiagnosticCheck[]> {
     return this.withLock(async () => {
-      const snap = await this.bridge.send<{
+      const snap = await this.bridge.send<WeaponSetStatus & {
         ok: true;
         stats: Stats;
         items: EquippedItem[];
@@ -3115,6 +3142,7 @@ export class BuildSession {
       };
 
       if (poe2) {
+        checks.push(...runPoE2WeaponDiagnostics(snap));
         // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
         checks.push(...runPoE2ResourceDiagnostics(diagStats));
         if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
@@ -3602,7 +3630,17 @@ export interface ItemModLine {
   implicit: boolean;
 }
 
+export interface WeaponSetStatus {
+  selectedWeaponSet: WeaponSet;
+  effectiveWeaponSet: WeaponSet;
+}
+
+export interface WeaponSetResult extends WeaponSetStatus, StatDiffResult {
+  unchanged: boolean;
+}
+
 export interface EquippedItem {
+  weaponSet?: WeaponSet;
   slot: string;
   itemId: number;
   /** The slot is hidden by PoB on this passive tree (Wickerman off 3.30, grafts off 3.27). */
@@ -3613,7 +3651,7 @@ export interface EquippedItem {
   parentSlot?: string;
   /** false for a jewel in an unallocated passive-tree socket (left out otherwise). */
   allocated?: false;
-  /** Flask slots (PoE2: and charm slots): whether the slot is active (PoB applies a flask, tincture or charm only then). */
+  /** Flask/charm checkbox, or whether the weapon slot belongs to the effective set. */
   active?: boolean;
   /** PoE2: gear / flask / charm / gearJewelSocket / treeJewel / treeCharmSocket. */
   kind?: string;
@@ -3645,6 +3683,7 @@ export interface EquippedItem {
 }
 
 export interface SlotInfo {
+  weaponSet?: WeaponSet;
   slot: string;
   occupied: boolean;
   itemName?: string | null;
@@ -3653,7 +3692,7 @@ export interface SlotInfo {
   parentSlot?: string;
   /** Passive-tree jewel sockets: whether the socket node is allocated (a jewel in an unallocated one counts for nothing). */
   allocated?: boolean;
-  /** Flask slots (PoE2: and charm slots): whether the slot is active (PoB applies a flask, tincture or charm only then; kept for an empty slot too). */
+  /** Flask/charm checkbox or effective weapon set membership, including empty slots. */
   active?: boolean;
   /** PoE2: gear / flask / charm / gearJewelSocket / treeJewel / treeCharmSocket. */
   kind?: string;
@@ -3674,7 +3713,7 @@ export interface StatDiffResult {
   before: Stats;
   after: Stats;
   diff: StatDiff;
-  /** swap_item into an unallocated passive-tree jewel socket: the jewel does nothing until it is allocated. */
+  /** Calculation caveats, including inactive slots and main-skill weapon set overrides. */
   note?: string;
 }
 

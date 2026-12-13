@@ -176,7 +176,7 @@ async function main(): Promise<void> {
     assert(annotated.get('load_build')?.openWorldHint === true, 'load_build may fetch a URL');
     assert(annotated.get('compare_builds')?.readOnlyHint === true && annotated.get('compare_builds')?.openWorldHint === true,
       'compare_builds is read-only and may fetch a URL');
-    for (const name of ['swap_item', 'unequip_item', 'set_config', 'convert_tree_to_latest', 'allocate_nodes', 'deallocate_nodes', 'apply_changes', 'create_socket_group', 'delete_socket_group', 'set_main_skill']) {
+    for (const name of ['swap_item', 'unequip_item', 'set_weapon_set', 'set_config', 'convert_tree_to_latest', 'allocate_nodes', 'deallocate_nodes', 'apply_changes', 'create_socket_group', 'delete_socket_group', 'set_main_skill']) {
       assert(annotated.get(name)?.readOnlyHint === false && annotated.get(name)?.destructiveHint === false, `${name} is an undoable change`);
     }
     // undo_last_change discards a change that cannot be redone.
@@ -227,6 +227,18 @@ async function main(): Promise<void> {
     log('Test 10: payload sizes (before = the full shape pretty-printed, as the server returned it before)');
     const text = async (name: string, args: Record<string, unknown> = {}): Promise<string> =>
       extractText(await client.callTool({ name, arguments: args }));
+    const selected = JSON.parse(await text('set_weapon_set', { weaponSet: 2 }));
+    assert(selected.selectedWeaponSet === 2 && selected.effectiveWeaponSet === 2 && selected.unchanged === false &&
+      selected.diff && selected.undo, 'set_weapon_set returns selection and diff');
+    const off = JSON.parse(await text('list_equipped_items')).items.find((i: { slot: string }) => i.slot === 'Weapon 2');
+    assert(off.weaponSet === 1 && off.active === false && off.note.includes('uses weapon set 2'), 'inactive off-hand over MCP');
+    const listing = JSON.parse(await text('list_valid_slots'));
+    const empty = listing.slots.find((s: { slot: string }) => s.slot === 'Weapon 2 Swap');
+    assert(listing.effectiveWeaponSet === 2 && listing.selectedWeaponSet === 2 && empty.active === true &&
+      empty.weaponSet === 2 && !empty.occupied, 'empty active off-hand over MCP');
+    assert(JSON.parse(await text('set_weapon_set', { weaponSet: 2 })).unchanged === true, 'unchanged over MCP');
+    await text('undo_last_change');
+    assert(JSON.parse(await text('list_equipped_items')).selectedWeaponSet === 1, 'one selection undo over MCP');
     const pretty = (t: string): number => JSON.stringify(JSON.parse(t), null, 2).length;
     const sizes: Array<{ tool: string; before: number; after: number; min: number }> = [
       { tool: 'get_passive_tree', before: pretty(await text('get_passive_tree', { detail: 'full' })), after: (await text('get_passive_tree')).length, min: 3 },

@@ -115,7 +115,7 @@ async function state(session: BuildSession, bridge: LuaBridge): Promise<State> {
 }
 
 /** Fingerprint lines that do not depend on the process: slots (item ids, active flags) and the tree. */
-const STABLE_LINES = /^(slot|nodes|weaponSets|overrides|jewels)\|/;
+const STABLE_LINES = /^(slot|nodes|weaponSets|activeWeaponSet|groupWeaponSets|overrides|jewels)\|/;
 
 function assertSameState(label: string, actual: State, expected: State, crossProcess = false): void {
   assertSameStats(label, actual.stats, expected.stats);
@@ -279,7 +279,10 @@ async function testWeaponSlots(session: BuildSession, bridge: LuaBridge): Promis
     // Populate the selected slot on load so PoB keeps Lightning Arrow enabled in that set.
     await session.loadBuild(selected.replace(/<Slot [^>]*\/>/g, (tag) =>
       tag.includes(`name="${slot}"`) ? tag.replace('itemId="0"', 'itemId="1"') : tag));
-    await session.swapItemWithDiff(slot, RUNE_BOW);
+    // Removing this bow now switches to the original bow. Keep the selected
+    // bow stronger so its measured contribution is still positive.
+    const selectedBow = RUNE_BOW + '\nAdds 100 to 200 Physical Damage';
+    await session.swapItemWithDiff(slot, selectedBow);
     await session.loadBuild(await session.exportXML());
     const base = await state(session, bridge);
     const upgrades = (await session.suggestUpgrades(undefined, { modSlots: 0 })).filter((u) => /^Weapon /.test(u.slot));
@@ -288,10 +291,10 @@ async function testWeaponSlots(session: BuildSession, bridge: LuaBridge): Promis
     const inactive = await session.compareItems('Weapon 1', [RUNE_BOW]);
     assert(inactive.note?.includes(`uses weapon set ${set}`) && !Object.keys(inactive.candidates[0].diff).length,
       `inactive weapon comparison: ${inactive.note}`);
-    const itemText = RUNE_BOW.replace('50%', '110%');
+    const itemText = selectedBow.replace('50%', '110%');
     const active = await session.compareItems(slot, [itemText]);
     assert(!active.note && active.candidates[0].diff.CombinedDPS?.delta > 0, `active ${slot} changes DPS`);
-    await assertParity(session, bridge, base, slot, { items: [{ slot, itemText }] }, null);
+    await assertParity(session, bridge, base, slot, { items: [{ slot, itemText }] }, null, numeric);
     if (set === 3) {
       const raw = await session.generateTradeQuery(runeQuery(slot));
       const search = buildTradeSearch(runeArgs(slot), raw, 'poe2');
@@ -313,6 +316,83 @@ async function testWeaponSlots(session: BuildSession, bridge: LuaBridge): Promis
       await expectUserError('inactive third set trade', () => session.generateTradeQuery(runeQuery(slot)), /uses weapon set 1/);
     }
   }
+}
+
+async function testWeaponResolution(bridge: LuaBridge): Promise<void> {
+  log('Weapon sets: empty hands, skill reconciliation, exact restore and replay');
+  const session = await primedSession(bridge);
+  const initial = await state(session, bridge);
+  await expectUserError('locked set', () => session.setWeaponSet(3), /set 3 is unavailable/i);
+  const changed = await session.setWeaponSet(2);
+  assert(!changed.unchanged && changed.selectedWeaponSet === 2 && changed.effectiveWeaponSet === 1 &&
+    changed.note?.includes('main skill uses weapon set 1'), 'empty selected set overridden by Lightning Arrow');
+  assert((await session.setWeaponSet(2)).unchanged && session.undoStackDepth() === 1 && bridge.committedCount() === 1,
+    'unchanged and refused selections have no history');
+  await session.undoLastChange();
+  assertSameState('undo weapon set', await state(session, bridge), initial);
+  assert(bridge.committedCount() === 0, 'selection undo clears replay');
+
+  await session.setConfigWithUndo({ customMods: 'Gain an additional Weapon Set' });
+  const unlocked = await state(session, bridge);
+  assert((await session.setWeaponSet(3)).selectedWeaponSet === 3, 'unlocked third set');
+  await session.undoLastChange();
+  assertSameState('undo third set', await state(session, bridge), unlocked);
+  await session.undoLastChange();
+
+  const swap = 'Weapon 1 Swap';
+  const socket = 'Weapon 2 Jewel Socket 1';
+  const shield = 'Rarity: RARE\nTest Guard\nLeather Buckler\nSockets: J\n+37% to Fire Resistance';
+  const inactive = await session.swapItemWithDiff(swap, RUNE_BOW);
+  assert(inactive.note?.includes('uses weapon set 1'), 'swap into inactive set');
+  const both = await state(session, bridge);
+  await assertParity(session, bridge, both, 'empty selected main hand', { items: [{ slot: 'Weapon 1', unequip: true }] },
+    async () => {
+      const removed = await session.unequipItemWithDiff('Weapon 1');
+      assert(removed.note?.includes('main skill uses weapon set 2'), 'unequip reports automatic fallback');
+    }, true);
+  await session.undoLastChange();
+  assertSameState('undo main hand removal', await state(session, bridge), both);
+  await session.undoLastChange();
+
+  await session.unequipItemWithDiff('Weapon 1');
+  const empty = await state(session, bridge);
+  await assertParity(session, bridge, empty, 'shield without main hand', { items: [{ slot: 'Weapon 2', itemText: shield }] },
+    () => session.swapItemWithDiff('Weapon 2', shield), true);
+  await session.swapItemWithDiff(socket, JEWEL);
+  const shieldOnly = await state(session, bridge);
+  assert(Number(shieldOnly.stats.FireResist) === Number(empty.stats.FireResist) + 37, 'shield counts with empty main hand');
+  const comparison = await session.compareItems(swap, [RUNE_BOW]);
+  assert(comparison.note?.includes('can change') && comparison.candidates[0].diff.FireResist?.delta === -37,
+    'comparison in an inactive slot can change the effective set');
+  assertSameState('after comparing inactive slot', await state(session, bridge), shieldOnly);
+  await assertParity(session, bridge, shieldOnly, 'bow excludes shield and jewel', { items: [{ slot: swap, itemText: RUNE_BOW }] },
+    () => session.swapItemWithDiff(swap, RUNE_BOW), true);
+  const excluded = await state(session, bridge);
+  assert(excluded.stats.FireResist === empty.stats.FireResist && excluded.stats.ColdResist === empty.stats.ColdResist,
+    'neither shield nor jewel contributes in the excluded set');
+  const listing = await session.equippedItemsWithWeaponSets();
+  const valid = await session.validSlotsWithWeaponSets();
+  assert(listing.selectedWeaponSet === 1 && listing.effectiveWeaponSet === 2 &&
+    valid.selectedWeaponSet === 1 && valid.effectiveWeaponSet === 2, 'both listings report the override');
+  for (const name of ['Weapon 2', socket]) {
+    const row = listing.items.find((i) => i.slot === name);
+    const slot = valid.slots.find((i) => i.slot === name);
+    assert(row?.weaponSet === 1 && row.active === false && row.note?.includes('main skill uses weapon set 2') &&
+      slot?.weaponSet === 1 && slot.active === false, name + ' excluded');
+    await assertParity(session, bridge, excluded, 'remove inactive ' + name, { items: [{ slot: name, unequip: true }] }, null, true);
+  }
+  const warning = (await session.diagnoseBuild('defense')).find((d) => d.message.includes('main skill uses weapon set 2'));
+  assert(warning?.severity === 'warning' && warning.message.includes('Weapon 2'), 'diagnose_build names excluded off-hand');
+  await assertParity(session, bridge, excluded, 'restore empty set', { items: [{ slot: swap, unequip: true }] }, null, true);
+  await session.setWeaponSet(2);
+  const switched = await state(session, bridge);
+  assert(!(await session.diagnoseBuild()).some((d) => d.message.includes('main skill uses weapon set')), 'no warning on matching set');
+  await crashAndRestart(bridge, session, 'weapon selection');
+  assertSameState('selection replay', await state(session, bridge), switched, true);
+  await session.loadBuild(await session.exportXML());
+  assert((await session.validSlotsWithWeaponSets()).selectedWeaponSet === 2, 'export preserves selection');
+  const restricted = await session.setWeaponSet(1);
+  assert(restricted.effectiveWeaponSet === 2 && restricted.note, 'selection preserves skill restrictions');
 }
 
 async function test2Charms(bridge: LuaBridge): Promise<void> {
@@ -373,6 +453,9 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(cmp3.candidates.every((c) => c.error !== null && cap.test(c.error)), `compare_items over the cap: ${JSON.stringify(cmp3.candidates.map((c) => c.error))}`);
   const capped = await session.setFlaskActive('Charm 3', true);
   assert(cap.test(capped.note ?? '') && /taken in no defined order/.test(capped.note ?? ''), `commit note: ${capped.note}`);
+  const override = await session.setWeaponSet(2);
+  assert(override.note?.includes('main skill uses weapon set 1') && cap.test(override.note), 'weapon and charm notes compose');
+  await session.undoLastChange();
   const listed = (await session.listEquippedItems()).filter((i) => i.kind === 'charm');
   assert(listed.length === 3 && listed.every((i) => cap.test(i.note ?? '')), `listing notes: ${JSON.stringify(listed.map((i) => i.note))}`);
   // Tools that search what-ifs and cannot change the charm state are refused up front, with the overflow and
@@ -504,9 +587,9 @@ async function test3Parity(bridge: LuaBridge): Promise<void> {
       async () => { await session.swapItemWithDiff('Flask 2', MANA_FLASK); await session.setFlaskActive('Flask 2', true); }, 2],
     ['gear jewel socket', { items: [{ slot: 'Body Armour Jewel Socket 2', itemText: JEWEL }] }, swap('Body Armour Jewel Socket 2', JEWEL), 1],
     ['gear jewel unequipped', { items: [{ slot: 'Body Armour Jewel Socket 1', unequip: true }] }, () => session.unequipItemWithDiff('Body Armour Jewel Socket 1'), 1],
-    ['rune-socketed weapon', { items: [{ slot: 'Weapon 1', itemText: RUNE_BOW }] }, swap('Weapon 1', RUNE_BOW), 1],
+    ['rune-socketed weapon', { items: [{ slot: 'Weapon 1', itemText: RUNE_BOW }] }, swap('Weapon 1', RUNE_BOW), 1, true],
     ['Transcendent limb', { items: [{ slot: 'Arm 1', itemText: ARM }] }, swap('Arm 1', ARM), 1],
-    ['weapon swap slot', { items: [{ slot: 'Weapon 1 Swap', itemText: RUNE_BOW }] }, swap('Weapon 1 Swap', RUNE_BOW), 1],
+    ['weapon swap slot', { items: [{ slot: 'Weapon 1 Swap', itemText: RUNE_BOW }] }, swap('Weapon 1 Swap', RUNE_BOW), 1, true],
     ['body with two jewel sockets', { items: [{ slot: 'Body Armour', itemText: TWO_SOCKET_BODY }] }, swap('Body Armour', TWO_SOCKET_BODY), 1],
     ['body without jewel sockets', { items: [{ slot: 'Body Armour', itemText: PLAIN_BODY }] }, swap('Body Armour', PLAIN_BODY), 1],
     ['body and a jewel in its socket 2', { items: [{ slot: 'Body Armour', itemText: TWO_SOCKET_BODY }, { slot: 'Body Armour Jewel Socket 2', itemText: JEWEL }] },
@@ -563,7 +646,7 @@ interface ToolResult {
 
 async function test5Mcp(): Promise<void> {
   log('Test 5: end to end over MCP with game: \'poe2\'');
-  for (const t of ['list_equipped_items', 'list_valid_slots', 'get_item_in_slot', 'swap_item', 'unequip_item', 'compare_items', 'set_flask_active']) {
+  for (const t of ['list_equipped_items', 'list_valid_slots', 'get_item_in_slot', 'swap_item', 'unequip_item', 'compare_items', 'set_flask_active', 'set_weapon_set']) {
     assert(TOOL_GAMES[t] === 'both', `${t} is tagged both`);
   }
   // suggest_upgrades / stat_weights on PoE2: poe2-upgrades-test.
@@ -591,6 +674,10 @@ async function test5Mcp(): Promise<void> {
     assert(tagOf('swap_item') === '[PoE1+PoE2]' && tagOf('set_flask_active') === '[PoE1+PoE2]' && tagOf('suggest_upgrades') === '[PoE1+PoE2]', 'tool tags');
 
     await call('load_build', { source: fixtureXml });
+    const selection = await call('set_weapon_set', { weaponSet: 2 });
+    assert(selection.game === 'poe2' && selection.selectedWeaponSet === 2 && selection.effectiveWeaponSet === 1 &&
+      selection.note.includes('main skill') && selection.unchanged === false, 'weapon set override over MCP');
+    await call('undo_last_change');
     const listed = await call('list_equipped_items');
     const charm = listed.items.find((i: any) => i.slot === 'Charm 1');
     assert(charm?.active === true && charm.kind === 'charm', `list_equipped_items: ${JSON.stringify(charm)}`);
@@ -616,7 +703,7 @@ async function test5Mcp(): Promise<void> {
 
 async function main(): Promise<void> {
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1Slots, test2Charms, test3Parity, test4Restores]) {
+  for (const test of [test1Slots, testWeaponResolution, test2Charms, test3Parity, test4Restores]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {

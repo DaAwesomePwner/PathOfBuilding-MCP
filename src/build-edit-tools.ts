@@ -2,10 +2,11 @@
 // apply_changes (keep an evaluate_changes variant as one undoable step), the
 // socket group edits create_socket_group, delete_socket_group and
 // set_main_skill, the build's fundamentals set_character_level and
-// set_ascendancy, and set_flask_active. Each pushes one undo entry and records one command for
+// set_ascendancy, set_weapon_set and set_flask_active. Each pushes one undo entry and records one command for
 // crash replay (BuildSession).
 
 import { z } from 'zod';
+import { weaponSetSchema, type WeaponSet } from './poe2-tree.js';
 import type {
   ApplyChangesResult,
   AscendancyChangeResult,
@@ -260,6 +261,26 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
       },
     },
     async ({ level }, session) => levelResponse(await session.setCharacterLevel(level), (r) => summarize(r, session.game)),
+  );
+
+  tools.engine<{ weaponSet: WeaponSet }>(
+    'set_weapon_set',
+    {
+      description:
+        'Select a weapon set in the Items tab and return the stat diff, selectedWeaponSet and effectiveWeaponSet. ' +
+        'PoE2 may use a different set for the main skill. This preserves skill restrictions and reports any override in a note. ' +
+        'The selection persists in export_build. An unchanged selection adds no undo step. ' + UNDO,
+      inputSchema: { weaponSet: weaponSetSchema.describe('1 or 2, or 3 when unlocked in Path of Exile 2.') },
+    },
+    async ({ weaponSet }, session) => {
+      const result = await session.setWeaponSet(weaponSet);
+      const { selectedWeaponSet, effectiveWeaponSet, unchanged } = result;
+      return {
+        selectedWeaponSet, effectiveWeaponSet, unchanged,
+        ...(summarize(result, session.game) as object),
+        ...(!unchanged ? { undo: UNDO } : {}),
+      };
+    },
   );
 
   tools.engine<{ slot: string; active: boolean }>(

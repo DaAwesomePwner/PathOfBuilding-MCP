@@ -58,6 +58,7 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
   set_character_level: { ...UNDOABLE, idempotentHint: true },
   set_ascendancy: { ...UNDOABLE, idempotentHint: true },
   set_flask_active: { ...UNDOABLE, idempotentHint: true },
+  set_weapon_set: { ...UNDOABLE, idempotentHint: true },
   set_attribute_nodes: { ...UNDOABLE, idempotentHint: true },
   // Session-scoped stat snapshots only; the build is untouched.
   snapshot_and_compare: { ...UNDOABLE, idempotentHint: true },
@@ -159,6 +160,7 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   unequip_item: 'both',
   compare_items: 'both',
   set_flask_active: 'both',
+  set_weapon_set: 'both',
   // Skills, diagnostics, what-ifs, comparisons, samples, item data and trade
   create_socket_group: 'both',
   delete_socket_group: 'both',
@@ -213,6 +215,7 @@ export const BUILD_CHANGING_TOOLS: ReadonlySet<string> = new Set([
   'set_character_level',
   'set_ascendancy',
   'set_flask_active',
+  'set_weapon_set',
   'set_attribute_nodes',
 ]);
 

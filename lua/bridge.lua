@@ -1161,8 +1161,12 @@ function slotChecks.weaponSetCount()
 	return tab.GetWeaponSetCount and tab:GetWeaponSetCount() or 2
 end
 
+function slotChecks.slotWeaponSet(slot)
+	return slot.weaponSet or (slot.parentSlot and slot.parentSlot.weaponSet)
+end
+
 function slotChecks.unavailableWeaponSet(slot)
-	local set = slot.weaponSet or (slot.parentSlot and slot.parentSlot.weaponSet)
+	local set = slotChecks.slotWeaponSet(slot)
 	return set and set > 2 and set > slotChecks.weaponSetCount()
 end
 
@@ -1369,20 +1373,27 @@ end
 
 -- CalcSetup may resolve a different set for a main skill restricted to one.
 -- Older PoB and PoE1 select the second set with a boolean.
-function slotChecks.activeWeaponSet()
+function slotChecks.selectedWeaponSet()
 	local itemSet = build.itemsTab.activeItemSet
-	if itemSet and itemSet.weaponSet then
-		local env = build.calcsTab and build.calcsTab.mainEnv
-		return env and env.weaponSet or itemSet.weaponSet
-	end
-	return itemSet and itemSet.useSecondWeaponSet and 2 or 1
+	return itemSet.weaponSet or (itemSet.useSecondWeaponSet and 2 or 1)
+end
+
+function slotChecks.activeWeaponSet()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	return build.itemsTab.activeItemSet.weaponSet and env and env.weaponSet or slotChecks.selectedWeaponSet()
+end
+
+function slotChecks.weaponSetStatus(result)
+	result.selectedWeaponSet = slotChecks.selectedWeaponSet()
+	result.effectiveWeaponSet = slotChecks.activeWeaponSet()
+	return result
 end
 
 -- The weapon set of a weapon slot, or of a socket on one,
 -- when the build does not use that set, else nil. PoB's CalcSetup skips
 -- such a slot: an item there counts for nothing.
 function slotChecks.inactiveWeaponSet(slot)
-	local set = slot.weaponSet or (slot.parentSlot and slot.parentSlot.weaponSet)
+	local set = slotChecks.slotWeaponSet(slot)
 	if set and set ~= slotChecks.activeWeaponSet() then return set end
 	return nil
 end
@@ -1390,6 +1401,30 @@ end
 function slotChecks.inactiveWeaponSetText(slotName, set)
 	return string.format("%s belongs to weapon set %d, which the build does not use (it uses weapon set %d), so Path of "
 		.. "Building ignores an item there", slotName, set, slotChecks.activeWeaponSet())
+end
+
+-- Report PoB's resolution without rewriting intentional skill restrictions.
+function slotChecks.weaponNote(slot)
+	local selected, effective = slotChecks.selectedWeaponSet(), slotChecks.activeWeaponSet()
+	local inactive = slot and slotChecks.inactiveWeaponSet(slot)
+	if selected ~= effective then
+		local override = string.format("Weapon set %d is selected, but the main skill uses weapon set %d. "
+			.. "PoB excludes both hands and their sockets in set %d from calculations", selected, effective, selected)
+		if inactive and inactive ~= selected then
+			return override .. " and also ignores " .. slot.slotName .. " in set " .. inactive
+		end
+		return override
+	end
+	if inactive then return slotChecks.inactiveWeaponSetText(slot.slotName, inactive) end
+end
+
+function slotChecks.weaponRow(slot, row)
+	local set = slotChecks.slotWeaponSet(slot)
+	if set then
+		row.weaponSet = set
+		row.active = set == slotChecks.activeWeaponSet()
+		if not row.active and row.itemId then row.note = slotChecks.weaponNote(slot) end
+	end
 end
 
 -- Flask slots in trade searches. PoB's TradeHelpers maps every flask slot to
@@ -1670,7 +1705,11 @@ local function captureItemsState()
 			flasks[#flasks + 1] = { slot.slotName, slotChecks.flagCode(slot.active), slotChecks.flagCode(entry and entry.active) }
 		end
 	end
-	return { slots = slots, itemOrder = order, itemTokens = tokens, flasks = flasks }
+	local set = tab.activeItemSet
+	return { slots = slots, itemOrder = order, itemTokens = tokens, flasks = flasks,
+		weaponSet = set.weaponSet, useSecondWeaponSet = set.useSecondWeaponSet,
+		-- Distinguish an unset flag on a blank build from a legacy snapshot.
+		unsetWeaponSet = (set.weaponSet == nil and set.useSecondWeaponSet == nil) or nil }
 end
 
 -- Refuse (internal error, before anything changes) a captured item state
@@ -1684,6 +1723,12 @@ local function checkItemsState(state)
 		error("Item snapshot is malformed; nothing was restored; call reset_build to return to the loaded build", 0)
 	end
 	local tab = build.itemsTab
+	if (state.weaponSet ~= nil and (not tab.activeItemSet.weaponSet
+		or (state.weaponSet ~= 1 and state.weaponSet ~= 2 and state.weaponSet ~= 3)))
+		or (state.useSecondWeaponSet ~= nil and (tab.activeItemSet.weaponSet or type(state.useSecondWeaponSet) ~= "boolean"))
+		or (state.unsetWeaponSet ~= nil and (state.unsetWeaponSet ~= true or tab.activeItemSet.weaponSet or state.useSecondWeaponSet ~= nil)) then
+		error("Item snapshot has an invalid weapon set; nothing was restored; call reset_build", 0)
+	end
 	-- Flask slots' active flags (captureItemsState): every entry must name a
 	-- flask slot of this build with valid flag codes.
 	if state.flasks ~= nil then
@@ -1762,7 +1807,18 @@ local function restoreItemsState(state)
 	local keep = { }
 	for _, id in ipairs(state.itemOrder) do keep[id] = true end
 
-	local changed = false
+	-- A temporary change may have removed access to set 3. Restore the
+	-- captured selection directly. Legacy snapshots leave it alone.
+	local function selectionMatches()
+		if state.weaponSet then return tab.activeItemSet.weaponSet == state.weaponSet end
+		return (state.useSecondWeaponSet == nil and not state.unsetWeaponSet)
+			or tab.activeItemSet.useSecondWeaponSet == state.useSecondWeaponSet
+	end
+	local changed = not selectionMatches()
+	if changed then
+		if state.weaponSet then tab.activeItemSet.weaponSet = state.weaponSet
+		else tab.activeItemSet.useSecondWeaponSet = state.useSecondWeaponSet end
+	end
 	for _, slot in ipairs(tab.orderedSlots) do
 		if not slot.nodeId then
 			local id = want[slot.slotName] or 0
@@ -1844,6 +1900,7 @@ local function restoreItemsState(state)
 			mismatches[#mismatches + 1] = slot.slotName .. " active state differs from the snapshot"
 		end
 	end
+	if not selectionMatches() then mismatches[#mismatches + 1] = "selected weapon set differs from the snapshot" end
 	local report = { exact = #mismatches == 0 }
 	if #mismatches > 0 then
 		report.mismatches = mismatches
@@ -3970,6 +4027,7 @@ local function getValidSlots()
 				-- A socket a cluster jewel in that socket would add; not on the tree yet.
 				requiresClusterIn = clusterParent and ("Jewel " .. clusterParent) or nil,
 			}
+			slotChecks.weaponRow(slot, row)
 			gameCompat.slotRow(slot, row, item)
 			table.insert(result, row)
 		end
@@ -4056,6 +4114,7 @@ local function listEquippedItems()
 						enchants = describeModLines(item.enchantModLines),
 						raw = item.raw,
 					}
+					slotChecks.weaponRow(slot, row)
 					gameCompat.slotRow(slot, row, item)
 					table.insert(result, row)
 				end
@@ -6267,10 +6326,10 @@ local DISPATCH = {
 		handler = function(cmd) return { item = getItemInSlot(cmd.slot) } end,
 	},
 	listEquippedItems = {
-		handler = function(_cmd) return { items = listEquippedItems() } end,
+		handler = function(_cmd) return slotChecks.weaponSetStatus({ items = listEquippedItems() }) end,
 	},
 	getValidSlots = {
-		handler = function(_cmd) return { slots = getValidSlots() } end,
+		handler = function(_cmd) return slotChecks.weaponSetStatus({ slots = getValidSlots() }) end,
 	},
 	-- suggest_upgrades: every item slot PoB's calculations use, in PoB's slot
 	-- order: gear of the weapon set in use (`Ring 3` only while PoB shows
@@ -6348,12 +6407,33 @@ local DISPATCH = {
 				return { note = gameCompat.commitNote("The item is equipped, but " .. cmd.slot .. " is not active, so Path of "
 					.. "Building does not apply it. set_flask_active turns the slot on") }
 			end
-			return { note = gameCompat.commitNote(nil) }
+			return { note = gameCompat.commitNote(slotChecks.weaponNote(slot)) }
 		end,
 		mutating = true,
 	},
 	unequipItem = {
-		handler = function(cmd) unequipSlot(cmd.slot) return { } end,
+		handler = function(cmd)
+			unequipSlot(cmd.slot)
+			return { note = gameCompat.commitNote(slotChecks.weaponNote(build.itemsTab.slots[cmd.slot])) }
+		end,
+		mutating = true,
+	},
+	setWeaponSet = {
+		handler = function(cmd)
+			local set = cmd.weaponSet
+			if set ~= 1 and set ~= 2 and set ~= 3 then userError("weaponSet must be 1, 2 or 3") end
+			if set > slotChecks.weaponSetCount() then
+				userError("Weapon set 3 is unavailable on this build. Select 1 or 2 (3 requires an unlocked third set in Path of Exile 2)")
+			end
+			local unchanged = set == slotChecks.selectedWeaponSet()
+			if not unchanged then
+				local itemSet = build.itemsTab.activeItemSet
+				if itemSet.weaponSet then itemSet.weaponSet = set else itemSet.useSecondWeaponSet = set == 2 end
+				build.buildFlag = true
+				runCallback("OnFrame")
+			end
+			return slotChecks.weaponSetStatus({ unchanged = unchanged, note = gameCompat.commitNote(slotChecks.weaponNote()) })
+		end,
 		mutating = true,
 	},
 	checkSlotUsable = {
@@ -6377,10 +6457,13 @@ local DISPATCH = {
 					.. "active, or turn the slot on first with set_flask_active"))
 			end
 			if isFlask then return { flaskActive = slot.active == true } end
-			-- Not refused (the comparison is still what PoB computes), but
-			-- an item there counts for nothing: compare_items says so.
+			-- A PoE2 candidate can itself change the effective weapon set.
 			local weaponSet = cmd.whatIf and slotChecks.inactiveWeaponSet(slot)
 			if weaponSet then
+				if gameCompat.weaponProbeReason and gameCompat.weaponProbeReason(slot) then
+					return { note = slotChecks.weaponNote(slot)
+						.. ". A candidate can change which weapon set the main skill uses" }
+				end
 				return { note = slotChecks.inactiveWeaponSetText(cmd.slot, weaponSet)
 					.. ": the candidates show no difference until the build uses that weapon set" }
 			end
@@ -6655,13 +6738,13 @@ local DISPATCH = {
 	-- functions, so we call them directly — no duplication needed (option B).
 	diagnoseSnapshot = {
 		handler = function(_cmd)
-			return {
+			return slotChecks.weaponSetStatus({
 				stats = getStats(),
 				items = listEquippedItems(),
 				groups = getSocketGroups(),
 				allocatedNodes = getAllocatedNodesDetailed(),
 				passiveTreeSummary = getPassiveTreeSummary(),
-			}
+			})
 		end,
 	},
 
@@ -6816,6 +6899,8 @@ do
 		parseItemText = parseItemText,
 		assertItemFitsSlot = assertItemFitsSlot,
 		usableSlot = slotChecks.usableSlot,
+		slotWeaponSet = slotChecks.slotWeaponSet,
+		selectedWeaponSet = slotChecks.selectedWeaponSet,
 		unallocatedSocketText = slotChecks.unallocatedText,
 		isFlaskSlot = slotChecks.isFlaskSlot,
 		flaskSlot = slotChecks.flaskSlot,

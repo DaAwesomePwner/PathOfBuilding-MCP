@@ -318,10 +318,13 @@ function compactItem(item: EquippedItem, includeItemText: boolean): Record<strin
 
 const detailSchema = z.enum(['summary', 'full']);
 
+const WEAPON_SLOTS = 'Weapon slots and their sockets carry weaponSet and active. PoB counts only the effectiveWeaponSet, which the main skill can override in PoE2. set_weapon_set changes selectedWeaponSet. ';
+
 tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
   'list_equipped_items',
   {
     description:
+      WEAPON_SLOTS +
       'List all currently equipped items by slot, including rarity, base type, mods (implicit/explicit/crafted/fractured/enchant), quality, item level, and sockets. Flask slots carry `active` (an inactive one also a note: PoB does not apply that flask or tincture; set_flask_active turns it on). ' +
       'Path of Exile 2: charm slots (Charm 1-3) carry `active` too, and a note when more charms are active than the build has charm slots (PoB then counts only some of them, in no defined order); each row has a `kind` (gear, flask, charm, gearJewelSocket, treeJewel, treeCharmSocket), and items list their `runeSockets` / `runes` (rune or soul core per socket, "None" when empty), `jewelSockets`, `charmSlots`, `spirit` and sanctified / twiceCorrupted / desecrated when set; jewels in gear jewel sockets ("<slot> Jewel Socket N") carry `parentSlot`. ' +
       'An item in a slot Path of Building hides on this passive tree (Wickerman Head/Body/Arm/Leg off 3.30, Graft 1/2 off 3.27) is listed with hidden: true and a note: PoB still counts a hidden Wickerman item in its calculations but ignores a hidden graft; unequip_item removes either. ' +
@@ -334,9 +337,8 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
     },
   },
   async ({ detail, includeItemText }, session) => {
-    const items = await session.listEquippedItems();
-    if (detail === 'full') return { count: items.length, items };
-    return { count: items.length, items: items.map((item) => compactItem(item, includeItemText === true)) };
+    const { items, ...sets } = await session.equippedItemsWithWeaponSets();
+    return { count: items.length, ...sets, items: detail === 'full' ? items : items.map((item) => compactItem(item, includeItemText === true)) };
   },
 );
 
@@ -392,6 +394,7 @@ tools.engine<Record<string, never>>(
   'list_valid_slots',
   {
     description:
+      WEAPON_SLOTS +
       'List all currently valid equipment slot names along with whether each slot is occupied. Slots Path of Building hides on this passive tree are left out: the Wickerman slots (Head, Body, Arm, Leg) appear only on 3.30 trees, Graft 1/2 only on 3.27 trees. ' +
       'Flask slots carry `active` (Path of Building applies a flask or tincture only while its slot is active; set_flask_active changes it). Abyssal sockets ("<slot> Abyssal Socket N") are listed only where the item in their `parentSlot` has them. ' +
       'Path of Exile 2: Flask 1 takes Life flasks and Flask 2 Mana flasks; charm slots (Charm 1-3) carry `active` like flask slots; Arm / Leg slots take Transcendent limbs; gear jewel sockets ("<slot> Jewel Socket N", with `parentSlot`) are listed only where the item in that slot has N jewel sockets; every row has a `kind`, and Ring 3 (and its sockets) a note while Path of Building hides it. ' +
@@ -399,8 +402,8 @@ tools.engine<Record<string, never>>(
     inputSchema: {},
   },
   async (_args, session) => {
-    const slots = await session.getValidSlots();
-    return { count: slots.length, slots };
+    const listing = await session.validSlotsWithWeaponSets();
+    return { count: listing.slots.length, ...listing };
   },
 );
 
@@ -424,7 +427,7 @@ tools.engine<{ slot: string; itemText: string }>(
   'swap_item',
   {
     description:
-      'Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so. Path of Exile 2: the same holds for a charm in an inactive charm slot, and the `note` also says when more charms are active than the build has charm slots; item text may start with an `Item Class:` line and carry PoE2 lines (`Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:`, `Spirit:`).',
+      'A note flags inactive weapon slots and main-skill overrides. Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so. Path of Exile 2: the same holds for a charm in an inactive charm slot, and the `note` also says when more charms are active than the build has charm slots; item text may start with an `Item Class:` line and carry PoE2 lines (`Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:`, `Spirit:`).',
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot name.'),
       itemText: z
@@ -445,7 +448,7 @@ tools.engine<{ slot: string }>(
   'unequip_item',
   {
     description:
-      'Remove the item from a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). Also works on a slot Path of Building hides on this passive tree (see list_equipped_items).',
+      'A note flags inactive weapon slots and main-skill overrides. Remove the item from a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). Also works on a slot Path of Building hides on this passive tree (see list_equipped_items).',
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot name to clear.'),
     },
@@ -461,7 +464,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (a passive-tree jewel socket or a skill-granting item takes a full recalculation instead). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would count only some of them, in no defined order, so the numbers could not be reproduced).",
+      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (passive-tree jewel sockets, skill-granting items and PoE2 weapon slots with skill reconciliation take a full recalculation). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would count only some of them, in no defined order, so the numbers could not be reproduced).",
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z
@@ -489,7 +492,7 @@ tools.engine<Record<string, never>>(
   'undo_last_change',
   {
     description:
-      'Undo the most recent build mutation (swap_item, unequip_item, set_config, allocate_nodes, deallocate_nodes, apply_changes, create_socket_group, delete_socket_group, set_main_skill, set_character_level, set_ascendancy, set_flask_active, set_attribute_nodes or convert_tree_to_latest). Returns the stats after undo.',
+      'Undo the most recent build mutation (swap_item, unequip_item, set_config, allocate_nodes, deallocate_nodes, apply_changes, create_socket_group, delete_socket_group, set_main_skill, set_character_level, set_ascendancy, set_weapon_set, set_flask_active, set_attribute_nodes or convert_tree_to_latest). Returns the stats after undo.',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -1154,7 +1157,7 @@ tools.engine<{ focus?: 'defense' | 'offense' | 'qol' | 'balance' }>(
   {
     description:
       'Run a comprehensive read-only analysis of the current build. Identifies uncapped resistances, low EHP, crit/hit-chance issues, sub-level-20 main gems, missing movement/guard skills, etc. Pass `focus` to narrow to defense, offense, qol, or balance. Returns `checks` (severity, category, message, suggestion), most severe first; an empty list means no issues were found. ' +
-      'Path of Exile 2: resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical (category resources, reported under every focus), a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
+      'Path of Exile 2: a warning under every focus identifies main skill weapon set overrides and excluded equipment. Resistances are checked against their maximum as Path of Building computes it (the resistance penalty of the config included), no spell suppression check, a build without evade, deflect or block chance is flagged, Spirit or Mana reserved past the pool is critical (category resources, reported under every focus), a stun threshold no higher than maximum Life is noted; the PoE1 movement / guard skill checks are replaced by an unreserved Spirit note.',
     inputSchema: {
       focus: z
         .enum(['defense', 'offense', 'qol', 'balance'])

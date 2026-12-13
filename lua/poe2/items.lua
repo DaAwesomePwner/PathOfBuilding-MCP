@@ -49,6 +49,14 @@ return function(ctx)
 	local gameCompat = ctx.gameCompat
 	local slotChecks = ctx.slotChecks
 
+	-- Only the MAIN pass reconciles skill restrictions. This can change
+	-- several groups, even when the edited slot is currently inactive.
+	function gameCompat.weaponProbeReason(slot)
+		if build.skillsTab.ReconcileSocketGroupWeaponSets and slotChecks.slotWeaponSet(slot) then
+			return "Path of Building reconciles skill weapon sets after changing " .. slot.slotName
+		end
+	end
+
 	table.insert(slotChecks.ACTIVE_SLOT_PATTERNS, "^Charm %d+$")
 
 	local function isCharmSlot(slot)
