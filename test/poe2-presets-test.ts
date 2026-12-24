@@ -35,10 +35,15 @@ import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS } from '../src/poe2-presets.js
 import { POE2_STAT_CATEGORIES, RESOURCE_STATS } from '../src/poe2-stats.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { campaignRewardsOnTree, poe2FixtureXml, setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
-const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+/** The fixture with campaign rewards (saved custom modifiers where PoB keeps rewards on the tree). */
+const fixtureXml = poe2FixtureXml(env);
+/** The fixture as is, for tests that set customMods themselves. */
+const plainXml = readFileSync(env.fixturePath, 'utf8');
+const releaseXml = readFileSync(new URL('./fixtures/poe2/Release.xml', import.meta.url), 'utf8');
+const onTree = campaignRewardsOnTree(env);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 const STAT_KEYS = ['Life', 'CombinedDPS', 'TotalEHP', 'EnergyShield', 'FireResist', 'Spirit'];
@@ -215,14 +220,13 @@ async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
   assert(qol.length === 1 && qol[0].message === '70 Spirit unreserved', `qol focus: ${JSON.stringify(qol)}`);
 
   // Spirit reserved past the pool: critical, category resources, under every focus.
-  await session.setConfigWithUndo({ customMods: '-80 to Spirit' });
+  await session.loadBuild(poe2FixtureXml(env, ['-80 to Spirit']));
   for (const focus of [undefined, 'defense', 'offense', 'qol', 'balance']) {
     const over = await session.diagnoseBuild(focus);
     const crit = over.find((c) => /^Spirit is over-reserved by 10$/.test(c.message));
     assert(crit?.severity === 'critical' && crit.category === 'resources' && over[0] === crit, `over-reserved (${focus}): ${JSON.stringify(over)}`);
   }
   assert(!(await session.diagnoseBuild('qol')).some((c) => /Spirit unreserved/.test(c.message)), 'no unreserved note then');
-  await session.undoLastChange();
   log('  ok');
 }
 
@@ -258,7 +262,9 @@ async function test4Categories(bridge: LuaBridge): Promise<void> {
   const { base } = await session.probe({ stats: all, variants: [] });
   const source = sourceOutputKeys();
   assert(source, 'PoB-PoE2 Modules found (POB2_SOURCE_PATH or POB2_PATH)');
-  const missing = all.filter((k) => (base[k] === null || base[k] === undefined) && !source.has(k));
+  // Removed from PoB-PoE2 in 0.27; older versions still report it.
+  const removed = ['CorruptingBloodDPS'];
+  const missing = all.filter((k) => (base[k] === null || base[k] === undefined) && !source.has(k) && !removed.includes(k));
   assert(missing.length === 0, `keys neither reported nor written by PoB-PoE2: ${missing.join(', ')}`);
   for (const k of ['SpellSuppressionChance', 'AttackDodgeChance', 'SpellDodgeChance', 'Ward', 'ElementalMaximumHitTaken', 'PhysicalDPS']) {
     assert(!all.includes(k), `PoE1-only key ${k} is not a PoE2 category key`);
@@ -280,7 +286,7 @@ async function campaignChecks(
   call: (name: string, args?: Record<string, unknown>) => Promise<Record<string, any>>,
   exportXml: () => Promise<ToolResult>,
 ): Promise<void> {
-  const xml = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8');
+  const xml = releaseXml;
   const campaign = async () => (await call('get_config', { detail: 'campaign' })).campaign;
   const res = ['FireResist', 'ColdResist', 'LightningResist'];
   const stats = async () => (await call('get_stats', { stats: [...res, 'Spirit', 'Life', 'Mana', 'Str'] })).stats;
@@ -356,7 +362,7 @@ async function campaignChecks(
   }
   const missing = await stats();
   deepStrictEqual(res.map((k) => missing[k]), [-25, -25, -25]);
-  // PoB-PoE2 v0.25.0 reports 1 Spirit for this fixture without any Spirit rewards.
+  // PoB-PoE2 reports 1 Spirit for this fixture without any Spirit rewards.
   assert(missing.Spirit === 1 && missing.Life === 570, 'load honors disabled Spirit and Life');
   const warnings = async (focus: string) => (await call('diagnose_build', { focus })).checks
     .filter((c: any) => /fixed campaign rewards/i.test(c.message));
@@ -396,15 +402,112 @@ async function campaignChecks(
   deepStrictEqual(await stats(), restoredStats);
 }
 
+/** Campaign rewards as passive tree nodes (PoB-PoE2 0.27): listed by node id, off until allocated, free. */
+async function treeCampaignChecks(
+  call: (name: string, args?: Record<string, unknown>) => Promise<Record<string, any>>,
+  exportXml: () => Promise<ToolResult>,
+): Promise<void> {
+  const xml = releaseXml;
+  const campaign = async () => (await call('get_config', { detail: 'campaign' })).campaign;
+  const res = ['FireResist', 'ColdResist', 'LightningResist'];
+  const stats = async () => (await call('get_stats', { stats: [...res, 'Spirit', 'Life', 'Mana', 'Str', 'CharmLimit'] })).stats;
+  const fire = 'Tattoo of Ngamahu';
+
+  // A tree without reward nodes: said so, nothing invented.
+  const old = await call('load_build', { source: plainXml });
+  deepStrictEqual(old.campaign.rewards, {});
+  assert(/tree 0_5 has none.*convert_tree_to_latest/.test(old.campaign.note), `0_5 note: ${old.campaign.note}`);
+  const converted = await call('convert_tree_to_latest');
+  assert(/enableFixedCampaignRewards/.test(converted.campaignNote ?? ''), `conversion note: ${JSON.stringify(converted).slice(0, 400)}`);
+  assert((await call('new_build', { className: 'Shadow' })).campaign.rewards[fire] === 'None', 'no choice inferred for a blank build');
+
+  // Loaded as PoB has it: nothing allocated, every fixed reward listed as disabled.
+  const loaded = await call('load_build', { source: xml });
+  const missing = await stats();
+  deepStrictEqual(res.map((k) => missing[k]), [-60, -60, -60]);
+  assert(missing.Spirit === 0 && missing.Life === 570 && loaded.campaign.resistancePenalty === -60, `nothing allocated: ${JSON.stringify(missing)}`);
+  const disabled = await campaign();
+  const fixed = disabled.rewards.filter((r: any) => r.stat).map(({ node, label, stat }: any) => ({ node, label, stat }));
+  const choices = disabled.rewards.filter((r: any) => !r.stat);
+  assert(fixed.length > 0 && choices.length > 0 && disabled.rewards.every((r: any) => Number.isInteger(r.node) && r.key === undefined), 'rows by node id');
+  const help = 'set_config({ enableFixedCampaignRewards: true })';
+  for (const view of [loaded.campaign, disabled]) {
+    deepStrictEqual(view.disabledFixed, fixed);
+    assert(view.note.includes(help), 'explain how to enable fixed rewards');
+  }
+  for (const row of choices) {
+    assert(row.value === 'None' && row.validValues[0] === 'None' && row.stats.length === row.validValues.length - 1 &&
+      new Set(row.validValues).size === row.validValues.length, `distinct options: ${JSON.stringify(row)}`);
+  }
+  const warnings = async (focus: string) => (await call('diagnose_build', { focus })).checks.filter((c: any) => /fixed campaign rewards/i.test(c.message));
+  for (const focus of ['defense', 'offense', 'qol', 'balance']) {
+    const checks = await warnings(focus);
+    assert(checks.length === 1 && checks[0].severity === 'warning' && checks[0].suggestion.includes(help), focus);
+    for (const { label, stat } of fixed) assert(checks[0].message.includes(label) && checks[0].message.includes(stat), label);
+  }
+
+  // One step enables them with explicit options; one undo takes both back.
+  const points = async () => (await call('get_passive_tree')).summary;
+  const pointsBefore = await points();
+  const enabled = await call('set_config', { enableFixedCampaignRewards: true, options: { resistancePenalty: -30 } });
+  deepStrictEqual(enabled.enabledCampaignRewards, fixed);
+  const restoredStats = await stats();
+  deepStrictEqual(res.map((k) => restoredStats[k]), [-15, -15, -15]);
+  assert(restoredStats.Spirit === 110 && restoredStats.Life === 649 && enabled.keyDeltas.Life === 79, `enabled: ${JSON.stringify(restoredStats)}`);
+  const pointsAfter = await points();
+  assert(pointsAfter.pointsUsed === pointsBefore.pointsUsed, `rewards cost no point: ${JSON.stringify([pointsBefore, pointsAfter])}`);
+  const restored = await campaign();
+  assert(!('disabledFixed' in restored) && restored.resistancePenalty === -30, 'all fixed rewards enabled');
+  deepStrictEqual(restored.rewards, disabled.rewards.map((r: any) => (r.stat ? { ...r, value: true } : r)));
+  deepStrictEqual(await warnings('balance'), []);
+  const again = await call('set_config', { enableFixedCampaignRewards: true });
+  assert(again.unchanged, 'already enabled is a no-op');
+  deepStrictEqual(again.enabledCampaignRewards, []);
+  const restoredXml = (await exportXml()).content![0].text;
+  await call('undo_last_change');
+  deepStrictEqual(await campaign(), disabled);
+  deepStrictEqual(await stats(), missing);
+  await call('load_build', { source: restoredXml });
+  deepStrictEqual(await campaign(), restored);
+  deepStrictEqual(await stats(), restoredStats);
+
+  // Choices: a what-if, allocated with an option, switched, undone, exported.
+  const row = choices.find((r: any) => r.label === fire);
+  const [, strength, fireRes] = row.validValues as string[];
+  const pick = { allocate: [row.node], attributes: [{ node: row.node, attribute: fireRes }] };
+  const probe = await call('evaluate_changes', { stats: [...res, 'Str'], rankBy: 'FireResist', variants: [pick] });
+  deepStrictEqual([...res, 'Str'].map((k) => probe.results[0].delta[k] ?? 0), [5, 0, 0, 0]);
+  deepStrictEqual(await stats(), restoredStats);
+  await call('allocate_nodes', { nodes: [row.node], attributes: pick.attributes });
+  assert((await campaign()).rewards.find((r: any) => r.node === row.node).value === fireRes, 'chosen option');
+  assert((await stats()).FireResist === restoredStats.FireResist + 5, 'chosen stats');
+  await call('set_attribute_nodes', { nodes: [{ node: row.node, attribute: strength }] });
+  const switched = await stats();
+  assert(switched.FireResist === restoredStats.FireResist && switched.Str === restoredStats.Str + 5, 'switched stats');
+  await call('load_build', { source: (await exportXml()).content![0].text });
+  assert((await campaign()).rewards.find((r: any) => r.node === row.node).value === strength, 'choice survives an export');
+  deepStrictEqual(await stats(), switched);
+
+  // Options an older PoB saved: PoB ignores them, the views say so.
+  const saved = xml.replace('<ConfigSet id="1" title="Default"/>', '<ConfigSet id="1" title="Default">' +
+    '<Input name="questAct 4Halls Of The DeadNgamahu&#39;s Test" string="+5% to Fire Resistance"/></ConfigSet>');
+  assert(saved !== xml, 'Release.xml edit');
+  const legacy = await call('load_build', { source: saved });
+  deepStrictEqual(legacy.campaign.ignoredOptions, [{ key: "questAct 4Halls Of The DeadNgamahu's Test", value: '+5% to Fire Resistance' }]);
+  assert(/older Path of Building/.test(legacy.campaign.note) && legacy.campaign.rewards[fire] === 'None', 'ignored options are named, not applied');
+  deepStrictEqual(await stats(), missing);
+}
+
 async function campaignReplay(bridge: LuaBridge): Promise<void> {
   log('Campaign rewards: validation, journal and crash replay');
   const session = new BuildSession(bridge);
-  await session.loadBuild(fixtureXml);
+  await session.loadBuild(onTree ? releaseXml : fixtureXml);
   const { rewards } = (await session.getCampaignConfig()).campaign;
   const fixed = rewards.filter((r) => r.stat);
-  await session.setConfigWithUndo(Object.fromEntries(fixed.map(({ key }) => [key, false])));
+  // On the tree every reward starts disabled.
+  if (!onTree) await session.setConfigWithUndo(Object.fromEntries(fixed.map(({ key }) => [key, false])));
   await session.loadBuild(await session.exportXML());
-  for (const options of [{ unknownKey: true }, { [fixed[0].key]: 'yes' }]) {
+  for (const options of [{ unknownKey: true }, { [onTree ? 'resistancePenalty' : fixed[0].key!]: 'yes' }]) {
     await unchanged('invalid merged options', session, bridge, () =>
       expectUserError('invalid config', () => session.setConfigWithUndo(options, true), /config key/));
   }
@@ -492,6 +595,7 @@ async function test5Mcp(): Promise<void> {
     assert(stats.resources.Spirit === 100 && stats.resources.SpiritUnreserved === 70 && stats.defense.StunThreshold > 0, `get_stats: ${JSON.stringify(stats)}`);
     assert(stats.defense.SpellSuppressionChance === undefined && stats.defense.MissingFireResist === 125, 'PoE2 defense keys');
     // Lightning Arrow's projectile deals physical damage. Its beam cannot leech from physical hits.
+    await call('load_build', { source: plainXml });
     await call('set_main_skill', { group: 2, statSet: 'Projectile' });
     const changed = await call('set_config', { options: { customMods: [
       'Leech 5% of Physical Attack Damage as Life', 'Leech 2% of Physical Attack Damage as Mana', 'Gain 5 Life per Enemy Hit with Attacks',
@@ -502,7 +606,7 @@ async function test5Mcp(): Promise<void> {
     for (const key of ['LifeLeechRateTotal', 'ManaLeechRateTotal']) {
       assert(changed.diff.sustain[key]?.delta === sustain[key], `set_config reports the change from zero for ${key}`);
     }
-    await campaignChecks(call, exportXml);
+    await (onTree ? treeCampaignChecks : campaignChecks)(call, exportXml);
   } finally {
     await client.close();
     rmSync(configDir, { recursive: true, force: true });

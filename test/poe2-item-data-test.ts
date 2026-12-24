@@ -116,10 +116,15 @@ async function testItemData(bridge: LuaBridge): Promise<void> {
   log('  ok');
 
   log('Test 2: get_item_text');
-  const adorned = await text({ unique: 'The Adorned' });
-  assert(JSON.stringify(adorned.variants) === JSON.stringify(['Pre 0.4.0', 'Current']) && adorned.variant === 'Current', `The Adorned: ${adorned.variant}`);
-  const old = await text({ unique: 'The Adorned', variant: 'Pre 0.4.0' });
-  assert(old.variant === 'Pre 0.4.0' && /Selected Variant: 1/.test(old.text) && /^100% increased Effect/.test(old.mods[0]), `Pre 0.4.0: ${old.mods[0]}`);
+  // Both variants roll +100 at best, so they are compared at their lowest rolls.
+  const amulet = await text({ unique: 'Astramentis', roll: 'min' });
+  assert(JSON.stringify(amulet.variants) === JSON.stringify(['Pre 0.2.0', 'Current']) && amulet.variant === 'Current', `Astramentis: ${amulet.variant}`);
+  const old = await text({ unique: 'Astramentis', variant: 'Pre 0.2.0', roll: 'min' });
+  assert(old.variant === 'Pre 0.2.0' && /Selected Variant: 1/.test(old.text) && old.mods.join() !== amulet.mods.join(), `Pre 0.2.0: ${old.mods.join('; ')}`);
+  // PoB's variant groups (0.27) keep PoB's own selection: naming a variant is refused, never ignored.
+  if (/Selected Variant Group:/.test((await text({ unique: 'The Adorned' })).text)) {
+    await expectUserError('variant groups', () => text({ unique: 'The Adorned', variant: 'Uncultivated' }), /picks its mods by variant groups/);
+  }
   const helm = await text({ base: 'Rusted Greathelm' });
   assert(helm.sockets === 3 && JSON.stringify(helm.runes) === JSON.stringify(['None', 'None', 'None']) && /Sockets: S S S/.test(helm.text),
     `Rusted Greathelm: ${helm.sockets} ${JSON.stringify(helm.runes)}`);

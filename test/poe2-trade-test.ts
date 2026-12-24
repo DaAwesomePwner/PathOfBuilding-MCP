@@ -35,10 +35,12 @@ import { tradeQueryCommand } from '../src/trade-search-command.js';
 import { buildTradeSearch } from '../src/trade-search-response.js';
 import type { TradeQueryRaw, TradeSearchArgs } from '../src/trade-search-schema.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { pobSourceHas, setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
 const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+/** PoB-PoE2 0.27 counts the Guard a charm grants, so those mods move EHP. */
+const GUARD_COUNTS = pobSourceHas(env, 'Modules/ModParser.lua', 'also grants (%d+) guard');
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 
@@ -189,10 +191,16 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
   assert(lifeMods.mods.some((m) => /Life Recovered/.test(m.text)), 'a life flask mod');
   const manaMods = await session.searchTradeMods('Flask 2', '', 100);
   assert(manaMods.itemCategory === 'ManaFlask' && manaMods.total > 0, 'Flask 2 mods');
-  // Flask and charm mods raise none of the weighable stats: the refusal says so and points at weightAdjustments.
+  // Flask mods (and charm mods, before PoB counted a charm's Guard) raise none of the weighable stats: the refusal
+  // says so and points at weightAdjustments.
   await expectUserError('Flask 1 search', () => search({ slot: 'Flask 1', league: 'Standard' }),
     /flask mods .* move none of the stats Path of Building weighs.*weightAdjustments.*search_trade_mods \(slot "Flask 1"\)/);
-  await expectUserError('Charm 1 search', () => search({ slot: 'Charm 1', league: 'Standard' }), /charm mods .* move none of the stats/);
+  if (GUARD_COUNTS) {
+    const guard = await search({ slot: 'Charm 1', league: 'Standard' });
+    assert(guard.filters.length > 0 && guard.filters.every((f: any) => /Guard/.test(f.text) && f.weight > 0), `Charm 1 weighs its Guard mods: ${JSON.stringify(guard.filters)}`);
+  } else {
+    await expectUserError('Charm 1 search', () => search({ slot: 'Charm 1', league: 'Standard' }), /charm mods .* move none of the stats/);
+  }
   // Callers who already weigh mods (weight 0 removes a filter) or chose statWeights are not told to do what they did.
   await expectUserError('Flask 1 search, weightAdjustments all 0', () => search({ slot: 'Flask 1', league: 'Standard',
     weightAdjustments: [{ tradeId: FIRE_RES, weight: 0 }] }), /the weightAdjustments given leave no filter with a non-zero weight for Flask 1/);
@@ -215,8 +223,10 @@ async function test2FlasksCharms(bridge: LuaBridge): Promise<void> {
   const charm = await unchanged('Charm 1', () => raw({ slot: 'Charm 1', league: 'Standard' }));
   assert(charm.itemCategory === 'Charm' && charm.baseType === 'Stone Charm' && charm.flaskType === 'charm', `Charm 1: ${JSON.stringify(charm).slice(0, 300)}`);
   const cq = JSON.parse(charm.queryJson) as Query;
-  assert(cq.query.stats.length === 1 && cq.query.stats[0].type === 'weight' && Array.isArray(cq.query.stats[0].filters) &&
-    cq.query.stats[0].filters.length === 0, 'an empty weight group keeps its array of filters');
+  assert(cq.query.stats.length === 1 && cq.query.stats[0].type === 'weight' && Array.isArray(cq.query.stats[0].filters), 'one weight group with an array of filters');
+  assert((cq.query.stats[0].filters.length > 0) === GUARD_COUNTS, `charm filters: ${JSON.stringify(cq.query.stats[0].filters)}`);
+  const mq = JSON.parse(mana.queryJson) as Query;
+  assert(Array.isArray(mq.query.stats[0].filters) && mq.query.stats[0].filters.length === 0, 'an empty weight group keeps its array of filters');
   assert(cq.query.type === 'Stone Charm' && cq.query.filters.type_filters.filters.category === undefined, 'filtered by base type, no category');
   const charmMods = await session.searchTradeMods('Charm 1', 'guard', 100);
   assert(charmMods.itemCategory === 'Charm' && charmMods.total > 0, 'charm mods');

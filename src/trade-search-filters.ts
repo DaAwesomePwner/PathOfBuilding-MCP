@@ -84,7 +84,7 @@ export function applyWeightFilters(args: TradeSearchArgs, raw: TradeQueryRaw): W
   const kept = [...pinned, ...unpinned.slice(0, budget - pinned.length)].sort((a, b) => b.weight - a.weight);
   const dropped = unpinned.slice(budget - pinned.length);
   if (kept.length === 0) {
-    // PoE2 (raw.maxFilters): flask and charm mods change none of the stats PoB weighs (recovery, charges, guard, ...).
+    // PoE2 (raw.maxFilters): flask and charm mods often change none of the stats PoB weighs (recovery, charges, guard, ...).
     if (raw.maxFilters !== undefined && (raw.flaskType === 'life' || raw.flaskType === 'mana' || raw.flaskType === 'charm')) {
       const what = `Path of Exile 2 ${raw.flaskType === 'charm' ? 'charm' : 'flask'} mods (recovery, charges, duration, guard, ...)`;
       if ((args.weightAdjustments?.length ?? 0) > 0) {

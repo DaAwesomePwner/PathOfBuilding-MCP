@@ -39,10 +39,12 @@ import { TOOL_GAMES } from '../src/tool-registry.js';
 import { tradeQueryCommand } from '../src/trade-search-command.js';
 import { buildTradeSearch } from '../src/trade-search-response.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { pobSourceHas, setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
 const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+/** PoB-PoE2 0.27: up to six charm slots, and a recalculation empties those beyond a charm limit that dropped. */
+const EMPTIES_CHARMS = pobSourceHas(env, 'Classes/ItemsTab.lua', 'ReconcileCharmSlots');
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 
@@ -62,6 +64,14 @@ const ARM = ['Rarity: NORMAL', 'Guarding Arm'].join('\n');
 const TWO_SOCKET_BODY = ['Rarity: RARE', 'Test Coat', 'Garment', 'Sockets: J J', '+30 to maximum Life'].join('\n');
 const PLAIN_BODY = ['Rarity: RARE', 'Plain Coat', 'Garment', '+30 to maximum Life'].join('\n');
 const ONE_CHARM_BELT = ['Rarity: RARE', 'Thin Cord', 'Rawhide Belt', 'Charm Slots: 1', 'Implicits: 2', '25% increased Life Recovery from Flasks', 'Has 1 Charm Slot', '+20 to maximum Life'].join('\n');
+const charmBelt = (n: number) => ['Rarity: RARE', `Cord of ${n}`, 'Rawhide Belt', `Charm Slots: ${n}`, 'Implicits: 2', '25% increased Life Recovery from Flasks',
+  `Has ${n} Charm Slots`, '+20 to maximum Life'].join('\n');
+const FIVE_CHARM_BELT = charmBelt(5);
+const TWO_CHARM_BELT = charmBelt(2);
+const COIN = ['Rarity: NORMAL', "Prospero's Coin"].join('\n');
+/** The ascendancy notable that allows Prospero's Coins. */
+const COIN_CLASS = ['Shadow', 'Assassin'] as const;
+const COIN_NODE = 1053;
 /** As the game copies it: an `Item Class:` line, separators, `(implicit)` markers. */
 const GAME_COPY_RING = [
   'Item Class: Rings', 'Rarity: Rare', 'Gale Coil', 'Ruby Ring', '--------', 'Requires: Level 30', '--------', 'Item Level: 45', '--------',
@@ -442,7 +452,7 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   await session.swapItemWithDiff('Charm 3', SAPPHIRE_CHARM);
   const cap = /3 charms are active but the build has 2 charm slots/;
   const third = await session.probe({ stats: STATS, variants: [{ flasks: [{ slot: 'Charm 3', active: true }] }, { flasks: [{ slot: 'Charm 3', active: true }, { slot: 'Charm 1', active: false }] }] });
-  assert(third.results[0].userError === true && cap.test(third.results[0].error ?? '') && /not be reproducible/.test(third.results[0].error ?? ''), `third charm what-if: ${third.results[0].error}`);
+  assert(third.results[0].userError === true && cap.test(third.results[0].error ?? '') && /would leave active charms out/.test(third.results[0].error ?? ''), `third charm what-if: ${third.results[0].error}`);
   assert(third.results[1].error === undefined, `swapping which charm is active: ${third.results[1].error}`);
   // The same refusal on the full-recalculation path (a tree jewel socket), after which the build is restored exactly.
   const beforeFallback = await state(session, bridge);
@@ -452,7 +462,7 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   const cmp3 = await session.compareItems('Charm 3', [RUBY_CHARM, SAPPHIRE_CHARM], true);
   assert(cmp3.candidates.every((c) => c.error !== null && cap.test(c.error)), `compare_items over the cap: ${JSON.stringify(cmp3.candidates.map((c) => c.error))}`);
   const capped = await session.setFlaskActive('Charm 3', true);
-  assert(cap.test(capped.note ?? '') && /taken in no defined order/.test(capped.note ?? ''), `commit note: ${capped.note}`);
+  assert(cap.test(capped.note ?? '') && /counts only the first 2 by slot/.test(capped.note ?? ''), `commit note: ${capped.note}`);
   const override = await session.setWeaponSet(2);
   assert(override.note?.includes('main skill uses weapon set 1') && cap.test(override.note), 'weapon and charm notes compose');
   await session.undoLastChange();
@@ -460,7 +470,7 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(listed.length === 3 && listed.every((i) => cap.test(i.note ?? '')), `listing notes: ${JSON.stringify(listed.map((i) => i.note))}`);
   // Tools that search what-ifs and cannot change the charm state are refused up front, with the overflow and
   // its remedy (every what-if they would run is refused); tools with per-row errors keep the charm text there.
-  const overCap = new RegExp(`cannot run on this build: ${cap.source}.*no what-if on this build can be reproduced. Turn a charm off with set_flask_active, or equip a belt with more charm slots`);
+  const overCap = new RegExp(`cannot run on this build: ${cap.source}.*what-ifs on this build would leave active charms out. Turn a charm off with set_flask_active, or equip a belt with more charm slots`);
   const beforeRefusals = await state(session, bridge);
   const refused: Array<[string, () => Promise<unknown>]> = [
     ['find_best_next_nodes', () => session.findBestNextNodes()],
@@ -479,7 +489,7 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   const levelRows = await session.evaluateGemLevelReport(2, 1, [19, 20]);
   assert(levelRows.scaling.every((r) => r.error !== null && cap.test(r.error)), `evaluate_gem_levels rows: ${JSON.stringify(levelRows.scaling)}`);
   // Group 1 (Mirage Deadeye, granted by the passive tree) takes the full-recalculation path: refused the same way.
-  await expectUserError('swap_gem on a granted group over the cap', () => session.swapGemWithDiff(1, 1, 'Mirage Deadeye', 1), /no what-if on this build can be reproduced/);
+  await expectUserError('swap_gem on a granted group over the cap', () => session.swapGemWithDiff(1, 1, 'Mirage Deadeye', 1), /what-ifs on this build would leave active charms out/);
   const grantedRows = await session.evaluateGemLevelReport(1, 1, [1]);
   assert(grantedRows.scaling.length === 1 && grantedRows.scaling[0].dps === null && cap.test(grantedRows.scaling[0].error ?? ''), `evaluate_gem_levels on a granted group: ${JSON.stringify(grantedRows.scaling)}`);
   assertSameState('after the refusals', await state(session, bridge), beforeRefusals);
@@ -494,7 +504,7 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
     { items: [{ slot: 'Ring 1', itemText: RING }], flasks: [{ slot: 'Charm 3', active: false }] },
   ] });
   assert(mixed.results[0].userError === true && cap.test(mixed.results[0].error ?? ''), `charm variant over the cap: ${mixed.results[0].error}`);
-  assert(mixed.results[1].userError === true && cap.test(mixed.results[1].error ?? '') && /not be reproducible/.test(mixed.results[1].error ?? ''), `ring variant over the cap: ${mixed.results[1].error}`);
+  assert(mixed.results[1].userError === true && cap.test(mixed.results[1].error ?? '') && /would leave active charms out/.test(mixed.results[1].error ?? ''), `ring variant over the cap: ${mixed.results[1].error}`);
   assert(mixed.results[2].error === undefined, `ring variant with a charm turned off: ${mixed.results[2].error}`);
   await session.applyChanges({ items: [{ slot: 'Ring 1', itemText: RING }], flasks: [{ slot: 'Charm 3', active: false }] });
   assertSameStats('ring + charm off: probe vs apply_changes', mixed.results[2].stats as Stats, await committedStats(session), STATS);
@@ -508,8 +518,8 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   await session.undoLastChange();
   await session.undoLastChange();
   assertSameState('undo to two active charms', await state(session, bridge), twoActive);
-  // A belt with one charm slot: two active charms are over its limit. The what-if is refused (it changes the
-  // overflow: which charm counts is not defined), unless it turns a charm off too; the commit is noted.
+  // A belt with one charm slot: two active charms are over its limit. The what-if is refused unless it turns a
+  // charm off too; the commit is noted.
   const belt = await session.probe({ stats: STATS, variants: [
     { items: [{ slot: 'Belt', itemText: ONE_CHARM_BELT }] },
     { items: [{ slot: 'Belt', itemText: ONE_CHARM_BELT }], flasks: [{ slot: 'Charm 2', active: false }] },
@@ -517,9 +527,13 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   assert(belt.results[0].userError === true && /2 charms are active but the build has 1 charm slot \(/.test(belt.results[0].error ?? ''), `belt what-if: ${belt.results[0].error}`);
   assert(belt.results[1].error === undefined, `belt what-if with a charm turned off: ${belt.results[1].error}`);
   const evaluated = await session.compareItems('Belt', [ONE_CHARM_BELT, ONE_CHARM_BELT]);
-  assert(evaluated.candidates.every((c) => c.error !== null && /not be reproducible/.test(c.error)), `compare_items with the belt: ${JSON.stringify(evaluated.candidates.map((c) => c.error))}`);
+  assert(evaluated.candidates.every((c) => c.error !== null && /would leave active charms out/.test(c.error)), `compare_items with the belt: ${JSON.stringify(evaluated.candidates.map((c) => c.error))}`);
   const beltSwap = await session.swapItemWithDiff('Belt', ONE_CHARM_BELT);
-  assert(/2 charms are active but the build has 1 charm slot \(/.test(beltSwap.note ?? ''), `belt swap note: ${beltSwap.note}`);
+  if (EMPTIES_CHARMS) {
+    assert(/Path of Building emptied Charm 2 \(Ruby Charm\): the build now has 1 charm slot$/.test(beltSwap.note ?? ''), `belt swap note: ${beltSwap.note}`);
+  } else {
+    assert(/2 charms are active but the build has 1 charm slot \(/.test(beltSwap.note ?? ''), `belt swap note: ${beltSwap.note}`);
+  }
   await session.undoLastChange();
   assertSameState('undo the belt', await state(session, bridge), twoActive);
   await session.undoLastChange();
@@ -533,6 +547,66 @@ async function test2Charms(bridge: LuaBridge): Promise<void> {
   await session.setFlaskActive('Charm 3', true);
   const configured = await session.setConfigWithUndo({ usePowerCharges: true });
   assert(cap.test(configured.note ?? ''), `set_config over the cap is noted: ${configured.note}`);
+  log('  ok');
+}
+
+/**
+ * PoB-PoE2 0.27: Charm 4 to 6 and Prospero's Coin slots exist only while the build has them, and PoB itself
+ * empties charm slots when the charm limit drops: refused, noted, undone and replayed exactly.
+ */
+async function testEmptiedCharms(bridge: LuaBridge): Promise<void> {
+  if (!EMPTIES_CHARMS) return;
+  log('Test 2b: conditional slots and emptied charm slots');
+  const session = await primedSession(bridge);
+  const start = await state(session, bridge);
+  const slots = async () => (await session.getValidSlots()).map((s) => s.slot);
+  const conditional = /^(Charm [4-6]|Prospero's Coin \d)$/;
+  assert(!(await slots()).some((s) => conditional.test(s)), 'conditional slots are not listed');
+  await expectUserError('Charm 4', () => session.swapItemWithDiff('Charm 4', RUBY_CHARM), /the build has 2 charm slots, so Path of Building hides Charm 4.*add charm slots first/);
+  await expectUserError('Charm 4 what-if', () => session.compareItems('Charm 4', [RUBY_CHARM, SAPPHIRE_CHARM], true), /hides Charm 4/);
+  await expectUserError('coin', () => session.swapItemWithDiff("Prospero's Coin 1", COIN), /hides Prospero's Coin 1 unless the build can equip Prospero's Coins/);
+  assertSameState('after the refusals', await state(session, bridge), start);
+
+  // Five charm slots: Charm 4 and 5 are there, Charm 6 is not.
+  await session.swapItemWithDiff('Belt', FIVE_CHARM_BELT);
+  assert((await slots()).filter((s) => conditional.test(s)).join() === 'Charm 4,Charm 5', `with five charm slots: ${(await slots()).join()}`);
+  await session.swapItemWithDiff('Charm 4', RUBY_CHARM);
+  await session.swapItemWithDiff('Charm 5', SAPPHIRE_CHARM);
+  await session.setFlaskActive('Charm 4', true);
+  await session.loadBuild(await session.exportXML());
+  const base = await state(session, bridge);
+
+  // PoB empties both slots when the limit drops to 2. Two charms are active, so nothing is over the limit: the
+  // what-if that loses the active one is recalculated in full and gives the commit's numbers. With a third charm
+  // active it is refused.
+  const drop: ProbeVariant = { items: [{ slot: 'Belt', itemText: TWO_CHARM_BELT }] };
+  const probed = await session.probe({ stats: STATS, variants: [drop, { ...drop, flasks: [{ slot: 'Charm 5', active: true }] }] });
+  assert(probed.results[0].error === undefined && probed.results[0].fallback === true && /empties charm slots/.test(probed.results[0].fallbackReason ?? ''),
+    `limit drop: ${JSON.stringify(probed.results[0])}`);
+  assert(probed.results[1].userError === true && /3 charms are active but the build has 2 charm slots.*would leave active charms out/.test(probed.results[1].error ?? ''),
+    `limit drop with three active: ${JSON.stringify(probed.results[1])}`);
+  assertSameState('after the what-ifs', await state(session, bridge), base);
+
+  const commit = () => session.swapItemWithDiff('Belt', TWO_CHARM_BELT);
+  const swapped = await commit();
+  assert(/Path of Building emptied Charm 4 \(Ruby Charm\), Charm 5 \(Sapphire Charm\): the build now has 2 charm slots/.test(swapped.note ?? ''), `note: ${swapped.note}`);
+  assertSameStats('what-if vs commit', probed.results[0].stats as Stats, await committedStats(session), STATS);
+  assert(!(await session.listEquippedItems()).some((i) => /^Charm [45]$/.test(i.slot)), 'both charms are gone');
+  const committed = await state(session, bridge);
+  await session.undoLastChange();
+  assertSameState('undo puts the charms back', await state(session, bridge), base);
+  await commit();
+  assertSameState('the same commit again', await state(session, bridge), committed);
+  await crashAndRestart(bridge, session, 'emptied charm slots');
+  assertSameState('crash replay', await state(session, bridge), committed, true);
+
+  // Prospero's Coins: the node that allows them opens the slots.
+  await session.newBuild({ className: COIN_CLASS[0], ascendancy: COIN_CLASS[1], level: 90 });
+  await session.allocateNodes([COIN_NODE]);
+  assert((await slots()).filter((s) => conditional.test(s)).join() === "Prospero's Coin 1,Prospero's Coin 2", `coin slots: ${(await slots()).join()}`);
+  const coin = await session.swapItemWithDiff("Prospero's Coin 1", COIN);
+  assert(coin.note === undefined, `coin note: ${coin.note}`);
+  assert((await session.listEquippedItems()).some((i) => i.slot === "Prospero's Coin 1"), 'the coin is equipped');
   log('  ok');
 }
 
@@ -703,7 +777,7 @@ async function test5Mcp(): Promise<void> {
 
 async function main(): Promise<void> {
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1Slots, testWeaponResolution, test2Charms, test3Parity, test4Restores]) {
+  for (const test of [test1Slots, testWeaponResolution, test2Charms, testEmptiedCharms, test3Parity, test4Restores]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {

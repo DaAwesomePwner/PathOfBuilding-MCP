@@ -329,7 +329,7 @@ Implicits: 0
 					<StatSetCalcsIndex grantedEffect="LightningArrowPlayer" index="2"/>
 				</Gem>
 				<Gem nameSpec="Pierce I" gemId="Metadata/Items/Gems/SupportGemPierce" skillId="SupportPiercePlayer" enabled="true" variantId="PierceSupport" count="1" corruptLevel="0" level="1" corrupted="false" statSetIndex="nil" statSetIndexCalcs="nil" enableGlobal1="true" quality="0" enableGlobal2="true"/>
-				<Gem nameSpec="Lightning Penetration" gemId="Metadata/Items/Gems/SupportGemLightningPenetration" skillId="SupportLightningPenetrationPlayer" enabled="true" variantId="LightningPenetrationSupport" count="1" corruptLevel="0" level="1" corrupted="false" statSetIndex="nil" statSetIndexCalcs="nil" enableGlobal1="true" quality="0" enableGlobal2="true"/>
+				<Gem nameSpec="Lightning Attunement" gemId="Metadata/Items/Gems/SupportGemLightningInfusion" skillId="SupportAddedLightningDamagePlayer" enabled="true" variantId="AddedLightningDamageSupport" count="1" corruptLevel="0" level="1" corrupted="false" statSetIndex="nil" statSetIndexCalcs="nil" enableGlobal1="true" quality="0" enableGlobal2="true"/>
 			</Skill>
 			<Skill mainActiveSkillCalcs="1" includeInFullDPS="false" label="" mainActiveSkill="1" enabled="true">
 				<Gem nameSpec="Herald of Thunder" gemId="Metadata/Items/Gems/SkillGemHeraldOfThunder" skillId="HeraldOfThunderPlayer" enabled="true" variantId="HeraldOfThunder" count="1" corruptLevel="0" level="20" corrupted="false" statSetIndex="nil" statSetIndexCalcs="nil" enableGlobal1="true" quality="0" enableGlobal2="true"/>

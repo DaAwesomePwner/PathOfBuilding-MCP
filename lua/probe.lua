@@ -172,7 +172,7 @@ return function(ctx)
 		for _, mod in ipairs(node.modList or { }) do
 			if mod.name == "ExtraSkill" then return true end
 		end
-		return false
+		return ctx.gameCompat.choiceGrantsSkill(node)
 	end
 
 	local function holdsJewel(spec, node)
@@ -231,7 +231,8 @@ return function(ctx)
 			if node.type == "Mastery" then userError(ctx.nodeBatch.masteryInNodes(node)) end
 			if node.alloc then userError("Node " .. nodeLabel(node) .. " is already allocated") end
 			if not node.path or #node.path == 0 then
-				userError("Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it")
+				userError("Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it"
+					.. ctx.gameCompat.noPathReason(node))
 			end
 			addList[#addList + 1] = node
 		end
@@ -980,7 +981,7 @@ return function(ctx)
 			add("weaponSets", table.concat(modes, ","))
 			local overrides = { }
 			for nodeId, node in pairs(build.spec.hashOverrides or { }) do
-				overrides[#overrides + 1] = nodeId .. "=" .. tostring(node.dn) .. (byValue and "" or ("@" .. tostring(node)))
+				overrides[#overrides + 1] = nodeId .. "=" .. tostring(ctx.gameCompat.overrideId(node)) .. (byValue and "" or ("@" .. tostring(node)))
 			end
 			table.sort(overrides)
 			add("overrides", table.concat(overrides, ","))
@@ -1158,7 +1159,8 @@ return function(ctx)
 		local nodeSet, adding, swap = nil, false, nil
 		-- PoE2 attribute switches of allocated nodes (no path changes: the
 		-- calculator reads a copy in place of each, with any one node change).
-		local switches = ctx.gameCompat.attributeSwitches(build.spec, treeOpts)
+		local switches, switchReason = ctx.gameCompat.attributeSwitches(build.spec, treeOpts)
+		reason = reason or switchReason
 		if #addList + #removeList + #masteryChanges > 1 then
 			reason = reason or "more than one node change (paths are recomputed after each)"
 		elseif #addList == 1 then
@@ -1198,7 +1200,7 @@ return function(ctx)
 			for _, id in ipairs(treeOpts and treeOpts.listed or { }) do
 				local node = build.spec.nodes[id]
 				if node and not node.alloc and not (adding and nodeSet[node]) then
-					userError("attributes: node " .. nodeLabel(node) .. " is not allocated by this change (list only attribute nodes on the allocated paths)")
+					userError("attributes: node " .. nodeLabel(node) .. " is not allocated by this change (list only attribute and choice nodes on the allocated paths)")
 				end
 			end
 		end
@@ -1219,6 +1221,7 @@ return function(ctx)
 				changed[m.node] = true
 				changed[masteryEffectNode(m.node, m.effect)] = true
 			end
+			for _, s in ipairs(switches) do changed[s.node] = true end
 			local why = itemReason or (touchesSkills(build.spec, changed) and "a passive node change adds or removes a skill") or nil
 			if why then
 				userError("mainSkill cannot be combined with a change that may add or remove skill groups (" .. why
@@ -1229,7 +1232,7 @@ return function(ctx)
 		-- caller may snapshot and restore just the passive tree around it.
 		local touched = nodeSet or (swap and { [swap.add] = true, [swap.remove] = true })
 		local treeOnly = reason ~= nil and touched ~= nil and #parsedItems == 0 and #flasks == 0 and config == nil
-			and #gems == 0 and mainSkill == nil and not touchesSkills(build.spec, touched)
+			and #gems == 0 and mainSkill == nil and not switchReason and not touchesSkills(build.spec, touched)
 		-- With the party tab's "export buffs" option on, CalcPerform computes
 		-- the MAIN pass differently from the CALCULATOR pass (only MAIN collects
 		-- buff exports, and that branch can apply non-unique flasks to a minion
@@ -1356,8 +1359,10 @@ return function(ctx)
 			capturedEnv, capturedInit = nil, nil
 			local output = calcFunc(override, useFullDPS)
 			-- PoE2: a result PoB cannot reproduce (charms beyond the charm limit).
-			local refusal = ctx.gameCompat.whatIfRefusal(capturedEnv, checked)
+			-- `redo`: why only a full recalculation gives what the commit would.
+			local refusal, redo = ctx.gameCompat.whatIfRefusal(capturedEnv, checked)
 			if refusal then userError(refusal) end
+			if redo then return { fallback = true, reason = redo } end
 			if rollUpHere then addFullDPS(output, override) end
 			result.stats = readStats(output, keys, nullFullDPS)
 			addMainOnlyStats(result.stats, keys, capturedEnv)
@@ -1476,7 +1481,8 @@ return function(ctx)
 	-- `probe` with `candidates`: the nodes a tree search evaluates and what a
 	-- one-node variant of each would change (nothing is computed):
 	--   "allocate": every unallocated node that is not an ascendancy node, a
-	--     class start or a mastery, that a path reaches, whose `allocate`
+	--     class start, a mastery or a campaign reward (PoB-PoE2's free quest
+	--     nodes), that a path reaches, whose `allocate`
 	--     variant costs at most `maxPoints` points; `nodes` is that path, from
 	--     the allocated tree out to the node;
 	--   "deallocate": every allocated node except ascendancy nodes, class
@@ -1504,7 +1510,7 @@ return function(ctx)
 		end
 		for _, node in pairs(spec.nodes) do
 			local eligible = not node.ascendancyName and node.type ~= "ClassStart"
-				and node.type ~= "AscendClassStart" and node.type ~= "Mastery"
+				and node.type ~= "AscendClassStart" and node.type ~= "Mastery" and not node.isQuestReward
 			local set = nil
 			if eligible and adding then
 				if not node.alloc and node.path and #node.path > 0 and not ctx.gameCompat.allocRefusal(spec, node, treeOpts) then
@@ -1704,6 +1710,7 @@ return function(ctx)
 		if #checked.modLines > 0 then userError("modLines are only evaluated through the calculator") end
 		local beforeIds = { }
 		for id in pairs(build.spec.allocNodes) do beforeIds[id] = true end
+		ctx.gameCompat.holdSlots(true)
 		if checked.config then
 			-- The restore that follows puts the committed tables back.
 			local _, orig = applyConfig(checked.config)
@@ -1728,8 +1735,9 @@ return function(ctx)
 		checkSocketsApplied(checked.items)
 		if checked.mainSkill then commitMainSkill(checked.mainSkill) end
 		build.buildFlag = true
+		ctx.gameCompat.holdSlots(false)
 		local output = ctx.pumpAndRead()
-		local refusal = ctx.gameCompat.whatIfRefusal(build.calcsTab.mainEnv, checked)
+		local refusal = ctx.gameCompat.whatIfRefusal(build.calcsTab.mainEnv, checked, true)
 		if refusal then userError(refusal) end
 		local added, removed = { }, { }
 		for id, node in pairs(build.spec.allocNodes) do
@@ -1831,6 +1839,7 @@ return function(ctx)
 
 		local before = nodeBatch.captureAllocated()
 		edit.started()
+		ctx.gameCompat.holdSlots(true)
 		if config then
 			-- Options that already hold their value change nothing: no copies.
 			local input, changes = build.configTab.input, false
@@ -1905,6 +1914,7 @@ return function(ctx)
 			-- PoE2 (see lua/poe2/tree.lua's allocReport): what the crash replay sets exactly, and nodes allocated before that changed.
 			exactTree = treeReport and treeReport.exactTree, weaponSetChanged = treeReport and treeReport.weaponSetChanged,
 			attributeChanged = treeReport and treeReport.attributeChanged }
+		ctx.gameCompat.holdSlots(false)
 		edit.applied(result, cmd.replay == true)
 		runCallback("OnFrame")
 		-- PoE2: active charms beyond the charm limit (a note, as swap_item gives).

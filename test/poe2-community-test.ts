@@ -61,7 +61,7 @@ import type { LuaBridge } from '../src/lua-bridge.js';
 import { SampleStore, sampleSnapshotFormat } from '../src/sample-store.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { campaignRewardsOnTree, setupTestEnv } from './_skip.js';
 
 process.env.POB_MCP_CONFIG_DIR = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-poe2-community-'));
 const env = setupTestEnv('poe2');
@@ -77,8 +77,6 @@ const JEWEL = ['Rarity: RARE', 'Gap Gem', 'Ruby', 'Item Level: 70', '+15 to maxi
 const RUNE_BOW = ['Rarity: RARE', 'Storm Thirst', 'Recurve Bow', 'Item Level: 70', 'Quality: 10', 'Sockets: S S', 'Rune: Storm Rune', 'Rune: None',
   'Implicits: 2', '{rune}Adds 1 to 20 Lightning Damage', '{rune}Bonded: 30% increased Magnitude of Shock you inflict',
   '80% increased Physical Damage', 'Adds 10 to 60 Lightning Damage', '+15% to Critical Damage Bonus', '10% increased Attack Speed'].join('\n');
-const ONE_CHARM_BELT = ['Rarity: RARE', 'Thin Cord', 'Rawhide Belt', 'Charm Slots: 1', 'Implicits: 2', '25% increased Life Recovery from Flasks',
-  'Has 1 Charm Slot', '+20 to maximum Life'].join('\n');
 /** Takes only Emerald jewels in its two jewel sockets (PoB-PoE2's JewelSocketRestriction). */
 const EMERALD_BODY = ['Rarity: RARE', 'Gem Coat', 'Garment', 'Item Level: 70', 'Sockets: J J', 'You can only socket Emerald Jewels in this item', '+30 to maximum Life'].join('\n');
 /** An allocatable passive-tree jewel socket (path 60505 > 28050 > 63888 > 35901 > 60735). */
@@ -450,13 +448,15 @@ async function main(): Promise<void> {
     });
     assert(limitRow.measured && /^Charm [12]$/.test(limitRow.slot ?? '') && /Not measured in Charm 3: After this change 3 charms are active but the build has 2 charm slots/.test(limitRow.note ?? ''),
       `charm limit row: ${JSON.stringify(limitRow)}`);
+    assert(!/Charm [4-6]/.test(limitRow.note ?? ''), `charm slots the build does not have are not mentioned: ${limitRow.note}`);
     // Over the limit already: refused before anything is read.
     const files = readdirSync(store.dir).map((f) => readFileSync(path.join(store.dir, f), 'utf8'));
     await run(async (s) => {
-      await s.applyChanges({ items: [{ slot: 'Belt', itemText: ONE_CHARM_BELT }, { slot: 'Charm 2', itemText: SAPPHIRE_CHARM }], flasks: [{ slot: 'Charm 2', active: true }] });
+      await s.applyChanges({ items: [{ slot: 'Charm 2', itemText: SAPPHIRE_CHARM }, { slot: 'Charm 3', itemText: SAPPHIRE_CHARM }],
+        flasks: [{ slot: 'Charm 2', active: true }, { slot: 'Charm 3', active: true }] });
       const before = await s.exportXML();
       await expectUserError(communityGapReport(engine, store, s, { sample: SAMPLE }),
-        /^community_gap_report cannot run on this build: 2 charms are active but the build has 1 charm slot .*set_flask_active/, 'over the charm limit');
+        /^community_gap_report cannot run on this build: 3 charms are active but the build has 2 charm slots .*set_flask_active/, 'over the charm limit');
       assert((await s.exportXML()) === before, 'the refusal changed the build');
       await s.undoLastChange();
     });
@@ -553,9 +553,10 @@ async function test6Mcp(): Promise<void> {
     const cmp = await call('compare_builds', { source: changed, game: 'poe2' });
     assert(!cmp.isError && !cmp.text.includes('\n'), `compare_builds: ${cmp.text.slice(0, 300)}`);
     const cmpOut = JSON.parse(cmp.text) as {
-      meta: { a: { level: number }; b: { level: number } }; tree: { weaponSetNodes?: unknown }; stats: { FireResist: { delta: number } };
+      meta: { a: { level: number }; b: { level: number } }; tree: { weaponSetNodes?: unknown }; stats: { FireResist?: { delta: number } };
     };
-    assert(cmpOut.stats.FireResist.delta === 5, 'the temporary engine loads the encoded quest choice');
+    // On a PoB that keeps campaign rewards on the tree the saved option is ignored (this tree has no reward nodes).
+    assert(cmpOut.stats.FireResist?.delta === (campaignRewardsOnTree(env) ? undefined : 5), 'the temporary engine loads the encoded quest choice');
     assert(cmpOut.meta.a.level === 70 && cmpOut.meta.b.level === 69 && cmpOut.tree.weaponSetNodes !== undefined, `compare_builds over MCP: ${cmp.text.slice(0, 300)}`);
     const add = await call('add_sample_builds', { sample: 'MCP PoE2', builds: [{ source: fixtureXml }, { source: changed }] });
     assert(!add.isError && JSON.parse(add.text).game === 'poe2', `add_sample_builds: ${add.text.slice(0, 300)}`);

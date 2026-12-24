@@ -28,10 +28,12 @@ import { LuaBridge } from '../src/lua-bridge.js';
 import { computeStatWeights, DEFAULT_STAT_WEIGHT_MODS, POE2_DEFAULT_STAT_WEIGHT_MODS } from '../src/stat-weights.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { pobSourceHas, setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
 const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+/** PoB-PoE2 0.27 counts the Guard a charm grants, so those mods move EHP. */
+const GUARD_COUNTS = pobSourceHas(env, 'Modules/ModParser.lua', 'also grants (%d+) guard');
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 const RUBY_CHARM = ['Rarity: MAGIC', 'Ruby Charm'].join('\n');
@@ -156,8 +158,8 @@ async function test2SuggestUpgrades(bridge: LuaBridge): Promise<void> {
   const belt = row(rows, 'Belt');
   assert(belt.error === undefined && /^measured with Charm 1 turned off/.test(belt.note ?? ''), `Belt: ${JSON.stringify(belt)}`);
   const base = await session.getStats();
-  await session.unequipItemWithDiff('Belt');
   await session.setFlaskActive('Charm 1', false);
+  await session.unequipItemWithDiff('Belt');
   const without = await session.getStats();
   await session.undoLastChange();
   await session.undoLastChange();
@@ -176,9 +178,11 @@ async function test2SuggestUpgrades(bridge: LuaBridge): Promise<void> {
   assert(queried.every((s) => s.suggestedMods!.every((m) => Number.isFinite(m.weight) && m.weight > 0 && typeof m.mod === 'string' &&
     m.mod.length > 0 && !m.mod.includes('Metadata/Items/'))), 'mods with names and positive weights');
 
-  // A charm slot asked for runs the search; its mods weigh nothing on this build.
+  // A charm slot asked for runs the search; on this build only its Guard mods weigh anything, on a PoB that counts them.
   const target = await unchanged('Charm 1 target', session, bridge, () => session.suggestUpgrades('Charm 1'));
-  assert(target.length === 1 && target[0].modsQueried && /Path of Exile 2 charm mods/.test(target[0].modsError ?? '') && !/pass slot/.test(target[0].modsError ?? ''),
+  assert(target.length === 1 && target[0].modsQueried && (GUARD_COUNTS
+    ? !target[0].modsError && target[0].suggestedMods!.length > 0 && target[0].suggestedMods!.every((m) => /Guard/.test(m.mod) && m.weight > 0)
+    : /Path of Exile 2 charm mods/.test(target[0].modsError ?? '') && !/pass slot/.test(target[0].modsError ?? '')),
     `Charm 1 asked for: ${JSON.stringify(target[0])}`);
   const helmet = await unchanged('Helmet target', session, bridge, () => session.suggestUpgrades('Helmet'));
   assert((helmet[0].suggestedMods?.length ?? 0) > 0, 'Helmet asked for gets mods');

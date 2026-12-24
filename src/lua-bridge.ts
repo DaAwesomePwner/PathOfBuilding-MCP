@@ -8,10 +8,12 @@ import { inspectPoBInstall } from './pob-install.js';
 import { startTimer } from './timing.js';
 import { UserError } from './validation.js';
 
+/** A fixed reward: a config option (`key`, `area`) or, where PoB keeps rewards on the passive tree, a node. */
 export interface FixedCampaignReward {
-  key: string;
+  key?: string;
+  node?: number;
   label: string;
-  area: string;
+  area?: string;
   stat: string;
 }
 
@@ -19,6 +21,8 @@ interface Campaign<Rewards> {
   resistancePenalty?: number;
   rewards: Rewards;
   disabledFixed?: FixedCampaignReward[];
+  /** Saved campaign options this PoB version ignores. */
+  ignoredOptions?: Array<{ key: string; value: unknown }>;
   note: string;
 }
 
@@ -459,7 +463,8 @@ export class LuaBridge {
 
   async getCampaign() {
     const { campaign } = await this.send<{ campaign: Campaign<Array<{
-      key: string; label: string; area: string; value: boolean | string; stat?: string; validValues?: string[];
+      key?: string; node?: number; label: string; area?: string; value: boolean | string; stat?: string;
+      validValues?: string[]; stats?: string[];
     }>> }>({ cmd: 'getCampaign' });
     return campaign;
   }

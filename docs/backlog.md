@@ -216,9 +216,9 @@ None gives wrong numbers today.
 Left for later by the PoE2 support goal (`docs/superpowers/specs/2026-11-29-poe2-support-design.md`,
 merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says so.
 
-- **PoE2 1.0 support shipped.** CI pins PoB-PoE2 v0.25.0. The suite covers
+- **PoE2 1.0 support shipped.** CI pins PoB-PoE2 v0.27.0. The suite covers
   the native `1_0` fixture (`Release.xml`), Duelist and Shadow ascendancies,
-  and the optional third weapon set. PoE2 sample snapshots use format 3.
+  and the optional third weapon set. PoE2 sample snapshots use format 5.
   The loader handles guarded `continue` and short functions on older LuaJIT.
   Base lookups use PoB's default for duplicate display names.
 - **`set_config` undo of a newly added key can reorder the exported config**
@@ -230,9 +230,17 @@ merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says
   category the bridge substitutes (`armour.buckler`, for PoB-PoE2's
   `armour.shield`) and the charm searches' base-type filter (PoB-PoE2's trade
   data has no charm category) were built from PoB-PoE2's code, not checked on
-  pathofexile.com/trade2. Offline generation accepts the v0.25.0 callback's
+  pathofexile.com/trade2. Offline generation accepts the callback's (0.25.0 and later)
   bare query table and older wrapped JSON, with a 35-filter fallback when
   the generator has no `MAX_FILTERS`.
+- **`set_config` `customMods` is ignored on a build with saved custom
+  modifier groups** (PoB-PoE2 0.25 and 0.27): PoB loads saved custom modifiers
+  into groups and reads the `customMods` option only while no group has text,
+  so the call changes nothing and does not say so. Write to the groups
+  (`configSet.customModsList`) instead, with undo and probe support.
+- **A what-if that makes PoB empty an inactive or in-limit charm slot** (0.27)
+  gives the commit's numbers but does not name the emptied slot; the commit's
+  `note` does.
 - **Desecrated mods are not listed** by `list_item_mods` / accepted by
   `build_item` on PoE2 (they are not in the item's affix lists PoB-PoE2's
   crafting reads); `data.itemMods.Desecrated` holds them.
