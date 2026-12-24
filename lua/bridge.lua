@@ -3934,7 +3934,8 @@ local function isTreeConnected()
 	end
 	local startIds = { }
 	for id, node in pairs(build.spec.allocNodes) do
-		if node.type == "ClassStart" or node.type == "AscendClassStart" then
+		-- `isFreeAllocate` (PoB-PoE2: campaign rewards, item-granted passives): connected by itself, as in PassiveSpec.
+		if node.type == "ClassStart" or node.type == "AscendClassStart" or node.isFreeAllocate then
 			startIds[id] = true
 		end
 	end
@@ -6622,7 +6623,11 @@ local DISPATCH = {
 		mutating = true,
 	},
 	deallocNodes = {
-		handler = function(cmd) return deallocNodesBatch(cmd.nodeIds or { }, cmd.strict == true) end,
+		-- `holdSlots`: more of the same change follows (gameCompat.holdSlots; it ends with this command).
+		handler = function(cmd)
+			if cmd.holdSlots == true then gameCompat.holdSlots(true) end
+			return deallocNodesBatch(cmd.nodeIds or { }, cmd.strict == true)
+		end,
 		mutating = true,
 	},
 	treeEditApplied = {

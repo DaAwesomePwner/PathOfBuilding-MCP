@@ -455,7 +455,7 @@ async function treeCampaignChecks(
   deepStrictEqual(res.map((k) => restoredStats[k]), [-15, -15, -15]);
   assert(restoredStats.Spirit === 110 && restoredStats.Life === 649 && enabled.keyDeltas.Life === 79, `enabled: ${JSON.stringify(restoredStats)}`);
   const pointsAfter = await points();
-  assert(pointsAfter.pointsUsed === pointsBefore.pointsUsed, `rewards cost no point: ${JSON.stringify([pointsBefore, pointsAfter])}`);
+  assert(Number.isInteger(pointsBefore.totalPoints) && pointsAfter.totalPoints === pointsBefore.totalPoints, `rewards cost no point: ${JSON.stringify([pointsBefore, pointsAfter])}`);
   const restored = await campaign();
   assert(!('disabledFixed' in restored) && restored.resistancePenalty === -30, 'all fixed rewards enabled');
   deepStrictEqual(restored.rewards, disabled.rewards.map((r: any) => (r.stat ? { ...r, value: true } : r)));
@@ -478,7 +478,12 @@ async function treeCampaignChecks(
   const probe = await call('evaluate_changes', { stats: [...res, 'Str'], rankBy: 'FireResist', variants: [pick] });
   deepStrictEqual([...res, 'Str'].map((k) => probe.results[0].delta[k] ?? 0), [5, 0, 0, 0]);
   deepStrictEqual(await stats(), restoredStats);
-  await call('allocate_nodes', { nodes: [row.node], attributes: pick.attributes });
+  const allocation = await call('allocate_nodes', { nodes: [row.node], attributes: pick.attributes });
+  const compact = await call('get_passive_tree');
+  const full = await call('get_passive_tree', { detail: 'full' });
+  for (const nodes of [allocation.added, compact.allocatedNodes, full.allocatedNodes]) {
+    assert(nodes.find((n: any) => n.id === row.node)?.choice === fireRes, `the option in each reply: ${JSON.stringify(nodes).slice(0, 300)}`);
+  }
   assert((await campaign()).rewards.find((r: any) => r.node === row.node).value === fireRes, 'chosen option');
   assert((await stats()).FireResist === restoredStats.FireResist + 5, 'chosen stats');
   await call('set_attribute_nodes', { nodes: [{ node: row.node, attribute: strength }] });

@@ -68,6 +68,8 @@ const charmBelt = (n: number) => ['Rarity: RARE', `Cord of ${n}`, 'Rawhide Belt'
   `Has ${n} Charm Slots`, '+20 to maximum Life'].join('\n');
 const FIVE_CHARM_BELT = charmBelt(5);
 const TWO_CHARM_BELT = charmBelt(2);
+/** Ritualist: Clan Relics and Intricate Sigils, each +1 charm slot. */
+const CHARM_SLOT_NODES = [22820, 4891];
 const COIN = ['Rarity: NORMAL', "Prospero's Coin"].join('\n');
 /** The ascendancy notable that allows Prospero's Coins. */
 const COIN_CLASS = ['Shadow', 'Assassin'] as const;
@@ -599,6 +601,35 @@ async function testEmptiedCharms(bridge: LuaBridge): Promise<void> {
   assertSameState('the same commit again', await state(session, bridge), committed);
   await crashAndRestart(bridge, session, 'emptied charm slots');
   assertSameState('crash replay', await state(session, bridge), committed, true);
+
+  // A charm that is turned off fills its slot too (PoB's EmptyCharms): the what-if that loses it matches the commit.
+  // One the same variant takes out itself stays on the calculator.
+  await session.loadBuild(await session.exportXML());
+  await session.swapItemWithDiff('Belt', FIVE_CHARM_BELT);
+  await session.swapItemWithDiff('Charm 4', RUBY_CHARM);
+  await session.setFlaskActive('Charm 4', false);
+  const EMPTY = ['EmptyCharms'];
+  const off = (await session.probe({ stats: EMPTY, variants: [drop, { items: [...drop.items!, { slot: 'Charm 4', unequip: true }] }] })).results;
+  assert(off[0].fallback === true && off[1].fallback !== true, `inactive charm lost: ${JSON.stringify(off)}`);
+  await session.applyChanges(drop);
+  const empty = (await session.probe({ stats: EMPTY, variants: [] })).base.EmptyCharms;
+  assert(empty === 1 && off.every((r) => r.stats?.EmptyCharms === empty), `EmptyCharms ${empty}: ${JSON.stringify(off)}`);
+
+  // Swapping one passive that gives a charm slot for another: the slot is never lost, so the charm stays.
+  await session.newBuild({ className: 'Huntress', ascendancy: 'Ritualist', level: 90 });
+  await session.allocateNodes([CHARM_SLOT_NODES[0]]);
+  await session.swapItemWithDiff('Charm 1', RUBY_CHARM);
+  await session.setFlaskActive('Charm 1', true);
+  const ritualist = await state(session, bridge);
+  const swap = { deallocate: [CHARM_SLOT_NODES[0]], allocate: [CHARM_SLOT_NODES[1]] };
+  const sim = await session.simulatePassiveChange(swap.allocate, swap.deallocate);
+  assertSameState('after the simulated swap', await state(session, bridge), ritualist);
+  const lost = await session.simulatePassiveChange([], swap.deallocate);
+  assertSameState('after the simulated loss', await state(session, bridge), ritualist);
+  await session.applyChanges(swap);
+  const kept = await session.getStats();
+  assertSameStats('simulated swap vs commit', sim.after, kept);
+  assert(lost.after.FireResist === (kept.FireResist as number) - 25, `without a slot: ${lost.after.FireResist} vs ${kept.FireResist}`);
 
   // Prospero's Coins: the node that allows them opens the slots.
   await session.newBuild({ className: COIN_CLASS[0], ascendancy: COIN_CLASS[1], level: 90 });

@@ -2266,7 +2266,8 @@ export class BuildSession {
 
       await this.withTreeProbeUnlocked(async () => {
         if (deallocIds.length > 0) {
-          await this.bridge.send({ cmd: 'deallocNodes', nodeIds: deallocIds });
+          // PoE2: `holdSlots` when the allocations follow, so PoB empties charm slots for the final tree only.
+          await this.bridge.send({ cmd: 'deallocNodes', nodeIds: deallocIds, holdSlots: allocIds.length > 0 || switches });
         }
         if (allocIds.length > 0 || switches) {
           await this.bridge.send({ cmd: 'allocNodes', nodeIds: allocIds, ...treeOpts });

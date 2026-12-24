@@ -520,6 +520,7 @@ function compactTree(tree: PassiveTreeInfo): unknown {
       ...(n.isMastery || n.type === 'Mastery' ? { effect: n.effect, stats: n.stats ?? [] } : {}),
       ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
       ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+      ...(n.choice !== undefined ? { choice: n.choice } : {}),
     })),
     ...(tree.masteryOptions ? { masteryOptions: tree.masteryOptions } : {}),
   };
@@ -638,6 +639,7 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
     ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
     ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
     ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+    ...(n.choice !== undefined ? { choice: n.choice } : {}),
   });
   const s = result.summary;
   const changed = verb === 'allocated' ? result.added : result.removed;

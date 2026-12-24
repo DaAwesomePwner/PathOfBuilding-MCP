@@ -51,7 +51,7 @@
 --         another limit);
 --       * gameCompat.holdSlots holds it while a variant is applied part by
 --         part, so only the final state counts;
---       * a calculator what-if that lowers the limit below an active charm's
+--       * a calculator what-if that lowers the limit below an equipped charm's
 --         slot runs as a full recalculation instead, and one whose charms PoB
 --         would empty because they exceed the limit is refused as above.
 return function(ctx)
@@ -231,22 +231,17 @@ return function(ctx)
 		tab.activeItemSet.charmLimit = state.limit
 	end
 
-	-- Whether a calculator what-if (its env) lowers the charm limit below the
-	-- slot of a charm that is active in it: PoB would empty that slot.
-	local function wouldEmptyActive(env, checked)
+	-- Whether a calculator what-if (its env, its items in the slots) lowers the
+	-- charm limit below the slot of an equipped charm: PoB would empty that
+	-- slot. One that is turned off counts too (it fills a slot: EmptyCharms).
+	local function wouldEmptyCharm(env)
 		local modDB = env and env.modDB
 		if not (reconcile and type(modDB) == "table" and type(modDB.Sum) == "function") then return false end
 		local limit = math.min(modDB:Override(nil, "CharmLimit") or modDB:Sum("BASE", nil, "CharmLimit"), charmSlotCount())
 		local before = build.itemsTab.activeItemSet.charmLimit
 		local keep = (before and limit < before) and limit or math.max(3, limit)
-		local active = { }
-		for _, f in ipairs(checked and checked.flasks or { }) do active[f.slot.slotName] = f.active end
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
-			if isCharmSlot(slot) and tonumber(slot.slotName:match("%d+$")) > keep then
-				local on = active[slot.slotName]
-				if on == nil then on = slot.active == true end
-				if on then return true end
-			end
+			if isCharmSlot(slot) and tonumber(slot.slotName:match("%d+$")) > keep and (slot.selItemId or 0) ~= 0 then return true end
 		end
 		return false
 	end
@@ -385,7 +380,7 @@ return function(ctx)
 	-- `applied`: env is the build's own after a full recalculation, in which
 	-- PoB may have emptied charm slots; the active ones among them count too.
 	-- Without it, a second result says why the calculator cannot tell.
-	function gameCompat.whatIfRefusal(env, checked, applied)
+	function gameCompat.whatIfRefusal(env, _checked, applied)
 		local dropped = 0
 		if applied then
 			for _, e in ipairs(takeEmptied()) do
@@ -394,7 +389,7 @@ return function(ctx)
 		end
 		local o = charmOverflow(env, dropped)
 		if not o then
-			if not applied and wouldEmptyActive(env, checked) then
+			if not applied and wouldEmptyCharm(env) then
 				return nil, "Path of Building empties charm slots when the charm limit drops"
 			end
 			return nil

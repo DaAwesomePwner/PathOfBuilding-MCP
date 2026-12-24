@@ -85,6 +85,15 @@ async function test2OptionNodes(bridge: LuaBridge): Promise<void> {
   await expectUserError('campaign reward in a weapon set', () => session.allocateNodes([REWARD], [], { weaponSet: 1 }), /is a campaign reward, which applies to every weapon set/);
   assertSameState('after the refusals', await state(session, bridge), base);
 
+  // A campaign reward hangs on no other node: the tree still counts as connected.
+  await session.allocateNodes([REWARD]);
+  const connection = await session.isTreeConnected();
+  assert(connection.connected, `with a reward allocated: ${JSON.stringify(connection)}`);
+  const preview = await session.simulatePassiveChange([LESSONS]);
+  assert(preview.valid && preview.validationErrors.length === 0, `errors: ${JSON.stringify(preview.validationErrors)}`);
+  await session.undoLastChange();
+  assertSameState('undo the reward', await state(session, bridge), base);
+
   // Allocated with an option (which grants a skill), and a node only that option has.
   const pick = { attributes: [{ node: LESSONS, attribute: 'Mutewind' }] };
   await assertParity(session, bridge, base, 'choice node', { allocate: [LESSONS], ...pick }, true);
