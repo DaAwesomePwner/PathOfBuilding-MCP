@@ -101,6 +101,16 @@ async function testItemData(bridge: LuaBridge): Promise<void> {
   assert(matches.length === 1 && shield.base === matches[0].name && shield.levelReq === matches[0].levelReq &&
     !shield.text.includes('Metadata/Items/'), 'one round-trippable default for a shared base name');
   await expectUserError('similar bases', () => text({ base: 'leather buck' }), /did you mean: Leather Buckler/);
+  // PoB-PoE2 0.28 split the type "Shield" into Targe, Crest Shield, Tower Shield and Buckler.
+  const shields = await search({ slot: 'Shield', kind: 'base', limit: 1 });
+  const offhands = await search({ slot: 'Weapon 2', kind: 'base', query: 'shield', limit: 100 });
+  assert(shields.total > 100 && offhands.total > 0 && offhands.results.every((r: Row) => r.slot === 'Weapon 2'), `shields: ${shields.total}, ${offhands.total}`);
+  for (const shieldBase of ['Hardwood Targe', 'Blazon Crest Shield', 'Splintered Tower Shield', 'Leather Buckler']) {
+    const found = await search({ query: shieldBase, kind: 'base', slot: 'Weapon 2' });
+    assert(found.results[0]?.name === shieldBase && found.results[0].slot === 'Weapon 2', `${shieldBase}: ${JSON.stringify(found.results[0])}`);
+    const byType = await search({ query: shieldBase, kind: 'base', slot: 'Shield' });
+    assert(byType.results[0]?.name === shieldBase, `${shieldBase} by item type`);
+  }
   const mana = await search({ slot: 'Flask 2', kind: 'base', limit: 100 });
   assert(mana.total > 0 && mana.results.every((r: Row) => r.type === 'Flask' && r.subType === 'Mana' && r.slot === 'Flask 2'), 'Flask 2: mana flasks');
   const life = await search({ slot: 'Flask 1', kind: 'base', limit: 100 });

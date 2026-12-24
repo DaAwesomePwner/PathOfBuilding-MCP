@@ -96,6 +96,37 @@ return t.hit, t.crit, t.missing`,
     run: 'OK:1|3|nil',
   },
   {
+    // Modules/BreakdownGraph.lua:64-90 in PoB-PoE2 0.28: one parameter, several per table, calls with commas.
+    name: 'poe2-short-functions-in-table-fields',
+    src: [
+      'local cap = 9',
+      'local g = {',
+      '  yCap = |gd| -> gd.maxDR / 100,',
+      '  xLabel = |v| -> string.format("Hit: %d", v),',
+      '  max = |_| -> cap, pick = |t, k| -> ({ t[k], 1 })[1]; last = |a| -> a * 2 }',
+      'local function apply(f, x) return f(x) end',
+      'local twice = apply(|x| -> x * 2, 4)',
+      'return g.yCap({ maxDR = 50 }), g.xLabel(7), g.max(), g.pick({ k = 3 }, "k"), g.last(4), twice, apply(|x| -> x + 1, 1)',
+    ].join('\n'),
+    count: 7,
+    run: 'OK:0.5|Hit: 7|9|3|8|8|2',
+  },
+  {
+    name: 'short-function-error-line',
+    src: 'local t = { f = |v| -> v.x, g = 1 }\n\nerror("boom")',
+    out: 'local t = { f = function(v) return  v.x end , g = 1 }\n\nerror("boom")',
+    count: 1,
+    run: /case-short-function-error-line\.lua:3: boom/,
+  },
+  {
+    // A comma inside a nested function body must not end the short function early.
+    name: 'short-function-literal-left-alone',
+    src: 'local t = { f = |v| -> function() return v, 2 end }\nreturn select("#", t.f(1)())',
+    count: 0,
+    run: /^ERR:.*short-function-literal-left-alone\.lua:1: /,
+    runNative: 'OK:2',
+  },
+  {
     name: 'poe2-control-literals-and-labels',
     src: `-- if x then continue end
 local s = [[{ __index = |_, key| -> t[key] }]]

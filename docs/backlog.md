@@ -216,7 +216,7 @@ None gives wrong numbers today.
 Left for later by the PoE2 support goal (`docs/superpowers/specs/2026-11-29-poe2-support-design.md`,
 merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says so.
 
-- **PoE2 1.0 support shipped.** CI pins PoB-PoE2 v0.27.0. The suite covers
+- **PoE2 1.0 support shipped.** CI pins PoB-PoE2 v0.28.0. The suite covers
   the native `1_0` fixture (`Release.xml`), Duelist and Shadow ascendancies,
   and the optional third weapon set. PoE2 sample snapshots use format 5.
   The loader handles guarded `continue` and short functions on older LuaJIT.
@@ -226,9 +226,16 @@ merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says
   `set_config` that added a key the config tables did not hold yet takes it
   out again, but the tables' `pairs()` order, and so the order of the options
   in the export, can differ from before. Values are exact.
+- **No shield trade searches on PoB-PoE2 0.28.** Its `Data/QueryMods.lua` has
+  no affixes for Targes, Crest Shields, Tower Shields or Bucklers (0.27 had
+  them under `Shield`), so `generate_trade_search` refuses them and
+  `suggest_upgrades` gives a shield slot a `modsError`. They could be weighed
+  from `data.itemMods.Item` as PoE1 grafts are, if PoB does not fix its data.
 - **trade2 categories unverified against the live site.** The buckler
   category the bridge substitutes (`armour.buckler`, for PoB-PoE2's
-  `armour.shield`) and the charm searches' base-type filter (PoB-PoE2's trade
+  `armour.shield`), `armour.shield` for 0.28's Targe type (PoB-PoE2
+  gives `armour.focus`), PoB-PoE2's own `armour.crestshield` and
+  `armour.towershield`, and the charm searches' base-type filter (PoB-PoE2's trade
   data has no charm category) were built from PoB-PoE2's code, not checked on
   pathofexile.com/trade2. Offline generation accepts the callback's (0.25.0 and later)
   bare query table and older wrapped JSON, with a 35-filter fallback when

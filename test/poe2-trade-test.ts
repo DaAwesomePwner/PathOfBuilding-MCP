@@ -24,7 +24,7 @@
 //   6. End to end over MCP with game: 'poe2'.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -128,6 +128,18 @@ async function primedSession(bridge: LuaBridge): Promise<BuildSession> {
   return session;
 }
 
+/** One section ("Explicit", ...) of the trade mod data the PoB under test ships. */
+function queryModsSection(name: string): string {
+  const src = env.paths.pobPath;
+  const file = [path.join(src, 'Data', 'QueryMods.lua'), path.join(src, 'src', 'Data', 'QueryMods.lua')].find((f) => existsSync(f));
+  assert(file, 'PoB ships Data/QueryMods.lua');
+  const text = readFileSync(file, 'utf8');
+  const start = text.indexOf(`\t["${name}"] = {`);
+  assert(start >= 0, `QueryMods.lua has a ${name} section`);
+  const end = text.indexOf('\n\t},', start);
+  return text.slice(start, end < 0 ? undefined : end);
+}
+
 // ---------------------------------------------------------------------------
 
 async function test1Gear(bridge: LuaBridge): Promise<void> {
@@ -175,6 +187,25 @@ async function test1Gear(bridge: LuaBridge): Promise<void> {
   assert(!mods.mods.some((m) => m.preferred || m.preferredTradeId), 'no pseudo preference on PoE2');
   const ringMods = await session.searchTradeMods('Ring 1', 'resistance', 100);
   assert(ringMods.mods.some((m) => m.type === 'Pseudo') && !ringMods.mods.some((m) => m.type === 'Rune'), 'rings: pseudo listed, no runes');
+
+  // Shields: PoB-PoE2 0.28 split them into four types and ships no affixes for any of them, so a search there
+  // is refused with that reason; with affixes (0.27, or a later release) it is filtered by the shield's category.
+  await session.unequipItem('Weapon 1');
+  const shieldAffixes = /\["(Shield|Targe|TowerShield|CrestShield|Buckler)"\]/.test(queryModsSection('Explicit'));
+  for (const [shieldBase, category] of [
+    ['Hardwood Targe', /^armour\.shield$/], ['Leather Buckler', /^armour\.buckler$/],
+    ['Blazon Crest Shield', /^armour\.(crest)?shield$/], ['Splintered Tower Shield', /^armour\.(tower)?shield$/],
+  ] as const) {
+    await session.swapItemWithDiff('Weapon 2', `Rarity: RARE\nTest Guard\n${shieldBase}`);
+    const args = { slot: 'Weapon 2', league: 'Standard' };
+    if (!shieldAffixes) {
+      await expectUserError(shieldBase, () => search(args), /trade data has no mods for (Targe|Buckler|Crest Shield|Tower Shield)/);
+      continue;
+    }
+    const shield = await search(args);
+    assert(shield.filters.length > 3 && category.test(decodeUrl(shield.url).query.filters.type_filters.filters.category.option),
+      `${shieldBase}: ${JSON.stringify(decodeUrl(shield.url).query.filters.type_filters)}`);
+  }
   log('  ok');
 }
 

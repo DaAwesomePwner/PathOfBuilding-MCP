@@ -10,8 +10,11 @@
 --     does not use for some slots: "Life Flask" / "Mana Flask" (the mod
 --     lists' keys are LifeFlask / ManaFlask), "weapon.flail" for flails
 --     (Flail), no category for charm slots (Charm, the trade site has no
---     charm category), and "armour.shield" for bucklers (Shield bases with
---     the `buckler` tag; the trade site's category is armour.buckler). The
+--     charm category), "armour.shield" for bucklers (up to 0.27: Shield bases
+--     with the `buckler` tag; the trade site's category is armour.buckler).
+--     0.28 split Shield into Targe, Crest Shield, Tower Shield and Buckler
+--     with a category each, and gives Targes "armour.focus"; its mod data has
+--     no affixes for any of them, so a shield search there is refused. The
 --     bridge swaps a fixed function into that table for the duration of one
 --     search and always puts PoB's back (StartQuery and the slot checks read
 --     the same table).
@@ -64,6 +67,7 @@ return function(ctx)
 			if slotName:find("^Weapon %d") then
 				if itemType == "Flail" then return "weapon.flail", "Flail" end
 				if itemType == "Shield" and base and base.tags and base.tags.buckler then return "armour.buckler", "Shield" end
+				if itemType == "Targe" then return "armour.shield", (select(2, orig(slotName, item))) end
 			elseif slotName == "Flask 1" then
 				return "flask.life", "LifeFlask"
 			elseif slotName == "Flask 2" then

@@ -5,6 +5,10 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+  # Daily, against the newest PoB releases instead of the pinned ones: a new
+  # release that breaks the engine shows up here before a user reports it.
+  schedule:
+    - cron: '17 9 * * *'
 
 permissions:
   contents: read
@@ -15,10 +19,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Path of Building Community release the integration tests run against.
+  # Path of Building Community release the integration tests run against
+  # (scheduled runs replace both tags with the newest release).
   POB_TAG: v2.69.0
   # Path of Building Community (PoE2) release the PoE2 integration tests run against.
-  POB2_TAG: v0.27.0
+  POB2_TAG: v0.28.0
   # LuaJIT commit built from source on Windows (rolling v2.1 branch). Later
   # v2.1 commits (from c41d727, 2026-10-20) only skip a `#!` first line, and
   # PoB's Launch.lua starts with `#@`, so stay on the commit before that.
@@ -76,6 +81,24 @@ jobs:
           & (Join-Path $bin 'luajit.exe') -v
           "LUAJIT_PATH=$(Join-Path $bin 'luajit.exe')" >> $env:GITHUB_ENV
 
+      - name: Use the newest Path of Building releases
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The "latest release" redirect, not the highest tag: the PoE2
+          # repository also carries PoB 1's v2.x tags.
+          newest() {
+            curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/PathOfBuildingCommunity/$1/releases/latest" \
+              | sed -nE 's#^.*/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p'
+          }
+          pob=$(newest PathOfBuilding)
+          pob2=$(newest PathOfBuilding-PoE2)
+          test -n "$pob" && test -n "$pob2"
+          echo "Newest releases: PoB $pob, PoB-PoE2 $pob2"
+          echo "POB_TAG=$pob" >> "$GITHUB_ENV"
+          echo "POB2_TAG=$pob2" >> "$GITHUB_ENV"
+
       # POB_SOURCE_PATH is the git clone (source layout). POB_PATH is a copy
       # flattened the way the Windows installer lays files out (src/ and
       # runtime/ merged into the root), so both layouts are exercised.
@@ -114,6 +137,7 @@ jobs:
 
   node20:
     name: build and offline tests (Node 20)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

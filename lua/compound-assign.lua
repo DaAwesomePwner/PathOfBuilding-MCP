@@ -8,7 +8,7 @@
 -- rewriting each `<recv>?.<chain>` into a nil-checked call (`M.rewriteNav`,
 -- below) and then each compound assignment `<lhs> <op>= <rhs>` into
 -- `<lhs> = <lhs> <op> (<rhs>)`. PoB-PoE2 also uses guarded `continue`
--- statements, a short function in a table field and `const` declarations (see
+-- statements, short functions (`|v| -> v * 2`) and `const` declarations (see
 -- rewriteControl).
 --
 -- The compound rewrite is a small scanner, not a parser. It skips short strings
@@ -412,12 +412,41 @@ local function startsStatement(prev, word)
 	return prev.t == "name" or prev.t == "num" or prev.t == "str" or word:find("^[;%)%]}]$") ~= nil
 end
 
+-- For the short function `|a, b| -> expression` whose first `|` is token `i`:
+-- the index of its second `|`, and that of the `,`, `;` or closing bracket
+-- after the expression (nil when the tokens are not of that form). An
+-- expression with a function literal in it is left alone: a `,` or `;` in the
+-- literal's body would be taken for the end.
+local function shortFunction(toks, word, i)
+	local close = i + 1
+	while toks[close] and toks[close].t == "name" and word(close + 1) == "," do close = close + 2 end
+	if not (toks[close] and toks[close].t == "name") then return nil end
+	close = close + 1
+	if not (word(close) == "|" and word(close + 1) == "-" and word(close + 2) == ">") then return nil end
+	local j, depth = close + 3, 0
+	while toks[j] do
+		local w = word(j)
+		if w == "function" then return nil end
+		if w:find("^[({[]$") then
+			depth = depth + 1
+		elseif depth == 0 and w:find("^[,;)}%]]$") then
+			return close, j
+		elseif w:find("^[)}%]]$") then
+			depth = depth - 1
+		end
+		j = j + 1
+	end
+	return nil
+end
+
 -- PoB-PoE2 uses three more extensions. Handle just the forms it uses:
 --   for/while ... do ... if test then continue end ... end
 -- jumps to the end of the innermost loop. Enclose the body in a do block
 -- so the jump never enters the scope of a later local or follows a return.
---   { __index = |a, b| -> expression }
--- is a single-line final table field (no nested constructors or commas).
+--   { __index = |a, b| -> expression }, { xMax = |v| -> f(v, 1), ... }  (0.28)
+-- is a short function of one or more parameters on a single line, as a table
+-- field, an assigned value or an argument, followed by `,`, `;` or a closing
+-- bracket (see shortFunction).
 --   const a, b = f()  (0.27)
 -- declares locals that are never reassigned (LuaJIT checks that when it
 -- parses the file), so `local` runs the same. `const` stays an ordinary name
@@ -459,14 +488,11 @@ local function rewriteControl(src)
 		elseif w == "const" and toks[i + 1] and toks[i + 1].t == "name" and startsStatement(toks[i - 1], word(i - 1)) then
 			edits[i] = "local"
 			count = count + 1
-		elseif w == "|" and word(i - 1) == "=" and toks[i + 1] and toks[i + 1].t == "name"
-			and word(i + 2) == "," and toks[i + 3] and toks[i + 3].t == "name"
-			and word(i + 4) == "|" and word(i + 5) == "-" and word(i + 6) == ">" then
-			local j = i + 7
-			while toks[j] and not word(j):find("^[{},;]$") do j = j + 1 end
-			if word(j) == "}" and not src:sub(tok.s, toks[j].s):find("[\r\n]") then
-				edits[i], edits[i + 4] = "function(", ")"
-				edits[i + 5], edits[i + 6], edits[j] = "return ", "", " end }"
+		elseif w == "|" and (word(i - 1) or ""):find("^[=(,]$") then
+			local close, stop = shortFunction(toks, word, i)
+			if stop and not src:sub(tok.s, toks[stop].s):find("[\r\n]") then
+				edits[i], edits[close] = "function(", ")"
+				edits[close + 1], edits[close + 2], edits[stop] = "return ", "", " end " .. word(stop)
 				count = count + 1
 			end
 		end
