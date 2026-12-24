@@ -362,6 +362,7 @@ function summarizeStatDiff(result: StatDiffResult, game: Game = 'poe1'): unknown
   return {
     diff: summary,
     keyDeltas: keyDeltas(result.diff),
+    ...(result.ignoredMods !== undefined ? { ignoredMods: result.ignoredMods } : {}),
     ...(result.note !== undefined ? { note: result.note } : {}),
   };
 }
@@ -380,6 +381,7 @@ function summarizeComparison(result: ComparisonResult): unknown {
     candidates: result.candidates.map((c) => ({
       index: c.index,
       error: c.error,
+      ...(c.ignoredMods ? { ignoredMods: c.ignoredMods } : {}),
       keyDeltas: c.error ? null : keyDeltas(c.diff),
       stats: c.stats,
       diff: c.diff,
@@ -427,7 +429,7 @@ tools.engine<{ slot: string; itemText: string }>(
   'swap_item',
   {
     description:
-      'A note flags inactive weapon slots and main-skill overrides. Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so. Path of Exile 2: the same holds for a charm in an inactive charm slot, and the `note` also says when more charms are active than the build has charm slots; item text may start with an `Item Class:` line and carry PoE2 lines (`Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:`, `Spirit:`).',
+      'A note flags inactive weapon slots and main-skill overrides. Equip an item in a slot and return the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). The replaced item stays in the build\'s item list, unequipped (as in PoB\'s UI), until undo_last_change, reset_build or a new load_build. An item that cannot go in the slot, a slot Path of Building hides on this passive tree (see list_valid_slots), or text Path of Building cannot parse, is refused without changing anything. `ignoredMods` lists the item\'s mod lines Path of Building does not count (misspelled, unsupported, or an anoint this tree does not have): the diff leaves them out. A jewel can go in an unallocated passive-tree socket (PoB\'s UI hides such sockets, but a build can hold a jewel there) and counts for nothing until the socket is allocated; the result then carries a `note` saying what to do (for a socket a cluster jewel adds: socket that cluster jewel first). Likewise a flask or tincture equipped in an inactive flask slot does nothing until the slot is turned on (set_flask_active); the `note` says so. Path of Exile 2: the same holds for a charm in an inactive charm slot, and the `note` also says when more charms are active than the build has charm slots; item text may start with an `Item Class:` line and carry PoE2 lines (`Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:`, `Spirit:`).',
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot name.'),
       itemText: z
@@ -464,7 +466,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (passive-tree jewel sockets, skill-granting items and PoE2 weapon slots with skill reconciliation take a full recalculation). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would leave some of those charms out).",
+      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (passive-tree jewel sockets, skill-granting items and PoE2 weapon slots with skill reconciliation take a full recalculation). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. A candidate's `ignoredMods` lists its mod lines Path of Building does not count (misspelled, unsupported, or an anoint this tree does not have): its numbers leave them out. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would leave some of those charms out).",
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z

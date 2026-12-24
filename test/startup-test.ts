@@ -937,6 +937,12 @@ async function part3(): Promise<void> {
 
   log('3b: second start finds the saved path, then stdin EOF stops the server and its engine');
   await withServerUntilEof(serverEnv({ POB_MCP_CONFIG_DIR: cfgDir }), async (client) => {
+    // The booted engine holds no build yet: refused, never a blank character's stats.
+    const none = await client.callTool({ name: 'get_stats', arguments: {} });
+    assert.equal((none as ToolResult).isError, true);
+    assert.match(textOf(none), /^No build loaded in the PoE1 engine: get_stats has nothing to work on\. Load one with load_build/);
+    const blank = await client.callTool({ name: 'new_build', arguments: { className: 'Witch' } });
+    assert.ok(!(blank as ToolResult).isError, textOf(blank));
     const r = await client.callTool({ name: 'get_stats', arguments: {} });
     assert.ok(!(r as ToolResult).isError && JSON.parse(textOf(r)).defense, `expected stats from a booted engine, got: ${textOf(r)}`);
     const info = JSON.parse(textOf(await client.callTool({ name: 'get_engine_info', arguments: {} })));
@@ -952,6 +958,8 @@ async function part3(): Promise<void> {
   await withServer(
     serverEnv({ POB_PATH: missing, POB_MCP_CONFIG_DIR: cfg3 }),
     async (client) => {
+      const blank = await client.callTool({ name: 'new_build', arguments: { className: 'Witch' } });
+      assert.ok(!(blank as ToolResult).isError, textOf(blank));
       const r = await client.callTool({ name: 'get_stats', arguments: {} });
       assert.ok(!(r as ToolResult).isError && JSON.parse(textOf(r)).defense, textOf(r));
       assert.equal(asked, 1);

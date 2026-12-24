@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import type { EngineManager } from './engine-manager.js';
 import type { EngineRegistry } from './engine-registry.js';
-import { Game, GAME_INFO, TOOL_GAME_TAGS, ToolGames, toolSupports } from './game.js';
+import { Game, GAME_INFO, otherGame, TOOL_GAME_TAGS, ToolGames, toolSupports } from './game.js';
 import { startTimer } from './timing.js';
 import { UserError } from './validation.js';
 
@@ -228,6 +228,28 @@ export const NOT_BUILD_CHANGING: ReadonlySet<string> = new Set([
   'remove_sample_builds',
 ]);
 
+/**
+ * Engine tools that work without a loaded build: they load one, answer from
+ * Path of Building's own data, or give their own refusal. Every other engine
+ * tool is refused while its engine holds no build: PoB always has a blank
+ * level 1 character open, whose numbers would pass for the user's.
+ */
+export const WORKS_WITHOUT_BUILD: ReadonlySet<string> = new Set([
+  'load_build',
+  'new_build',
+  'reset_build',
+  'undo_last_change',
+  'compare_builds',
+  'add_sample_builds',
+  'search_items',
+  'get_item_text',
+  'list_item_mods',
+  'build_item',
+  'lookup_gem',
+  'list_available_supports',
+  'search_trade_mods',
+]);
+
 /** Engine tools whose reply always carries `game`, besides the build-changing ones. */
 const REPLY_CARRIES_GAME = new Set(['export_build']);
 /** Tools that make their game the active game when they succeed (load_build's game comes from the build). */
@@ -254,6 +276,26 @@ export function gameRefusal(name: string, games: Game, game: Game, explicit: boo
       ? `${name} is ${tag} only, so it cannot run with game: '${game}' — pass game: '${games}' to use the ${tag} engine's build.`
       : `${name} is ${tag} only; the active build is ${GAME_INFO[game].short} — pass game: '${games}' to use the ${tag} engine's build.`,
   );
+}
+
+const MAX_LOAD_ERROR = 300;
+
+/** Refusal of a tool that reads or changes the loaded build while the call's engine holds none. */
+export function noBuildError(name: string, game: Game, engines: EngineRegistry): UserError {
+  const { short } = GAME_INFO[game];
+  const other = otherGame(game);
+  const failed = engines.failedLoad();
+  const parts = [`No build loaded in the ${short} engine: ${name} has nothing to work on.`];
+  if (failed) {
+    const why = failed.message.length > MAX_LOAD_ERROR ? `${failed.message.slice(0, MAX_LOAD_ERROR)}...` : failed.message;
+    parts.push(`The last ${failed.tool} failed: ${why}${/[.!?]$/.test(why) ? '' : '.'}`);
+  }
+  parts.push(
+    engines.get(other).hasBuild()
+      ? `A ${GAME_INFO[other].short} build is loaded: pass game: '${other}' to use it.`
+      : `Load one with load_build, or start a blank one with new_build${game === 'poe2' ? " (game: 'poe2')" : ''}.`,
+  );
+  return new UserError(parts.join(' '));
 }
 
 export function errorResponse(error: unknown): ToolResponse & { isError: true } {
@@ -390,9 +432,27 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
     // Accepted: a build-changing call given an explicit game makes it the active game, whatever the outcome.
     if (explicit !== undefined && changes(name)) engines.setActive(game);
     const engine = engines.get(game);
-    const result = await engine.run((session) => handler(args, session, { game, engine }));
+    // Tools registered by tests under names of their own are not held to it.
+    const needsBuild = name in TOOL_GAMES && !WORKS_WITHOUT_BUILD.has(name);
+    const result = await engine.run((session) => {
+      if (needsBuild && !session.hasBuild()) throw noBuildError(name, game, engines);
+      return handler(args, session, { game, engine });
+    });
     if (SETS_ACTIVE_ON_SUCCESS.has(name)) engines.setActive(game);
     return REPLY_CARRIES_GAME.has(name) || changes(name) ? withGame(result, game) : result;
+  };
+
+  /** `runEngine`, remembering a load that failed (a source refused before any engine work too) for `noBuildError`. */
+  const runTracked: typeof runEngine = async (name, args, handler, options) => {
+    if (!SETS_ACTIVE_ON_SUCCESS.has(name)) return runEngine(name, args, handler, options);
+    try {
+      const result = await runEngine(name, args, handler, options);
+      engines.setFailedLoad(null);
+      return result;
+    } catch (error) {
+      engines.setFailedLoad({ tool: name, message: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
   };
 
   return {
@@ -402,7 +462,7 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
       register(name, withArg, async (args) => {
         const stop = options?.timing ? startTimer(options.timing) : null;
         try {
-          return await runEngine(name, args, handler, options);
+          return await runTracked(name, args, handler, options);
         } finally {
           stop?.();
         }

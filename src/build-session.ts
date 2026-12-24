@@ -1421,7 +1421,7 @@ export class BuildSession {
         const r = probed.results[i];
         if (r.error !== undefined && !r.userError) throw new Error(`compare_items: candidate ${i}: ${r.error}`);
         const stats = r.error === undefined ? withoutNulls(r.stats) : null;
-        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null };
+        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null, ...(r.ignoredMods ? { ignoredMods: r.ignoredMods.map((line) => line.slice(slot.length + 2)) } : {}) };
       });
 
       const bestForKey = (key: string): number | null => {
@@ -2009,6 +2009,7 @@ export class BuildSession {
         before,
         after,
         diff: computeDiff(before, after),
+        ...(Array.isArray(res.ignoredMods) ? { ignoredMods: res.ignoredMods } : {}),
         ...(typeof res.note === 'string' ? { note: res.note } : {}),
       };
     });
@@ -3753,6 +3754,8 @@ export interface StatDiffResult {
   diff: StatDiff;
   /** Calculation caveats, including inactive slots and main-skill weapon set overrides. */
   note?: string;
+  /** Mod lines of an equipped item Path of Building does not count (apply_changes: "<slot>: <line>"). */
+  ignoredMods?: string[];
 }
 
 export interface ConfigChangeResult extends StatDiffResult {
@@ -3766,6 +3769,8 @@ export interface ComparisonCandidate {
   stats: Stats | null;
   diff: StatDiff;
   error: string | null;
+  /** Mod lines of the item Path of Building does not count. */
+  ignoredMods?: string[];
 }
 
 export interface ComparisonResult {
@@ -3963,6 +3968,7 @@ interface RawApplyChanges {
   exactTree?: ExactTree;
   weaponSetChanged?: TreeNodeChange[];
   attributeChanged?: TreeNodeChange[];
+  ignoredMods?: string[];
   /** PoE2: more charms active than the build's charm slots after the change. */
   note?: string;
 }

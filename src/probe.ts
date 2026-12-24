@@ -166,6 +166,8 @@ export interface ProbeVariantResult {
   pointsRemoved?: number;
   /** PoE2: `set` changes (by 1-based position in `gems`) whose kept level the new gem lacks, evaluated at its natural maximum. */
   levelChanged?: Array<{ change: number; from: number; to: number }>;
+  /** "<slot>: <line>" for every mod line of the variant's items PoB does not count (misspelled, unsupported, unknown anoint). */
+  ignoredMods?: string[];
   /** The variant needed a full recalculation (applied, recalculated and restored); why. */
   fallback?: boolean;
   fallbackReason?: string;
@@ -381,6 +383,8 @@ async function runFallback(
 export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeResponse> {
   const request = validateProbeRequest(input);
   const results: Array<ProbeVariantResult | undefined> = new Array(request.variants.length);
+  /** Reported by the classify pass, for the calculator and the fallback variants alike. */
+  const ignoredMods = new Map<number, string[]>();
   // What each variant sends to the engine (checked, item text normalized).
   const variants: ProbeVariant[] = request.variants.slice();
   const toEngine: number[] = [];
@@ -411,6 +415,7 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
       if (raw.error !== undefined) results[i] = { stats: {}, error: raw.error, userError: raw.userError === true };
       else if (raw.fallback) fallbacks.push({ index: i, reason: raw.reason, treeOnly: raw.treeOnly === true });
       else fast.push(i);
+      if (Array.isArray(raw.ignoredMods) && raw.ignoredMods.length > 0) ignoredMods.set(i, raw.ignoredMods);
     });
   }
   checkFallbackCap(fallbacks.length);
@@ -445,6 +450,10 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
     results[fallback.index] = await runFallback(deps, variants[fallback.index], request, fallback);
   }
 
+  for (const [i, lines] of ignoredMods) {
+    const result = results[i];
+    if (result && result.error === undefined) result.ignoredMods = lines;
+  }
   return {
     base,
     results: results.map((r) => r ?? { stats: {}, error: 'variant was not run' }),

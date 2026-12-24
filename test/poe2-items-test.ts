@@ -791,6 +791,32 @@ async function test5Mcp(): Promise<void> {
     assert(sw.game === 'poe2' && /Charm 2 is not active/.test(sw.note ?? ''), `swap_item: ${JSON.stringify(sw).slice(0, 300)}`);
     const ev = await call('evaluate_changes', { variants: [{ flasks: [{ slot: 'Charm 2', active: true }] }], stats: ['FireResist'] });
     assert(ev.results[0].delta?.FireResist === 25, `evaluate_changes: ${JSON.stringify(ev).slice(0, 300)}`);
+    // Lines PoB does not count are named by every tool that takes item text; a clean item has no `ignoredMods`.
+    const typo = RING.replace('maximum Life', 'maximum Lief');
+    const anointed = (name: string) => ['Rarity: RARE', 'Oiled', 'Stellar Amulet', `Allocates ${name}`, '+20 to maximum Life'].join('\n');
+    const cmp = await call('compare_items', { slot: 'Ring 1', items: [typo, RING] });
+    assert(JSON.stringify(cmp.candidates.map((c: any) => c.ignoredMods ?? null)) === '[["+40 to maximum Lief"],null]', `compare_items ignoredMods: ${JSON.stringify(cmp.candidates.map((c: any) => c.ignoredMods))}`);
+    const rows = await call('evaluate_changes', {
+      variants: [
+        { label: 'typo', items: [{ slot: 'Ring 1', itemText: typo }] },
+        { label: 'made up', items: [{ slot: 'Amulet', itemText: anointed('Nonexistent Notable') }] },
+        { label: 'real', items: [{ slot: 'Amulet', itemText: anointed('Heavy Buffer') }] },
+        // Full recalculation (a tree jewel socket allocated in the variant): the lines are read before it runs.
+        { label: 'fallback', allocate: [TREE_SOCKET], items: [{ slot: `Jewel ${TREE_SOCKET}`, itemText: JEWEL.replace('maximum Life', 'maximum Lief') }] },
+      ],
+    });
+    const ignored = Object.fromEntries(rows.results.map((x: any) => [x.label, x.ignoredMods ?? null]));
+    assert(JSON.stringify(ignored.typo) === '["Ring 1: +40 to maximum Lief"]' && ignored['made up']?.length === 1 &&
+      /^Amulet: Allocates Nonexistent Notable \(/.test(ignored['made up'][0]) && ignored.real === null &&
+      JSON.stringify(ignored.fallback) === `["Jewel ${TREE_SOCKET}: +15 to maximum Lief"]` && rows.fallbacks === 1, `evaluate_changes ignoredMods: ${JSON.stringify(ignored)}`);
+    const applied = await call('apply_changes', { variant: { items: [{ slot: 'Ring 1', itemText: typo }] } });
+    assert(JSON.stringify(applied.ignoredMods) === '["Ring 1: +40 to maximum Lief"]', `apply_changes ignoredMods: ${JSON.stringify(applied).slice(0, 300)}`);
+    await call('undo_last_change');
+    const typoSwap = await call('swap_item', { slot: 'Ring 1', itemText: typo });
+    assert(JSON.stringify(typoSwap.ignoredMods) === '["+40 to maximum Lief"]', `swap_item ignoredMods: ${JSON.stringify(typoSwap).slice(0, 300)}`);
+    await call('undo_last_change');
+    assert(sw.ignoredMods === undefined, 'a clean item has no ignoredMods');
+
     const on = await call('set_flask_active', { slot: 'Charm 2', active: true });
     assert(on.status === 'activated' && on.game === 'poe2' && on.itemType === 'Charm', `set_flask_active: ${JSON.stringify(on).slice(0, 300)}`);
     const after = await call('list_valid_slots');
