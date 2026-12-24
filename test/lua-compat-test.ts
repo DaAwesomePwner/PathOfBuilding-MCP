@@ -119,6 +119,36 @@ return t.hit, t.crit, t.missing`,
     run: /case-short-function-error-line\.lua:3: boom/,
   },
   {
+    // The expression ends where the next statement starts, at a keyword or at the end of the file.
+    name: 'assigned-short-function',
+    src: 'local double = |v| -> v * 2\nreturn double(4)',
+    out: 'local double = function(v) return  v * 2 end \nreturn double(4)',
+    count: 1,
+    run: 'OK:8',
+  },
+  {
+    name: 'short-functions-ended-by-statements',
+    src: [
+      'local out',
+      'if true then local f = |a, b| -> a and b or #"xy" out = f(nil, 1) end',
+      'local g = { last = |v| -> v.x',
+      '}',
+      'local add = |a| -> |b| -> a +',
+      '  b',
+      'local h = |t| -> t[1]("s")',
+      'return out + g.last({ x = 10 }) + add(100)(200) + h({ |s| -> #s })',
+    ].join('\n'),
+    count: 6,
+    run: 'OK:313',
+  },
+  {
+    name: 'short-function-at-end-of-file',
+    src: 'shortFn = |v| -> v',
+    out: 'shortFn = function(v) return  v end ',
+    count: 1,
+    run: /^OK:/,
+  },
+  {
     // A comma inside a nested function body must not end the short function early.
     name: 'short-function-literal-left-alone',
     src: 'local t = { f = |v| -> function() return v, 2 end }\nreturn select("#", t.f(1)())',

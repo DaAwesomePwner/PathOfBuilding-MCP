@@ -5,6 +5,8 @@
 // Grand Life Flask, an active Stone Charm, empty Flask 2 / Charm 2, a belt
 // with two charm slots).
 //
+//   0. Categories: the corrections of PoB's getTradeCategory (Targe, buckler,
+//      flail, flasks) on stubbed answers.
 //   1. Gear: a trade2 link (/trade2/search/poe2/<league>, realm poe2), PoB's
 //      categories, the generator's filter limit (35), rune weights only with
 //      includeRunes, sockets as rune_sockets, no pseudo totals, no empty
@@ -24,7 +26,8 @@
 //   6. End to end over MCP with game: 'poe2'.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -205,6 +208,35 @@ async function test1Gear(bridge: LuaBridge): Promise<void> {
     const shield = await search(args);
     assert(shield.filters.length > 3 && category.test(decodeUrl(shield.url).query.filters.type_filters.filters.category.option),
       `${shieldBase}: ${JSON.stringify(decodeUrl(shield.url).query.filters.type_filters)}`);
+  }
+  log('  ok');
+}
+
+/** The category corrections alone (lua/poe2/tradecategory.lua), on stubbed PoB answers: they hold whatever this PoB-PoE2 returns. */
+function test0Categories(): void {
+  log('Test 0: trade category corrections');
+  const module = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'lua', 'poe2', 'tradecategory.lua');
+  const cases = [
+    // slot, item, PoB's category and label, expected
+    ['Weapon 2', '{ type = "Targe", base = { type = "Targe" } }', 'armour.focus', 'Targe', 'armour.shield Targe'],
+    ['Weapon 2', '{ base = { type = "Targe" } }', 'armour.focus', 'Targe', 'armour.shield Targe'],
+    ['Weapon 2', '{ type = "Shield", base = { tags = { buckler = true } } }', 'armour.shield', 'Shield', 'armour.buckler Shield'],
+    ['Weapon 2', '{ type = "Focus", base = { type = "Focus" } }', 'armour.focus', 'Focus', 'armour.focus Focus'],
+    ['Weapon 1', '{ type = "Flail" }', 'weapon.mace', 'Mace', 'weapon.flail Flail'],
+    ['Flask 1', 'nil', 'flask', 'Life Flask', 'flask.life LifeFlask'],
+    ['Helmet', 'nil', 'armour.helmet', 'Helmet', 'armour.helmet Helmet'],
+  ];
+  const script = [
+    'local fixed = dofile(arg[1])',
+    ...cases.map(([slot, item, category, label]) => `print(table.concat({ fixed(function() return "${category}", "${label}" end)("${slot}", ${item}) }, " "))`),
+  ].join('\n');
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-trade-category-')), 'case.lua');
+  try {
+    writeFileSync(file, script);
+    const out = execFileSync(env.paths.luajitPath, [file, module], { encoding: 'utf8' }).trim().split(/\r?\n/);
+    cases.forEach(([slot, item, , , expected], i) => assert(out[i] === expected, `${slot} ${item}: ${out[i]}, expected ${expected}`));
+  } finally {
+    rmSync(path.dirname(file), { recursive: true, force: true });
   }
   log('  ok');
 }
@@ -483,6 +515,7 @@ async function main(): Promise<void> {
       await bridge.shutdown();
     }
   }
+  test0Categories();
   await test6Mcp();
   log('All PoE2 trade tests passed');
 }
