@@ -2,7 +2,7 @@
 // (POB2_PATH; skipped without it, failed with REQUIRE_POB=1) and the fixture
 // test/fixtures/poe2/Core.xml: group 1 Mirage Deadeye (granted by Tree:5817),
 // group 2 the main group, Lightning Arrow on stat set 2 "Beam" with Pierce I
-// and Lightning Penetration, group 3 Herald of Thunder (Spirit).
+// and Lightning Attunement, group 3 Herald of Thunder (Spirit).
 //
 //   0. find_optimal_links' family pass on a mocked engine (no PoB): a lower
 //      tier that only wins in combination is found by the family swaps.
@@ -47,10 +47,10 @@ import type { ProbeRequest, ProbeResponse } from '../src/probe.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { poe2FixtureXml, setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
-const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+const fixtureXml = poe2FixtureXml(env);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 
@@ -302,10 +302,10 @@ async function test1GemData(bridge: LuaBridge): Promise<void> {
   const base = await state(session, bridge);
   const { groups, warnings } = await session.listSkillGroupsReport();
   assert(warnings === undefined, `no skill warnings on the fixture: ${JSON.stringify(warnings)}`);
-  const [la, pierce, pen] = groups[MAIN - 1].gems;
+  const [la, pierce, attunement] = groups[MAIN - 1].gems;
   assert(la.name === 'Lightning Arrow' && la.statSet === 2 && JSON.stringify(la.statSets) === '["Projectile","Beam"]', `Lightning Arrow's stat sets: ${JSON.stringify(la)}`);
   assert(pierce.family === 'Pierce' && JSON.stringify(pierce.familyIds) === '["Pierce"]' && !pierce.superseded && pierce.statSets === undefined, `Pierce I: ${JSON.stringify(pierce)}`);
-  assert(pen.family === 'Lightning Penetration', `Lightning Penetration: ${JSON.stringify(pen)}`);
+  assert(attunement.family === 'Lightning Attunement', `Lightning Attunement: ${JSON.stringify(attunement)}`);
   const herald = groups[HERALD - 1].gems[0];
   assert(herald.spiritReservation === 30 && herald.statSet === 1, `Herald of Thunder: ${JSON.stringify(herald)}`);
 
@@ -341,15 +341,15 @@ async function test2SwapGem(bridge: LuaBridge): Promise<void> {
   // Lightning Arrow (level 20) replaced by Pierce II (one level): evaluated at level 1, reported.
   const toSupport = await session.swapGemWithDiff(MAIN, 1, 'Pierce II');
   assert(toSupport.levelChanged?.from === 20 && toSupport.levelChanged.to === 1 && /no level 20/.test(toSupport.note ?? ''), `levelChanged: ${JSON.stringify(toSupport.levelChanged)} ${toSupport.note}`);
-  // Lightning Penetration (gem 3) -> Pierce II supersedes Pierce I (gem 2).
+  // Lightning Attunement (gem 3) -> Pierce II supersedes Pierce I (gem 2).
   const later = await session.swapGemWithDiff(MAIN, 3, 'Pierce II');
   assert(later.supersedes?.[0]?.index === 2 && later.supersedes[0].name === 'Pierce I' && later.supersededBy === undefined && /supersedes Pierce I/.test(later.note ?? ''), `supersedes: ${JSON.stringify(later.supersedes)} ${later.note}`);
   assert(later.levelChanged === undefined, 'level 1 is kept: no levelChanged');
   assertSameStats('swap_gem vs setGem (supersedes)', later.after, await setGemStats(session, bridge, [{ groupIndex: MAIN, gemIndex: 3, gemName: 'Pierce II' }]));
-  // Pierce I (gem 2) -> Lightning Penetration: the later Lightning Penetration (gem 3) supersedes it.
-  const earlier = await session.swapGemWithDiff(MAIN, 2, 'Lightning Penetration');
+  // Pierce I (gem 2) -> Lightning Attunement: the later Lightning Attunement (gem 3) supersedes it.
+  const earlier = await session.swapGemWithDiff(MAIN, 2, 'Lightning Attunement');
   assert(earlier.supersededBy?.[0]?.index === 3 && /does nothing there/.test(earlier.note ?? ''), `supersededBy: ${JSON.stringify(earlier.supersededBy)} ${earlier.note}`);
-  assertSameStats('swap_gem vs setGem (superseded)', earlier.after, await setGemStats(session, bridge, [{ groupIndex: MAIN, gemIndex: 2, gemName: 'Lightning Penetration' }]));
+  assertSameStats('swap_gem vs setGem (superseded)', earlier.after, await setGemStats(session, bridge, [{ groupIndex: MAIN, gemIndex: 2, gemName: 'Lightning Attunement' }]));
   // Superseded is what PoB reports after a full recalculation.
   const snap = await session.snapshotSkills();
   await bridge.send({ cmd: 'setGem', groupIndex: MAIN, gemIndex: 3, gemName: 'Pierce II' });
@@ -381,7 +381,7 @@ async function test3CompareSupports(bridge: LuaBridge): Promise<void> {
   assertSameState('after compare_supports', await state(session, bridge), base);
   // Two Pierce supports in one group: the candidate goes in the place of the later one (the one PoB applies)
   // and supersedes the earlier one.
-  const created = await session.createSocketGroup({ setAsMain: true, gems: [{ name: 'Lightning Arrow' }, { name: 'Pierce I' }, { name: 'Lightning Penetration' }, { name: 'Pierce III' }] });
+  const created = await session.createSocketGroup({ setAsMain: true, gems: [{ name: 'Lightning Arrow' }, { name: 'Pierce I' }, { name: 'Lightning Attunement' }, { name: 'Pierce III' }] });
   const groupIndex = createdIndex(created);
   const added = await group(session, groupIndex);
   assert(added.isMainGroup && added.gems[3]?.name === 'Pierce III', 'the returned index selects the new main group');
@@ -416,7 +416,7 @@ async function test5OptimalLinks(bridge: LuaBridge): Promise<void> {
   const session = await primedSession(bridge);
   const base = await state(session, bridge);
   // The group as it is (the active skill on its stat set) evaluates to the baseline.
-  const same = await session.findOptimalLinks('Lightning Arrow', 2, ['Pierce I', 'Lightning Penetration']);
+  const same = await session.findOptimalLinks('Lightning Arrow', 2, ['Pierce I', 'Lightning Attunement']);
   assert(same.bestDPS === same.baselineDPS, `the group as it is: best ${same.bestDPS} vs baseline ${same.baselineDPS}`);
   assert(same.bestGroup[0].statSet === 2 && same.bestGroup[0].level === 20 && same.bestGroup[1].quality === 0, `bestGroup: ${JSON.stringify(same.bestGroup)}`);
   const res = await session.findOptimalLinks('Lightning Arrow', 3, ['Pierce I'], { topN: 12 });
@@ -455,7 +455,7 @@ async function test5OptimalLinks(bridge: LuaBridge): Promise<void> {
   await session.loadBuild(corrupted);
   const corruptRow = (await group(session, MAIN)).gems[0];
   assert(corruptRow.corruptLevel === 1 && corruptRow.corrupted === true, `corrupted row: ${JSON.stringify(corruptRow)}`);
-  const kept = await session.findOptimalLinks('Lightning Arrow', 2, ['Pierce I', 'Lightning Penetration']);
+  const kept = await session.findOptimalLinks('Lightning Arrow', 2, ['Pierce I', 'Lightning Attunement']);
   assert(kept.bestDPS === kept.baselineDPS && kept.bestGroup[0].corruptLevel === 1 && kept.bestGroup[0].statSet === 2, `corrupted gem kept: ${JSON.stringify({ best: kept.bestDPS, base: kept.baselineDPS, group: kept.bestGroup[0] })}`);
   log('  ok');
 }

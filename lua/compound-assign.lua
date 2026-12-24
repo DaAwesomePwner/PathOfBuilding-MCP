@@ -8,7 +8,8 @@
 -- rewriting each `<recv>?.<chain>` into a nil-checked call (`M.rewriteNav`,
 -- below) and then each compound assignment `<lhs> <op>= <rhs>` into
 -- `<lhs> = <lhs> <op> (<rhs>)`. PoB-PoE2 also uses guarded `continue`
--- statements and a short function in a table field (see rewriteControl).
+-- statements, a short function in a table field and `const` declarations (see
+-- rewriteControl).
 --
 -- The compound rewrite is a small scanner, not a parser. It skips short strings
 -- (including `\z` escapes), long brackets (`[[ ]]`, `[==[ ]==]`) and comments,
@@ -404,14 +405,27 @@ function M.rewriteNav(src)
 	return "local " .. NAV_HELPER .. " = function(r, f) if r == nil then return nil end return (f(r)) end " .. src, count
 end
 
--- PoB-PoE2 0.25 uses two more extensions. Handle just the forms it uses:
+-- True when a statement can start after the token `prev` (nil at the start of
+-- the file), whose text is `word`.
+local function startsStatement(prev, word)
+	if not prev or STMT_START_WORDS[word] or OPERAND_WORDS[word] or word == "break" then return true end
+	return prev.t == "name" or prev.t == "num" or prev.t == "str" or word:find("^[;%)%]}]$") ~= nil
+end
+
+-- PoB-PoE2 uses three more extensions. Handle just the forms it uses:
 --   for/while ... do ... if test then continue end ... end
 -- jumps to the end of the innermost loop. Enclose the body in a do block
 -- so the jump never enters the scope of a later local or follows a return.
 --   { __index = |a, b| -> expression }
 -- is a single-line final table field (no nested constructors or commas).
+--   const a, b = f()  (0.27)
+-- declares locals that are never reassigned (LuaJIT checks that when it
+-- parses the file), so `local` runs the same. `const` stays an ordinary name
+-- anywhere but at the start of a statement, right before another name.
 local function rewriteControl(src)
-	if not src:find("continue", 1, true) and not src:find("|%s*%->") then return src, 0 end
+	if not src:find("continue", 1, true) and not src:find("|%s*%->") and not src:find("const%s") then
+		return src, 0
+	end
 	local toks = tokenize(src)
 	local stack, edits, count = {}, {}, 0
 	local function word(i)
@@ -442,6 +456,9 @@ local function rewriteControl(src)
 		elseif (w == "end" or w == "until") and top then
 			if top.label then edits[i] = "end ::" .. top.label .. ":: end" end
 			table.remove(stack)
+		elseif w == "const" and toks[i + 1] and toks[i + 1].t == "name" and startsStatement(toks[i - 1], word(i - 1)) then
+			edits[i] = "local"
+			count = count + 1
 		elseif w == "|" and word(i - 1) == "=" and toks[i + 1] and toks[i + 1].t == "name"
 			and word(i + 2) == "," and toks[i + 3] and toks[i + 3].t == "name"
 			and word(i + 4) == "|" and word(i + 5) == "-" and word(i + 6) == ">" then

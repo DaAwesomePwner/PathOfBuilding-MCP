@@ -70,10 +70,14 @@ export interface ProbeMasteryChoice {
 /** A PoE2 attribute node choice: Strength, Dexterity or Intelligence. */
 export type AttributeKey = 'str' | 'dex' | 'int';
 
-/** An attribute node ("+5 to any Attribute", PoE2) and the attribute to choose on it. */
+/**
+ * An attribute node ("+5 to any Attribute", PoE2) and the attribute to choose
+ * on it, or a choice node and one of its options: the option's name (or stat
+ * text only it has), its 1-based position or PoB's effect id.
+ */
 export interface AttributeChoice {
   node: number;
-  attribute: AttributeKey;
+  attribute: string | number;
 }
 
 /**
@@ -181,7 +185,7 @@ export interface ProbeResponse {
  * descriptions: on PoE2 they are refused up front while the build is over the charm limit (lua/poe2/items.lua).
  */
 export const CHARM_LIMIT_REFUSAL_NOTE =
-  'Path of Exile 2: refused up front while more charms are active than the build has charm slots (no what-if could be reproduced then); turn a charm off with set_flask_active first.';
+  'Path of Exile 2: refused up front while more charms are active than the build has charm slots (what-ifs would leave active charms out); turn a charm off with set_flask_active first.';
 
 export const MAX_PROBE_VARIANTS = 500;
 /** Variants that need a full recalculation each take ~0.3-0.5 s. */

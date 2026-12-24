@@ -320,7 +320,7 @@ type TreeKey = {
 
 /** The node as a tree gap, or null (normal nodes, starts, and PoE2 passives an item grants: the item brings them). */
 function treeKey(n: SnapshotNode): TreeKey | null {
-  if (!n.name || n.granted) return null;
+  if (!n.name || n.granted || n.questReward) return null;
   const ws = n.weaponSet ? { weaponSet: n.weaponSet } : {};
   if (n.type === 'Keystone' && !n.ascendancy) return { kind: 'keystone', name: n.name, ...ws };
   if (n.type === 'Notable') return n.ascendancy ? { kind: 'ascendancy', name: n.name } : { kind: 'notable', name: n.name, ...ws };

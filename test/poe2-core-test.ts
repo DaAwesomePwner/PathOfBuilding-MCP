@@ -487,7 +487,7 @@ async function test14KeptGemLevel(bridge: LuaBridge): Promise<void> {
   // Lightning Arrow (level 20) replaced by Pierce II, which has level 1 only.
   const r = await bridge.send<{ levelChanged?: { from: number; to: number } }>({ cmd: 'setGem', groupIndex: 2, gemIndex: 1, gemName: 'Pierce II' });
   assert(r.levelChanged && r.levelChanged.from === 20 && r.levelChanged.to === 1, `setGem levelChanged: ${JSON.stringify(r)}`);
-  const kept = await bridge.send<{ levelChanged?: unknown }>({ cmd: 'setGem', groupIndex: 2, gemIndex: 2, gemName: 'Lightning Penetration' });
+  const kept = await bridge.send<{ levelChanged?: unknown }>({ cmd: 'setGem', groupIndex: 2, gemIndex: 2, gemName: 'Lightning Attunement' });
   assert(kept.levelChanged === undefined, 'a level the new gem has is kept, unreported');
   await session.restoreSkills(snap);
   assertSameState('restore after setGem', await state(session, bridge), base);

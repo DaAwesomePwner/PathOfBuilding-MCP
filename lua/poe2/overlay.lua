@@ -5,10 +5,10 @@
 -- feature-checked, never matched by version number.
 --
 -- What it replaces:
---   gameCompat.overrideLabel / overrideFromName: hash overrides on PoE2 are
---     attribute choices ("+5 to any Attribute" nodes switched to Strength,
---     Dexterity or Intelligence), rebuilt by name as
---     PassiveSpec:SwitchAttributeNode builds them.
+--   gameCompat.overrideLabel / overrideId / overrideFromName: hash overrides
+--     on PoE2 are attribute choices ("+5 to any Attribute" nodes switched to
+--     Strength, Dexterity or Intelligence) and the options of choice nodes,
+--     rebuilt as PassiveSpec:SwitchAttributeNode / SwitchVariantNode build them.
 --   gameCompat.refusePoE1Only: PoE1-only features (masteries) are user errors.
 --   gameCompat.classInternalIds / prepareSpecUndo / convertReport: tree
 --     conversion keeps the class and ascendancy by internal id, reports one the
@@ -71,7 +71,16 @@ return function(ctx)
 	-- node `nodeId` set to the option named `dn`, built without touching the
 	-- spec's own tables; nil when the node is no attribute node on this tree
 	-- or has no such option.
+	-- A choice node's option (lua/poe2/tree.lua) is named "<name>#<effect id>":
+	-- several options of one node can share a name.
+	function gameCompat.overrideId(node)
+		return node.variantEffectId and (tostring(node.dn) .. "#" .. node.variantEffectId) or node.dn
+	end
+	function gameCompat.overrideName(id) return (id:gsub("#%d+$", "")) end
+
 	function gameCompat.overrideFromName(spec, nodeId, dn)
+		local optionName, effectId = tostring(dn):match("^(.*)#(%d+)$")
+		if effectId then return gameCompat.choiceOverride(spec, nodeId, tonumber(effectId), optionName) end
 		local treeNode = spec.tree and spec.tree.nodes and spec.tree.nodes[nodeId]
 		if not (treeNode and treeNode.isAttribute and type(treeNode.options) == "table") then return nil end
 		if type(copyTableSafe) ~= "function" or type(spec.ReplaceNode) ~= "function" then return nil end
@@ -131,6 +140,7 @@ return function(ctx)
 					.. tostring(before.ascendancy) .. " (" .. tostring(oldSpec.curAscendClassName) .. ")",
 			}
 		end
+		gameCompat.convertCampaign(result, oldSpec, newSpec)
 	end
 
 	-- ------------------------------------------------------------------
