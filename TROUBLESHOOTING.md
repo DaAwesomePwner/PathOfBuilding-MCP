@@ -62,16 +62,23 @@ Every tool description starts with `[PoE1+PoE2]`, `[PoE1 only]` or `[PoE2 only]`
 
 ## "… charms are active but the build has N charm slot(s) …" (Path of Exile 2)
 
-Path of Building Community (PoE2) counts at most as many active charms as the build has charm slots (the belt's Charm Slots and other charm slot modifiers), and when more are active it is not defined which ones count: it can change between two evaluations of the same build. So the server refuses results it could not reproduce:
+Path of Building Community (PoE2) counts at most as many active charms as the build has charm slots (the belt's Charm Slots and other charm slot modifiers), the first ones by slot, and leaves the others out without saying so. So the server refuses such results:
 
-- *"After this change N charms are active but the build has M charm slots … so the result would not be reproducible"*: a what-if (`evaluate_changes`, `compare_items`, a charm slot turned on with `flasks` or `activate`, a belt with fewer charm slots) would end over the limit. Turn a charm off in the same variant (`flasks: [{ slot, active: false }]`), or first with `set_flask_active`, or try a belt with more charm slots.
-- *"`<tool>` cannot run on this build: N charms are active … so no what-if on this build can be reproduced"*: the build itself is over the limit, so tools that run many what-ifs and cannot change charms (`simulate_passive_change`, `find_best_next_nodes`, `find_worst_allocated_nodes`, `plan_passive_points`, `plan_respec`, `evaluate_keystone`, `compare_supports`, `find_optimal_links`, `suggest_upgrades`, trade searches) are refused up front. Turn a charm off with `set_flask_active` or equip a belt with more charm slots.
-- Committed changes are not refused: `swap_item`, `unequip_item`, `set_flask_active`, `apply_changes`, `set_config` and the tree edits keep the change and add a `note` (*"… so its numbers may change when the build is reloaded"*).
+- *"After this change N charms are active but the build has M charm slots … so the result would leave active charms out"*: a what-if (`evaluate_changes`, `compare_items`, a charm slot turned on with `flasks` or `activate`, a belt with fewer charm slots) would end over the limit. Turn a charm off in the same variant (`flasks: [{ slot, active: false }]`), or first with `set_flask_active`, or try a belt with more charm slots.
+- *"`<tool>` cannot run on this build: N charms are active … so what-ifs on this build would leave active charms out"*: the build itself is over the limit, so tools that run many what-ifs and cannot change charms (`simulate_passive_change`, `find_best_next_nodes`, `find_worst_allocated_nodes`, `plan_passive_points`, `plan_respec`, `evaluate_keystone`, `compare_supports`, `find_optimal_links`, `suggest_upgrades`, trade searches) are refused up front. Turn a charm off with `set_flask_active` or equip a belt with more charm slots.
+- Committed changes are not refused: `swap_item`, `unequip_item`, `set_flask_active`, `apply_changes`, `set_config` and the tree edits keep the change and add a `note`.
+- *"Path of Building emptied Charm N (…): the build now has M charm slot(s)"*: from 0.27, Path of Building itself empties charm slots when the charm limit drops (e.g. a belt with fewer charm slots). `undo_last_change` puts them back.
 - A trade search that would evaluate an inactive charm slot active past the limit is refused the same way.
+
+## Resistances or Spirit dropped after updating Path of Building (Path of Exile 2)
+
+Path of Building Community (PoE2) 0.27 moved campaign rewards from its config options to free passive tree nodes. None is allocated until you do it, also in builds saved by an older version, so such a build loses for example +10% to each elemental resistance and 100 Spirit.
+
+**Fix:** `set_config({ enableFixedCampaignRewards: true })` turns on every fixed reward you earned in one undoable step. `get_config({ detail: "campaign" })` lists the choice rewards by `node`: allocate one with `allocate_nodes({ nodes: [<node>], attributes: [{ node: <node>, attribute: "<option>" }] })`. The `0_5` tree and older have no reward nodes: run `convert_tree_to_latest` first.
 
 ## Path of Exile 2 trade searches: "… fail with the default weights" / Belt notes
 
-- Flask and charm searches: their mods move none of the stats Path of Building weighs, so with the default `statWeights` every weight is 0 and the search fails. Pass `weightAdjustments` with the trade ids you want (from `search_trade_mods`). `suggest_upgrades` gives flask and charm slots a `modsError` for the same reason.
+- Flask and charm searches: their mods move few or none of the stats Path of Building weighs (from 0.27 a charm's Guard counts), so with the default `statWeights` every weight can be 0 and the search fails. Pass `weightAdjustments` with the trade ids you want (from `search_trade_mods`). `suggest_upgrades` gives flask and charm slots a `modsError` for the same reason.
 - A charm search needs a charm in the slot: PoB-PoE2's trade data has no charm category, so the search weighs PoB's charm mods and is filtered by the charm's base type (`baseType`).
 - Belt searches keep the committed belt's charm slots on every tested item and do not weigh Charm Slot mods (a `note` says so); to require charm slots, add the "Charm Slot" stat to `requiredMods`.
 - PoB-PoE2 maps some slots to categories its own mod data does not use (life / mana flasks, flails, bucklers); the server corrects them for the call without changing PoB's files. The buckler category (`armour.buckler`) has not been checked against the live trade site.

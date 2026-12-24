@@ -41,6 +41,7 @@ function node(n: TreeEditNode): Record<string, unknown> {
     // PoE2: the weapon set and an attribute node's choice.
     ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
     ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+    ...(n.choice !== undefined ? { choice: n.choice } : {}),
   };
 }
 
@@ -56,7 +57,7 @@ function applyResponse(result: ApplyChangesResult, label: string | undefined, su
       ...(label !== undefined ? { label } : {}),
       masteries: result.masteries ?? [],
       message: result.attributesUnchanged
-        ? 'Every attribute node already has that attribute (and every flask slot that state); nothing was changed or pushed to undo.'
+        ? 'Every node already has that attribute or option (and every flask slot that state); nothing was changed or pushed to undo.'
         : result.flasksUnchanged
           ? 'Every mastery already has that effect and every flask slot is already in that state; nothing was changed or pushed to undo.'
           : 'Every mastery already has that effect; nothing was changed or pushed to undo.',
@@ -152,7 +153,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
         'applied in the same order (config, gems, items, flasks, nodes and masteries, main skill) and as ONE undo step, so a winning evaluate_changes variant can be committed as-is with the stats evaluate_changes reported for it. PERMANENTLY mutates the build (undo_last_change reverts the whole variant; export_build includes it). ' +
         'The whole variant is checked first and refused with an error (nothing changes) if any node is unknown, ambiguous, already allocated, unreachable or a mastery listed in `allocate` (masteries go in `masteries`), a mastery effect is not offered by that mastery or already chosen on another one, an item does not fit its slot or cannot be parsed, an item would go in a flask slot left inactive or a `flasks` slot is empty or not a flask slot, a gem name or group / gem index is wrong (indices refer to the group as it is when that change applies), a gem change targets a group granted by an item or the passive tree, a config key is unknown, or the main skill group has no such active skill. ' +
         "Returns the nodes `added` (each allocation with its path, tree side first) and `removed`, the `masteries` given an effect, the `mainSkill` when set, the points used / refunded and the tree's point totals when nodes changed, and the before/after stat diff (as swap_item). " +
-        "Path of Exile 2: `levelChanged` lists gem `set` changes whose kept level the new gem lacks (it gets its natural maximum), `statSet` the main skill's stat set when `mainSkill.statSet` chose one; a variant that leaves more charms active than the build has charm slots (the belt's Charm Slots) is committed with a `note` saying so (Path of Building counts only that many, in no defined order; evaluate_changes refuses such a variant).",
+        "Path of Exile 2: `levelChanged` lists gem `set` changes whose kept level the new gem lacks (it gets its natural maximum), `statSet` the main skill's stat set when `mainSkill.statSet` chose one; a variant that leaves more charms active than the build has charm slots (the belt's Charm Slots) is committed with a `note` saying so (Path of Building counts only the first that many by slot, and some versions empty the charm slots a smaller limit removes, which the `note` says too; evaluate_changes refuses such a variant).",
       inputSchema: {
         variant: variantSchema.describe('One variant, as in evaluate_changes `variants`.'),
       },
@@ -287,14 +288,14 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_flask_active',
     {
       description:
-        "Turn a flask slot (Flask 1-5; Path of Exile 2: Flask 1-2 or a charm slot, Charm 1-3) on or off, as the \"Activate this flask\" / \"Activate this charm\" check box beside it in Path of Building's Items tab does, and return the before/after stat diff. " +
+        "Turn a flask slot (Flask 1-5; Path of Exile 2: Flask 1-2 or a charm slot, Charm 1-3, or up to Charm 6 while the build has that many charm slots) on or off, as the \"Activate this flask\" / \"Activate this charm\" check box beside it in Path of Building's Items tab does, and return the before/after stat diff. " +
         'Path of Building applies a flask, tincture or charm (its effect, and modifiers that need it in use) only while its slot is active; list_equipped_items / list_valid_slots show each such slot\'s `active` state. ' +
-        'Path of Exile 2: PoB counts at most as many active charms as the build has charm slots (the belt\'s Charm Slots), taken in no defined order; a change that leaves more active is committed with a `note` saying so. ' +
+        'Path of Exile 2: PoB counts at most as many active charms as the build has charm slots (the belt\'s Charm Slots), the first ones by slot; a change that leaves more active is committed with a `note` saying so. ' +
         'PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes it). A slot already in that state is reported `unchanged` (nothing pushed to undo). ' +
         'A slot that is not a flask or charm slot, or an empty one (PoB disables the box there), is refused without changing anything. ' +
         'This is not set_config\'s `flasks` alias (conditionUsingFlask), which only sets the "while using a flask" condition; to try it without committing, use evaluate_changes `flasks` [{slot, active}] or compare_items `activate: true`.',
       inputSchema: {
-        slot: z.string().min(1).describe('"Flask 1" to "Flask 5" (Path of Exile 2: "Flask 1", "Flask 2", "Charm 1" to "Charm 3").'),
+        slot: z.string().min(1).describe('"Flask 1" to "Flask 5" (Path of Exile 2: "Flask 1", "Flask 2", "Charm 1" and so on).'),
         active: z.boolean().describe('true to turn the flask, tincture or charm in the slot on, false to turn it off.'),
       },
     },

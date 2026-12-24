@@ -47,6 +47,18 @@ gameCompat.overrideLabel = "tattoo"
 -- The override table for node `nodeId` named `dn` on `spec`'s tree when it is
 -- no tattoo (PoE2: an attribute choice), else nil.
 function gameCompat.overrideFromName(_spec, _nodeId, _dn) return nil end
+-- The name a hash override is captured, compared and restored by (PoE2: a
+-- choice node's option also needs its effect id, as options can share a name),
+-- and that name as shown to the user.
+function gameCompat.overrideId(node) return node.dn end
+function gameCompat.overrideName(id) return id end
+-- Why no path reaches `node`, as a sentence end, when PoB says (PoE2: a node
+-- of a choice that is not chosen).
+function gameCompat.noPathReason(_node) return "" end
+-- The option chosen on an allocated choice node, for reports (PoE2).
+function gameCompat.choiceOf(_node) return nil end
+-- Whether a choice node (PoE2) has an option granting a skill.
+function gameCompat.choiceGrantsSkill(_node) return false end
 -- Refuses a PoE1-only feature on PoE2 with `message` (a user error); a no-op
 -- on PoE1 (the overlay replaces it).
 function gameCompat.refusePoE1Only(_message) end
@@ -160,6 +172,10 @@ function gameCompat.slotRow(_slot, _row, _item) end
 -- A note for a committed item or active-state change (PoE2: active charms
 -- beyond the charm limit), appended to `note`; nil when there is none.
 function gameCompat.commitNote(note) return note end
+-- While held, PoB empties no slot during a recalculation (PoE2: charm slots
+-- beyond a lowered charm limit), so the parts of one variant count as one
+-- change; the last recalculation runs released. Released after every command.
+function gameCompat.holdSlots(_held) end
 -- Probe: a user error message when a what-if's result (its calculator or
 -- full-recalc env) is not reproducible (PoE2: more active charms than the
 -- charm limit), else nil.
@@ -1121,6 +1137,12 @@ do
 	}
 end
 
+-- Slots PoB shows only while the build has what they need, by slot name, as
+-- gates { reason (why hidden), remedy, counted } (filled by the PoE2 overlay:
+-- charm slots beyond the third, Prospero's Coins). Like the tree-gated ones
+-- they are left out of listings and take no item while PoB hides them.
+slotChecks.conditional = { }
+
 -- Whether PoB's calculations count an item in a slot hidden by `gate`.
 -- "detect" (Wickerman) is decided once from CalcSetup's source (read only):
 -- counted while it still has the `^Wickerman ` slot-name check.
@@ -1134,10 +1156,10 @@ function slotChecks.hiddenCounted(gate)
 	return gate.counted
 end
 
--- The tree gate of `slot` when PoB currently hides it, else nil. A slot
+-- The gate of `slot` when PoB currently hides it, else nil. A slot
 -- without a `shown` property counts as shown (older PoB versions).
 function slotChecks.hiddenGate(slot)
-	local gate = slotChecks.treeGated[slot.slotName]
+	local gate = slotChecks.treeGated[slot.slotName] or slotChecks.conditional[slot.slotName]
 	if not gate then return nil end
 	local shown = slot.shown
 	if type(shown) == "function" then shown = shown(slot) end
@@ -1150,6 +1172,7 @@ end
 function slotChecks.hiddenReason(slot)
 	local gate = slotChecks.hiddenGate(slot)
 	if not gate then return nil end
+	if gate.reason then return gate.reason(slot) end
 	local treeVersion = build.spec and build.spec.treeVersion or "unknown"
 	return string.format("Path of Building shows %s only on %s passive trees (this build uses tree %s)",
 		gate.what, gate.tree, (tostring(treeVersion):gsub("_", ".")))
@@ -2175,8 +2198,9 @@ end
 local function encodeSpecState(state)
 	local overrides = { }
 	for nodeId, node in pairs(state.hashOverrides or { }) do
-		overrides[#overrides + 1] = { nodeId = nodeId, dn = node.dn }
-		overrideRegistry[overrideKey(state.treeVersion, nodeId, node.dn)] = node
+		local id = gameCompat.overrideId(node)
+		overrides[#overrides + 1] = { nodeId = nodeId, dn = id }
+		overrideRegistry[overrideKey(state.treeVersion, nodeId, id)] = node
 	end
 	table.sort(overrides, function(a, b) return a.nodeId < b.nodeId end)
 	return {
@@ -2264,7 +2288,7 @@ local function installSpec(version, state)
 			if other then
 				overrides[nodeId] = other
 			else
-				droppedOverrides[#droppedOverrides + 1] = { nodeId = nodeId, name = dn }
+				droppedOverrides[#droppedOverrides + 1] = { nodeId = nodeId, name = gameCompat.overrideName(dn) }
 			end
 		end
 	end
@@ -2362,7 +2386,7 @@ local function convertTreeToLatest()
 	local oldPoints = oldSpec.CountAllocNodes and gameCompat.pointCounts(oldSpec) or nil
 
 	local overrideNames = { }
-	for nodeId, node in pairs(state.hashOverrides) do overrideNames[nodeId] = node.dn end
+	for nodeId, node in pairs(state.hashOverrides) do overrideNames[nodeId] = gameCompat.overrideId(node) end
 	local convertState = shallowCopy(state)
 	convertState.hashOverrides = { }
 	convertState.overrideNames = overrideNames
@@ -2495,7 +2519,7 @@ local function treeStateDifferences(spec, state)
 	ids = shallowCopy(state.overrideNames)
 	for id in pairs(overrides) do ids[id] = true end
 	for _, id in ipairs(sortedKeys(ids)) do
-		check(gameCompat.overrideLabel .. " on node " .. id, overrides[id] and overrides[id].dn, state.overrideNames[id])
+		check(gameCompat.overrideLabel .. " on node " .. id, overrides[id] and gameCompat.overrideId(overrides[id]), state.overrideNames[id])
 	end
 	ids = shallowCopy(state.jewels)
 	for id in pairs(spec.jewels or { }) do ids[id] = true end
@@ -3025,6 +3049,7 @@ local function describeTreeNode(node, includeStats)
 	-- (PoB has neither).
 	if node.alloc and (node.allocMode or 0) ~= 0 then desc.weaponSet = node.allocMode end
 	desc.attribute = gameCompat.attributeOf(node)
+	desc.choice = gameCompat.choiceOf(node)
 	return desc
 end
 
@@ -3197,7 +3222,7 @@ function nodeBatch.describe(node)
 	end
 	return { id = node.id, name = node.dn, type = node.type, ascendancyName = node.ascendancyName, pointCost = cost,
 		weaponSet = node.alloc and (node.allocMode or 0) ~= 0 and node.allocMode or nil,
-		attribute = gameCompat.attributeOf(node) }
+		attribute = gameCompat.attributeOf(node), choice = gameCompat.choiceOf(node) }
 end
 
 -- Descriptions of every allocated node, by id.
@@ -3395,7 +3420,7 @@ function nodeBatch.resolveMasteries(entries, opts)
 				userError(label .. ": mastery " .. nodeLabel(node) .. " carries a tattoo or runegraft; its effect cannot be chosen")
 			end
 			if not nodeBatch.reachable(node) then
-				userError("Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it")
+				userError("Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it" .. gameCompat.noPathReason(node))
 			end
 			if byEffect[effect] then
 				userError(label .. ": effect " .. effect .. " is also chosen for mastery " .. nodeLabel(byEffect[effect])
@@ -3611,7 +3636,7 @@ local function allocNodesBatch(nodeIds, strict, masteries, treeOpts)
 		-- reaches (another class's start, another ascendancy). Allocating a
 		-- node never removes a path, so checking up front is exact.
 		if not node.alloc and not node.path then
-			userError("Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it")
+			userError("Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it" .. gameCompat.noPathReason(node))
 		end
 		-- Two options of one multiple-choice node: the second would silently
 		-- deallocate the first.
@@ -3815,6 +3840,11 @@ function nodeBatch.respec(cmd)
 	for _, id in ipairs(type(cmd.keep) == "table" and cmd.keep or { }) do
 		if spec.allocNodes[id] then required[id] = true end
 	end
+	-- Campaign rewards (PoB-PoE2's free, detached quest nodes) are not part
+	-- of the plan: they cost nothing and nothing paths through them.
+	for id, node in pairs(spec.allocNodes) do
+		if node.isQuestReward then required[id] = true end
+	end
 	if cmd.keepAscendancy ~= false then
 		for id, node in pairs(spec.allocNodes) do
 			if node.ascendancyName then required[id] = true end
@@ -3904,7 +3934,8 @@ local function isTreeConnected()
 	end
 	local startIds = { }
 	for id, node in pairs(build.spec.allocNodes) do
-		if node.type == "ClassStart" or node.type == "AscendClassStart" then
+		-- `isFreeAllocate` (PoB-PoE2: campaign rewards, item-granted passives): connected by itself, as in PassiveSpec.
+		if node.type == "ClassStart" or node.type == "AscendClassStart" or node.isFreeAllocate then
 			startIds[id] = true
 		end
 	end
@@ -4071,7 +4102,7 @@ local function listEquippedItems()
 					if gate then
 						note = slotChecks.hiddenReason(slot) .. (slotChecks.hiddenCounted(gate)
 							and "; Path of Building still counts this item in its calculations. unequip_item removes it"
-							or "; Path of Building ignores this item in its calculations on this tree. unequip_item removes it")
+							or "; Path of Building ignores this item in its calculations" .. (gate.tree and " on this tree" or "") .. ". unequip_item removes it")
 					end
 					local _, _, parent = slotChecks.abyssalSocket(slot)
 					local unallocated = slotChecks.unallocatedSocket(slot)
@@ -6592,7 +6623,11 @@ local DISPATCH = {
 		mutating = true,
 	},
 	deallocNodes = {
-		handler = function(cmd) return deallocNodesBatch(cmd.nodeIds or { }, cmd.strict == true) end,
+		-- `holdSlots`: more of the same change follows (gameCompat.holdSlots; it ends with this command).
+		handler = function(cmd)
+			if cmd.holdSlots == true then gameCompat.holdSlots(true) end
+			return deallocNodesBatch(cmd.nodeIds or { }, cmd.strict == true)
+		end,
 		mutating = true,
 	},
 	treeEditApplied = {
@@ -6975,6 +7010,8 @@ do
 					effect = effectId and masteryEffectText(spec, effectId) or nil,
 					weaponSet = mode ~= 0 and mode or nil,
 					attribute = gameCompat.attributeOf(node),
+					choice = gameCompat.choiceOf(node),
+					questReward = node.isQuestReward == true or nil,
 					granted = gameCompat.isGrantedPassive(node) or nil,
 				}
 			end
@@ -7590,7 +7627,7 @@ do
 	function itemData.selectVariant(item, variant)
 		if variant == nil or variant == dkjson.null then return end
 		if not item.variantList then userError(item.title .. " has no variants") end
-		if item.usesVariantGroups then
+		if item.usesVariantGroups or type(item.HasVariantGroups) == "function" and item:HasVariantGroups() then
 			userError(item.title .. " picks its mods by variant groups; get_item_text uses PoB's default selection for it (omit variant)")
 		end
 		if type(variant) == "number" then

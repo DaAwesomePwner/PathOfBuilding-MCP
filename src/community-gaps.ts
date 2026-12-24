@@ -317,7 +317,7 @@ export async function communityGapReport(
 ): Promise<Record<string, unknown>> {
   const { categories, minShare, maxPerCategory } = checkArgs(args);
   if (!session.hasBuild()) throw new UserError('No build loaded — call load_build first (the gap report measures each gap on the loaded build).');
-  // PoE2: while the build has more active charms than charm slots no what-if can be reproduced; refused before anything is read.
+  // PoE2: while the build has more active charms than charm slots every what-if is refused; checked before anything is read.
   await session.refuseUnreproducibleWhatIfs('community_gap_report');
 
   const fresh = await freshSampleSnapshots(engine, store, args.sample);

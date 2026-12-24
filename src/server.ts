@@ -326,7 +326,7 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
     description:
       WEAPON_SLOTS +
       'List all currently equipped items by slot, including rarity, base type, mods (implicit/explicit/crafted/fractured/enchant), quality, item level, and sockets. Flask slots carry `active` (an inactive one also a note: PoB does not apply that flask or tincture; set_flask_active turns it on). ' +
-      'Path of Exile 2: charm slots (Charm 1-3) carry `active` too, and a note when more charms are active than the build has charm slots (PoB then counts only some of them, in no defined order); each row has a `kind` (gear, flask, charm, gearJewelSocket, treeJewel, treeCharmSocket), and items list their `runeSockets` / `runes` (rune or soul core per socket, "None" when empty), `jewelSockets`, `charmSlots`, `spirit` and sanctified / twiceCorrupted / desecrated when set; jewels in gear jewel sockets ("<slot> Jewel Socket N") carry `parentSlot`. ' +
+      'Path of Exile 2: charm slots (Charm 1-3, and up to Charm 6 while the build has that many charm slots) carry `active` too, and a note when more charms are active than the build has charm slots (PoB then counts only the first ones by slot); each row has a `kind` (gear, flask, charm, gearJewelSocket, treeJewel, treeCharmSocket), and items list their `runeSockets` / `runes` (rune or soul core per socket, "None" when empty), `jewelSockets`, `charmSlots`, `spirit` and sanctified / twiceCorrupted / desecrated when set; jewels in gear jewel sockets ("<slot> Jewel Socket N") carry `parentSlot`. ' +
       'An item in a slot Path of Building hides on this passive tree (Wickerman Head/Body/Arm/Leg off 3.30, Graft 1/2 off 3.27) is listed with hidden: true and a note: PoB still counts a hidden Wickerman item in its calculations but ignores a hidden graft; unequip_item removes either. ' +
       'Abyss jewels in abyssal sockets carry the `parentSlot` of the item that has the socket; a jewel in an unallocated passive-tree socket is listed with `allocated: false` and a note (PoB ignores it). ' +
       'By default each mod is `{ line }` plus only its true flags (e.g. `crafted: true`), false item flags are left out and the item text is not included; ' +
@@ -397,7 +397,7 @@ tools.engine<Record<string, never>>(
       WEAPON_SLOTS +
       'List all currently valid equipment slot names along with whether each slot is occupied. Slots Path of Building hides on this passive tree are left out: the Wickerman slots (Head, Body, Arm, Leg) appear only on 3.30 trees, Graft 1/2 only on 3.27 trees. ' +
       'Flask slots carry `active` (Path of Building applies a flask or tincture only while its slot is active; set_flask_active changes it). Abyssal sockets ("<slot> Abyssal Socket N") are listed only where the item in their `parentSlot` has them. ' +
-      'Path of Exile 2: Flask 1 takes Life flasks and Flask 2 Mana flasks; charm slots (Charm 1-3) carry `active` like flask slots; Arm / Leg slots take Transcendent limbs; gear jewel sockets ("<slot> Jewel Socket N", with `parentSlot`) are listed only where the item in that slot has N jewel sockets; every row has a `kind`, and Ring 3 (and its sockets) a note while Path of Building hides it. ' +
+      'Path of Exile 2: Flask 1 takes Life flasks and Flask 2 Mana flasks; charm slots (Charm 1-3, and up to Charm 6 while the build has that many charm slots) carry `active` like flask slots; Arm / Leg slots take Transcendent limbs; gear jewel sockets ("<slot> Jewel Socket N", with `parentSlot`) are listed only where the item in that slot has N jewel sockets; every row has a `kind`, and Ring 3 (and its sockets) a note while Path of Building hides it. ' +
       'Every passive-tree jewel socket ("Jewel <nodeId>") is listed with `allocated`: a jewel in an unallocated socket counts for nothing (allocate it with allocate_nodes). A socket a cluster jewel adds that is not on the tree yet also has `requiresClusterIn` (the socket where a cluster jewel with jewel sockets must go first).',
     inputSchema: {},
   },
@@ -464,7 +464,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (passive-tree jewel sockets, skill-granting items and PoE2 weapon slots with skill reconciliation take a full recalculation). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would count only some of them, in no defined order, so the numbers could not be reproduced).",
+      "Compare 2-5 candidate items in a slot against the currently equipped item. Each candidate is equipped as swap_item would (an off-hand or abyss jewels it cannot keep are emptied) and evaluated through Path of Building's own calculator without changing the build (passive-tree jewel sockets, skill-granting items and PoE2 weapon slots with skill reconciliation take a full recalculation). A candidate that does not fit the slot or cannot be parsed gets an `error`; the others are still compared. Read-only: nothing is pushed to undo. A slot Path of Building hides on this passive tree (see list_valid_slots) is refused, and so is an unallocated passive-tree jewel socket (a jewel there counts for nothing; allocate it first with allocate_nodes). An inactive flask slot is refused too (PoB would not apply the flask or tincture) unless `activate: true`, which evaluates the candidates with the slot turned on (the result then has `activated: true`; the baseline is the build as it is); flask slots report `slotActive`. Path of Exile 2: charm slots work like flask slots; a candidate that leaves more charms active than the build has charm slots (a charm, a belt with fewer Charm Slots, or any item while the build is already over that limit) gets an `error` (PoB would leave some of those charms out).",
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z
@@ -520,6 +520,7 @@ function compactTree(tree: PassiveTreeInfo): unknown {
       ...(n.isMastery || n.type === 'Mastery' ? { effect: n.effect, stats: n.stats ?? [] } : {}),
       ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
       ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+      ...(n.choice !== undefined ? { choice: n.choice } : {}),
     })),
     ...(tree.masteryOptions ? { masteryOptions: tree.masteryOptions } : {}),
   };
@@ -530,7 +531,7 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
   {
     description:
       'Return the passive tree state: point counts and class info (`summary`), active keystones and allocated notables with their stats, and every allocated node (`allocatedNodes`: id, name, type; allocated masteries also carry `effect`, the chosen effect id, and `stats`, its text). ' +
-      'PoE2: `summary.weaponSets` gives the points spent in each available weapon set and their budget (`maxPoints` each), each weapon-set node carries `weaponSet` (1 / 2 / 3), and each attribute node its `attribute` ("str" / "dex" / "int"). ' +
+      'PoE2: `summary.weaponSets` gives the points spent in each available weapon set and their budget (`maxPoints` each), each weapon-set node carries `weaponSet` (1 / 2 / 3), each attribute node its `attribute` ("str" / "dex" / "int") and each choice node its `choice`. ' +
       '`detail: "full"` returns every allocated node with all its fields and stats. ' +
       '`masteries` (node ids or mastery names, e.g. "Life Mastery") adds `masteryOptions`: per mastery node its id, name, `allocated`, the chosen `effect`, `points` (path cost when unallocated) or `reachable: false`, and `options` [{effect, stats, takenBy?}] (takenBy: another mastery that has that effect chosen; each effect can be chosen once). ' +
       `A name lists every mastery of that name (allocated ones first, then the cheapest; at most 12, then {name, more}). Choose effects with allocate_nodes / evaluate_changes / apply_changes \`masteries\`.`,
@@ -555,7 +556,7 @@ tools.engine<Record<string, never>>(
   {
     description:
       "Convert the build's active passive tree to Path of Building's latest tree version (keeping a ruthless/alternate tree sub-type, like PoB's own convert button), so node advice targets the current league. PERMANENTLY mutates the build (use undo_last_change to revert). Reports the old/new tree version, allocated node and point counts, `lostNodes` (allocated before, not after), `changedNodes` (still allocated but renamed on the new tree), `droppedMasteries` (selections the new tree no longer offers on that node), `droppedTattoos` (PoE1: tattoos the new tree lacks) and key stat deltas. " +
-      'PoE2 reports `droppedAttributeChoiceCount` / `droppedAttributeChoices` / `droppedAttributeChoicesOmitted` (attribute node choices the new tree lacks) instead of the tattoo fields, and `classChanged` / `ascendancyChanged` when the new tree has no such class or ascendancy. ' +
+      'PoE2 reports `droppedAttributeChoiceCount` / `droppedAttributeChoices` / `droppedAttributeChoicesOmitted` (attribute node choices and choice node options the new tree lacks) instead of the tattoo fields, `campaignNote` when the new tree holds the campaign rewards as nodes, and `classChanged` / `ascendancyChanged` when the new tree has no such class or ascendancy. ' +
       'Each list is capped at 50 with a total count and an omitted count. A build already on the latest tree is left unchanged.',
     inputSchema: {},
   },
@@ -638,6 +639,7 @@ function treeEditResponse(result: TreeEditResult, verb: 'allocated' | 'deallocat
     ...(n.ascendancyName ? { ascendancyName: n.ascendancyName } : {}),
     ...(n.weaponSet !== undefined ? { weaponSet: n.weaponSet } : {}),
     ...(n.attribute !== undefined ? { attribute: n.attribute } : {}),
+    ...(n.choice !== undefined ? { choice: n.choice } : {}),
   });
   const s = result.summary;
   const changed = verb === 'allocated' ? result.added : result.removed;
@@ -1033,7 +1035,7 @@ tools.engine<{ detail?: 'raw' | 'full' | 'campaign' }>(
   {
     description:
       'Use `detail: "raw"` for current config inputs only (`raw`). The default also lists all options in `sections` with types, labels, values and valid choices. ' +
-      'PoE2 only, `detail: "campaign"` shows the resistance penalty and quest rewards including disabled fixed rewards and Act 4 choices. Use the returned keys and values in evaluate_changes or set_config.',
+      'PoE2 only, `detail: "campaign"` shows the resistance penalty and quest rewards including disabled fixed rewards and choices. Rewards are config options (`key`: use it with a value in evaluate_changes or set_config) or, where Path of Building keeps them on the passive tree, free nodes (`node`: allocate_nodes / deallocate_nodes, with the option of a choice in `attributes`; set_attribute_nodes switches one). `ignoredOptions` lists saved campaign options this Path of Building version ignores.',
     inputSchema: {
       detail: z.enum(['raw', 'full', 'campaign']).optional().describe('Raw inputs, full metadata (default) or PoE2 campaign rewards.'),
     },

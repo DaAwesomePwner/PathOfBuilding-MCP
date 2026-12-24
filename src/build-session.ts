@@ -291,6 +291,8 @@ export interface ConfigSnapshot {
    * that apply_changes) puts those very tables back.
    */
   token?: string;
+  /** PoE2: the charm slots, which PoB may empty when a change lowers the charm limit (opaque; lua/poe2/items.lua). */
+  charmSlots?: unknown;
 }
 
 export interface FullSnapshot {
@@ -823,12 +825,12 @@ export class BuildSession {
   }
 
   private async snapshotConfigUnlocked(): Promise<ConfigSnapshot> {
-    const result = await this.bridge.send<{ ok: true; input: Record<string, unknown> }>({
+    const result = await this.bridge.send<{ ok: true; input: Record<string, unknown>; charmSlots?: unknown }>({
       cmd: 'getFullConfig',
     });
     // Bridge response is freshly JSON-parsed each send, so it cannot alias
     // PoB's live tables — no extra clone needed.
-    return { input: result.input ?? {} };
+    return { input: result.input ?? {}, ...(result.charmSlots !== undefined ? { charmSlots: result.charmSlots } : {}) };
   }
 
   async restoreConfig(snapshot: ConfigSnapshot): Promise<void> {
@@ -839,6 +841,7 @@ export class BuildSession {
     await this.bridge.send({
       cmd: 'restoreConfig',
       input: snapshot.input,
+      ...(snapshot.charmSlots !== undefined ? { charmSlots: snapshot.charmSlots } : {}),
       ...(snapshot.token !== undefined ? { token: snapshot.token } : {}),
     });
   }
@@ -1520,9 +1523,11 @@ export class BuildSession {
               }),
           ...(raw.classChanged ? { classChanged: raw.classChanged } : {}),
           ...(raw.ascendancyChanged ? { ascendancyChanged: raw.ascendancyChanged } : {}),
+          ...(raw.campaignNote ? { campaignNote: raw.campaignNote } : {}),
           before,
           after,
           diff: computeDiff(before, after),
+          ...(await this.commitNoteUnlocked()),
         };
       });
     });
@@ -1687,6 +1692,7 @@ export class BuildSession {
           before,
           after,
           diff: computeDiff(before, after),
+          ...(await this.commitNoteUnlocked()),
         };
       });
     });
@@ -1845,7 +1851,7 @@ export class BuildSession {
       const entry: UndoEntry = { kind: 'treeSkills', tree, skills };
       const journal = this.bridge.committedCount();
       const before = await this.bridge.getStats();
-      const { res, failure } = await this.sendBuildEditUnlocked<{ nodes?: AttributeNodesResult['nodes']; unchanged?: boolean }>(
+      const { res, failure } = await this.sendBuildEditUnlocked<{ nodes?: AttributeNodesResult['nodes']; removed?: unknown; unchanged?: boolean }>(
         { cmd: 'setAttributeNodes', nodes },
         entry,
         journal,
@@ -1857,7 +1863,8 @@ export class BuildSession {
       return this.commitAfterUnlocked(entry, journal, replay, async () => {
         if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
         const after = await this.bridge.getStats();
-        return { nodes: listed, before, after, diff: computeDiff(before, after) };
+        const removed = treeEditNodes(res.removed);
+        return { nodes: listed, ...(removed.length > 0 ? { removed } : {}), before, after, diff: computeDiff(before, after) };
       });
     });
   }
@@ -1921,87 +1928,89 @@ export class BuildSession {
     if (!hasConfig && variant.mainSkill === undefined && lists.every((list) => list === undefined || list.length === 0)) {
       throw new UserError('The variant changes nothing: give at least one of allocate, deallocate, masteries, attributes, items, flasks, gems, config or mainSkill');
     }
-    return this.withLock(async () => {
-      const resolver = new NodeNameResolver((command) => this.bridge.send(command));
-      const { allocate, deallocate, ...rest } = variant;
-      const resolved: ProbeVariant = { ...rest };
-      if (!hasConfig) delete resolved.config;
-      if (allocate?.length) resolved.allocate = await resolver.resolveAll(allocate, 'allocate');
-      if (deallocate?.length) resolved.deallocate = await resolver.resolveAll(deallocate, 'deallocate');
-      const toEngine = await checkVariant({ validateConfig: (options) => this.validateConfigOptionsUnlocked(options) }, resolved);
-      const undoSnap = await this.snapshotAllUnlocked();
-      undoSnap.config.token = this.nextConfigToken();
-      const entry: UndoEntry = { kind: 'full', snapshot: undoSnap };
-      const before = undoSnap.stats;
-      const journal = this.bridge.committedCount();
-      const { res, failure } = await this.sendBuildEditUnlocked<RawApplyChanges>(
-        { cmd: 'applyChanges', variant: toEngine, configToken: undoSnap.config.token },
-        entry,
-        journal,
-        () => this.restoreAllUnlocked(undoSnap),
-      );
-      const added = treeEditNodes(res.added);
-      const removed = treeEditNodes(res.removed);
-      if (res.unchanged === true && failure === undefined) {
-        // Only masteries that already had their effect (and flask slots already in that state): no undo entry, no journal record.
-        return {
-          added,
-          removed,
-          masteries: masteryChoices(res.masteries),
-          unchanged: true,
-          ...(res.flasks === true ? { flasksUnchanged: true } : {}),
-          ...(res.attributes === true ? { attributesUnchanged: true } : {}),
-          before,
-          after: before,
-          diff: {},
-        };
-      }
-      // The replay: gem names as PoB names them, allocations in join order.
-      const gemNames = Array.isArray(res.gemNames) ? res.gemNames : [];
-      const replay: ProbeVariant = { ...toEngine };
-      if (toEngine.gems) {
-        replay.gems = toEngine.gems.map((ch, i) => {
-          const name = gemNames[i];
-          return typeof name === 'string' && 'name' in ch && ch.name !== undefined ? { ...ch, name } : ch;
-        });
-      }
-      delete replay.allocate;
-      if (Array.isArray(res.allocOrder) && res.allocOrder.length > 0) replay.allocate = res.allocOrder;
-      // Masteries by node id and effect id (a name or effect text may resolve differently later).
-      const masteries = masteryChoices(res.masteries);
-      delete replay.masteries;
-      if (masteries.length > 0) replay.masteries = masteries.map((m) => ({ node: m.id, effect: m.effect }));
-      // PoE2: the exact weapon sets and attribute choices the change left stand for its attribute options.
-      delete replay.attribute;
-      delete replay.attributes;
-      // PoE2: the main skill's stat set by the index it resolved to.
-      if (toEngine.mainSkill?.statSet !== undefined && typeof res.mainSkill?.statSet === 'number') {
-        replay.mainSkill = { ...toEngine.mainSkill, statSet: res.mainSkill.statSet };
-      }
-      const replayCommand = { cmd: 'applyChanges', replay: true, variant: { ...replay, ...treeReplayFields(undefined, res.exactTree) } };
-      return this.commitAfterUnlocked(entry, journal, replayCommand, async () => {
-        if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
-        const after = await this.bridge.getStats();
-        let summary: PassiveTreeSummary | undefined;
-        if (added.length + removed.length + masteries.length > 0 || (toEngine.attributes?.length ?? 0) > 0) {
-          summary = (await this.bridge.send<{ ok: true; summary: PassiveTreeSummary }>({ cmd: 'getPassiveTreeSummary' })).summary;
-        }
-        await this.refreshBuildInfoUnlocked();
-        return {
-          added,
-          removed,
-          ...(masteries.length > 0 ? { masteries } : {}),
-          ...treeChanges(res),
-          ...(toEngine.mainSkill ? { mainSkill: this.buildInfo?.mainSkill ?? null } : {}),
-          ...(typeof res.mainSkill?.statSet === 'number' ? { statSet: res.mainSkill.statSet } : {}),
-          ...(Array.isArray(res.levelChanged) && res.levelChanged.length > 0 ? { levelChanged: res.levelChanged } : {}),
-          ...(summary ? { summary } : {}),
-          before,
-          after,
-          diff: computeDiff(before, after),
-          ...(typeof res.note === 'string' ? { note: res.note } : {}),
-        };
+    return this.withLock(() => this.applyChangesUnlocked(variant));
+  }
+
+  private async applyChangesUnlocked(variant: NamedProbeVariant): Promise<ApplyChangesResult> {
+    const resolver = new NodeNameResolver((command) => this.bridge.send(command));
+    const { allocate, deallocate, ...rest } = variant;
+    const resolved: ProbeVariant = { ...rest };
+    if (variant.config !== undefined && Object.keys(variant.config).length === 0) delete resolved.config;
+    if (allocate?.length) resolved.allocate = await resolver.resolveAll(allocate, 'allocate');
+    if (deallocate?.length) resolved.deallocate = await resolver.resolveAll(deallocate, 'deallocate');
+    const toEngine = await checkVariant({ validateConfig: (options) => this.validateConfigOptionsUnlocked(options) }, resolved);
+    const undoSnap = await this.snapshotAllUnlocked();
+    undoSnap.config.token = this.nextConfigToken();
+    const entry: UndoEntry = { kind: 'full', snapshot: undoSnap };
+    const before = undoSnap.stats;
+    const journal = this.bridge.committedCount();
+    const { res, failure } = await this.sendBuildEditUnlocked<RawApplyChanges>(
+      { cmd: 'applyChanges', variant: toEngine, configToken: undoSnap.config.token },
+      entry,
+      journal,
+      () => this.restoreAllUnlocked(undoSnap),
+    );
+    const added = treeEditNodes(res.added);
+    const removed = treeEditNodes(res.removed);
+    if (res.unchanged === true && failure === undefined) {
+      // Only masteries that already had their effect (and flask slots already in that state): no undo entry, no journal record.
+      return {
+        added,
+        removed,
+        masteries: masteryChoices(res.masteries),
+        unchanged: true,
+        ...(res.flasks === true ? { flasksUnchanged: true } : {}),
+        ...(res.attributes === true ? { attributesUnchanged: true } : {}),
+        before,
+        after: before,
+        diff: {},
+      };
+    }
+    // The replay: gem names as PoB names them, allocations in join order.
+    const gemNames = Array.isArray(res.gemNames) ? res.gemNames : [];
+    const replay: ProbeVariant = { ...toEngine };
+    if (toEngine.gems) {
+      replay.gems = toEngine.gems.map((ch, i) => {
+        const name = gemNames[i];
+        return typeof name === 'string' && 'name' in ch && ch.name !== undefined ? { ...ch, name } : ch;
       });
+    }
+    delete replay.allocate;
+    if (Array.isArray(res.allocOrder) && res.allocOrder.length > 0) replay.allocate = res.allocOrder;
+    // Masteries by node id and effect id (a name or effect text may resolve differently later).
+    const masteries = masteryChoices(res.masteries);
+    delete replay.masteries;
+    if (masteries.length > 0) replay.masteries = masteries.map((m) => ({ node: m.id, effect: m.effect }));
+    // PoE2: the exact weapon sets and attribute choices the change left stand for its attribute options.
+    delete replay.attribute;
+    delete replay.attributes;
+    // PoE2: the main skill's stat set by the index it resolved to.
+    if (toEngine.mainSkill?.statSet !== undefined && typeof res.mainSkill?.statSet === 'number') {
+      replay.mainSkill = { ...toEngine.mainSkill, statSet: res.mainSkill.statSet };
+    }
+    const replayCommand = { cmd: 'applyChanges', replay: true, variant: { ...replay, ...treeReplayFields(undefined, res.exactTree) } };
+    return this.commitAfterUnlocked(entry, journal, replayCommand, async () => {
+      if (failure !== undefined) throw await this.editFailureAfterApplyUnlocked(failure);
+      const after = await this.bridge.getStats();
+      let summary: PassiveTreeSummary | undefined;
+      if (added.length + removed.length + masteries.length > 0 || (toEngine.attributes?.length ?? 0) > 0) {
+        summary = (await this.bridge.send<{ ok: true; summary: PassiveTreeSummary }>({ cmd: 'getPassiveTreeSummary' })).summary;
+      }
+      await this.refreshBuildInfoUnlocked();
+      return {
+        added,
+        removed,
+        ...(masteries.length > 0 ? { masteries } : {}),
+        ...treeChanges(res),
+        ...(toEngine.mainSkill ? { mainSkill: this.buildInfo?.mainSkill ?? null } : {}),
+        ...(typeof res.mainSkill?.statSet === 'number' ? { statSet: res.mainSkill.statSet } : {}),
+        ...(Array.isArray(res.levelChanged) && res.levelChanged.length > 0 ? { levelChanged: res.levelChanged } : {}),
+        ...(summary ? { summary } : {}),
+        before,
+        after,
+        diff: computeDiff(before, after),
+        ...(typeof res.note === 'string' ? { note: res.note } : {}),
+      };
     });
   }
 
@@ -2257,7 +2266,8 @@ export class BuildSession {
 
       await this.withTreeProbeUnlocked(async () => {
         if (deallocIds.length > 0) {
-          await this.bridge.send({ cmd: 'deallocNodes', nodeIds: deallocIds });
+          // PoE2: `holdSlots` when the allocations follow, so PoB empties charm slots for the final tree only.
+          await this.bridge.send({ cmd: 'deallocNodes', nodeIds: deallocIds, holdSlots: allocIds.length > 0 || switches });
         }
         if (allocIds.length > 0 || switches) {
           await this.bridge.send({ cmd: 'allocNodes', nodeIds: allocIds, ...treeOpts });
@@ -2333,7 +2343,7 @@ export class BuildSession {
     return this.withLock(() => this.refuseUnreproducibleWhatIfsUnlocked(tool));
   }
 
-  /** PoE2: why no what-if on the committed build can be reproduced (the charm limit), else undefined. */
+  /** PoE2: why what-ifs on the committed build are refused (the charm limit), else undefined. */
   private async whatIfBlockUnlocked(): Promise<string | undefined> {
     if (this.game !== 'poe2') return undefined;
     const res = await this.bridge.send<{ ok: true; refusal?: unknown }>({ cmd: 'whatIfBlock' });
@@ -2972,7 +2982,18 @@ export class BuildSession {
       if (enableFixedCampaignRewards) {
         const { disabledFixed = [] } = await this.bridge.getCampaign();
         result.enabledCampaignRewards = [];
+        const nodes = disabledFixed.filter((reward) => reward.node !== undefined);
+        if (nodes.length > 0) {
+          // Rewards on the passive tree: allocated with the options in one apply_changes step.
+          const { before, after, diff, note } = await this.applyChangesUnlocked({
+            allocate: nodes.map(({ node }) => node as number),
+            ...(Object.keys(options).length > 0 ? { config: options } : {}),
+          });
+          const enabled = nodes.map(({ node, label, stat }) => ({ node, label, stat }));
+          return { before, after, diff, enabledCampaignRewards: enabled, ...(note !== undefined ? { note } : {}) };
+        }
         for (const { key, label, stat } of disabledFixed) {
+          if (key === undefined) continue;
           if (!Object.hasOwn(options, key)) options[key] = true;
           if (options[key] === true) result.enabledCampaignRewards.push({ key, label, stat });
         }
@@ -3250,7 +3271,7 @@ export class BuildSession {
       // error in the result; any other failure fails the call.
       const equipped = rows.filter((r) => itemsBySlot.has(r.slot) && !skipped.has(r.slot)).map((r) => r.slot);
       // PoE2: emptying an item that gives charm slots (the belt) leaves fewer slots than active charms, a what-if
-      // the probe refuses (PoB would count the charms in no defined order): the charms past the slots left are
+      // the probe refuses (PoB would count only the first ones by slot, or empty the slots): the charms past the slots left are
       // turned off in the same variant (the last active charm slots first), and the row says so.
       const charmsOff = poe2 ? charmsTurnedOff(rows, slotsRes.slots, slotsRes.charms) : new Map<string, string[]>();
       const probed = equipped.length > 0
@@ -3336,7 +3357,7 @@ export class BuildSession {
         const off = charmsOff.get(slot) ?? [];
         const charmNote = off.length > 0 && r.error === undefined
           ? `measured with ${off.join(', ')} turned off: without this item the build has fewer charm slots than active charms ` +
-            `(Path of Building would count them in no defined order), so the contribution includes ${off.length === 1 ? 'that charm' : 'those charms'}`
+            `(Path of Building would leave the others out), so the contribution includes ${off.length === 1 ? 'that charm' : 'those charms'}`
           : undefined;
         out.push({
           slot,
@@ -3786,6 +3807,8 @@ export interface TreeNodeInfo {
   weaponSet?: number;
   /** PoE2: an allocated attribute node's choice. */
   attribute?: AttributeKey;
+  /** PoE2: the option chosen on an allocated choice node. */
+  choice?: string;
 }
 
 /** A node allocate_nodes / deallocate_nodes added or removed. */
@@ -3800,6 +3823,8 @@ export interface TreeEditNode {
   weaponSet?: number;
   /** PoE2: an attribute node's choice. */
   attribute?: AttributeKey;
+  /** PoE2: the option chosen on a choice node. */
+  choice?: string;
 }
 
 /** PoE2: an allocated node whose weapon set (from / to; 0 = the main tree) or attribute choice a change also changed. */
@@ -3870,7 +3895,9 @@ export interface TreeEditResult extends StatDiffResult {
 
 /** set_attribute_nodes: each listed node with its attribute and the one it had. */
 export interface AttributeNodesResult extends StatDiffResult {
-  nodes: Array<{ id: number; attribute: AttributeKey; previous?: AttributeKey }>;
+  nodes: Array<{ id: number; attribute: string; previous?: string }>;
+  /** Nodes that existed only with an option switched away from. */
+  removed?: TreeEditNode[];
   /** True when every node already had its attribute: nothing was pushed or journaled. */
   unchanged?: boolean;
 }
@@ -3908,6 +3935,7 @@ function treeEditNodes(value: unknown): TreeEditNode[] {
     pointCost: n.pointCost === 'ascendancy' || n.pointCost === 'none' ? n.pointCost : 'passive',
     ...(typeof n.weaponSet === 'number' ? { weaponSet: n.weaponSet } : {}),
     ...(typeof n.attribute === 'string' ? { attribute: n.attribute } : {}),
+    ...(typeof n.choice === 'string' ? { choice: n.choice } : {}),
   }));
 }
 
@@ -4047,7 +4075,7 @@ interface RawFlaskChange {
   item?: string;
   itemType?: string;
   unchanged?: boolean;
-  /** PoE2: more charms active than the build's charm slots (PoB counts only some, in no defined order). */
+  /** PoE2: more charms active than the build's charm slots (PoB counts only the first ones by slot). */
   note?: string;
 }
 
@@ -4168,6 +4196,7 @@ interface RawTreeConversion {
   droppedAttributeChoicesOmitted?: number;
   classChanged?: { from?: string; to?: string };
   ascendancyChanged?: { from?: string; to?: string; reason?: string };
+  campaignNote?: string;
 }
 
 export type TreeConversionResult =
@@ -4200,6 +4229,10 @@ export type TreeConversionResult =
       /** PoE2: the new tree lacks the class / ascendancy (PoB fell back to another). */
       classChanged?: { from?: string; to?: string };
       ascendancyChanged?: { from?: string; to?: string; reason?: string };
+      /** PoE2: campaign rewards the new tree holds as nodes. */
+      campaignNote?: string;
+      /** PoE2: a change to the charm slots. */
+      note?: string;
       before: Stats;
       after: Stats;
       diff: StatDiff;
@@ -4494,10 +4527,10 @@ export function unrankedSlotOnly(s: Pick<UpgradeSuggestion, 'priority' | 'kind' 
   return s.priority === null && (s.kind === 'treeJewel' || s.kind === 'abyssal' || s.kind === 'jewel' || (s.kind === 'treeGated' && s.empty));
 }
 
-/** PoE2: why a flask or charm slot gets no suggested mods (its mods move none of the stats PoB weighs). */
+/** PoE2: why a flask or charm slot gets no suggested mods (its mods move few or none of the stats PoB weighs). */
 function poe2FlaskModsText(kind: 'flask' | 'charm'): string {
-  return `Path of Exile 2 ${kind} mods (recovery, charges, duration, guard, ...) move none of the stats Path of Building weighs ` +
-    '(DPS, EHP) on most builds, so no weighted search ranks them; search_trade_mods lists them and generate_trade_search ' +
+  return `Path of Exile 2 ${kind} mods (recovery, charges, duration, guard, ...) move few or none of the stats Path of Building weighs ` +
+    '(DPS, EHP), so a weighted search ranks few or none of them; search_trade_mods lists them and generate_trade_search ' +
     'weightAdjustments weighs the ones you want';
 }
 

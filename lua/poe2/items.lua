@@ -25,26 +25,35 @@
 --     the runes socketed in them; gapGearSockets: the gear jewel sockets and
 --     the jewel bases their parent takes (community_gap_report).
 --   gameCompat.commitNote / whatIfRefusal: the charm limit. CalcPerform
---     counts at most min(CharmLimit, 3) active charms (CharmLimit: the belt's
---     "Charm Slots", plus other CharmLimit mods), taking them in `pairs()`
---     order of env.charms, a table keyed by item objects that CalcSetup wipes
---     and refills for every pass, so which charms count when more are active
---     is not defined: it changes with the item objects (a what-if parses its
---     own) and with the table's history, even for the same charms (turning an
---     equipped charm on or off adds no object but refills the table, and a
---     probe call reuses one calculator env across its variants, so an
---     earlier charm variant changes the table a later variant fills). So
---     every what-if (calculator or full recalculation) that ends with more
---     active charms than the limit is a user error, whatever it changes (its
---     numbers could not be reproduced by the commit), also while the
---     committed build is over the limit: turning a charm off in the same
+--     counts at most CharmLimit active charms (the belt's "Charm Slots", plus
+--     other CharmLimit mods; at most PoB's number of charm slots), the first
+--     ones by slot, and leaves the others out without a word. So every
+--     what-if (calculator or full recalculation) that ends with more active
+--     charms than the limit is a user error, whatever it changes, also while
+--     the committed build is over the limit: turning a charm off in the same
 --     variant lets it run. Tools that search many what-ifs and cannot change
 --     the charm state (find_best_next_nodes, plan_passive_points,
 --     find_optimal_links, ...) are refused up front while the committed build
 --     is over the limit (gameCompat.whatIfBlock). A committed change that
---     leaves too many active gets a note (swap_item,
---     unequip_item, set_flask_active, apply_changes, set_config,
---     allocate_nodes / deallocate_nodes).
+--     leaves too many active gets a note (swap_item, unequip_item,
+--     set_flask_active, apply_changes, set_config, allocate_nodes /
+--     deallocate_nodes).
+--   slotChecks.conditional: slots PoB-PoE2 0.27 shows only while the build
+--     has them (Charm 4 to 6 by the charm limit, Prospero's Coins).
+--   Charm slots PoB empties by itself: from 0.27, every recalculation of the
+--     build (ItemsTab:ReconcileCharmSlots) empties the charm slots beyond a
+--     charm limit that dropped, and those above the third beyond the limit.
+--     Any change can therefore change items. So:
+--       * the slots it empties are recorded and named in commitNote;
+--       * every snapshot command also captures the charm slots and the limit
+--         PoB compares with, and every restore puts them back, with PoB's
+--         emptying held meanwhile (a restore passes through states with
+--         another limit);
+--       * gameCompat.holdSlots holds it while a variant is applied part by
+--         part, so only the final state counts;
+--       * a calculator what-if that lowers the limit below an equipped charm's
+--         slot runs as a full recalculation instead, and one whose charms PoB
+--         would empty because they exceed the limit is refused as above.
 return function(ctx)
 	local gameCompat = ctx.gameCompat
 	local slotChecks = ctx.slotChecks
@@ -68,7 +77,7 @@ return function(ctx)
 	local function activeSlotList()
 		local names = { }
 		for _, slot in ipairs(build and build.itemsTab and build.itemsTab.orderedSlots or { }) do
-			if slotChecks.isFlaskSlot(slot) then names[#names + 1] = slot.slotName end
+			if slotChecks.isFlaskSlot(slot) and not slotChecks.hiddenGate(slot) then names[#names + 1] = slot.slotName end
 		end
 		if #names <= 1 then return names[1] or "none" end
 		return table.concat(names, ", ", 1, #names - 1) .. " and " .. names[#names]
@@ -116,6 +125,24 @@ return function(ctx)
 	-- Charm limit
 	-- ------------------------------------------------------------------
 
+	-- Slots PoB-PoE2 0.27 shows only while the build has them.
+	local extraCharms = {
+		counted = false,
+		reason = function(slot)
+			return string.format("the build has %d charm slots, so Path of Building hides %s", build.itemsTab.activeItemSet.charmLimit or 0, slot.slotName)
+		end,
+		remedy = "add charm slots first (the belt's Charm Slots and other charm slot modifiers)",
+	}
+	local coins = {
+		counted = false,
+		reason = function(slot)
+			return "Path of Building hides " .. slot.slotName .. " unless the build can equip Prospero's Coins"
+		end,
+		remedy = "get the \"You can equip up to 2 Prospero's Coins\" modifier first (allocate its passive node)",
+	}
+	for i = 4, 6 do slotChecks.conditional["Charm " .. i] = extraCharms end
+	for i = 1, 2 do slotChecks.conditional["Prospero's Coin " .. i] = coins end
+
 	local function charmSlotCount()
 		local n = 0
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
@@ -128,12 +155,14 @@ return function(ctx)
 	-- build's) when more charms are active than CalcPerform counts, else nil.
 	-- Feature-checked: an env without `charms` (no charm support) never
 	-- overflows.
-	local function charmOverflow(env)
+	-- `dropped`: active charms no longer in the env, counted as well.
+	local function charmOverflow(env, dropped)
 		if type(env) ~= "table" then return nil end
 		local modDB = env.modDB
 		if type(env.charms) ~= "table" or type(modDB) ~= "table" or type(modDB.Sum) ~= "function" then return nil end
 		local active = 0
 		for _ in pairs(env.charms) do active = active + 1 end
+		active = active + (dropped or 0)
 		if active == 0 then return nil end
 		local limit = modDB:Override(nil, "CharmLimit") or modDB:Sum("BASE", nil, "CharmLimit")
 		if type(limit) ~= "number" or active <= limit then return nil end
@@ -142,9 +171,149 @@ return function(ctx)
 
 	local function overflowText(o, lead)
 		return string.format("%s%d charms are active but the build has %d charm slot%s (the belt's Charm Slots and other charm "
-			.. "slot modifiers): Path of Building counts only %d of them, taken in no defined order", lead, o.active, o.limit,
+			.. "slot modifiers): Path of Building counts only the first %d by slot", lead, o.active, o.limit,
 			o.limit == 1 and "" or "s", o.limit)
 	end
+
+	-- ------------------------------------------------------------------
+	-- Charm slots PoB empties by itself (see the header)
+	-- ------------------------------------------------------------------
+
+	local itemsClass = build and build.itemsTab and getmetatable(build.itemsTab)
+	local reconcile = itemsClass and itemsClass.ReconcileCharmSlots
+	if type(reconcile) ~= "function" then reconcile = nil end
+	local held, emptied = false, { }
+
+	local function takeEmptied()
+		local out = emptied
+		emptied = { }
+		return out
+	end
+
+	-- Every charm slot of the active item set, with its item and active flags,
+	-- and the limit PoB compares the next one with.
+	local function captureCharms()
+		local tab = build.itemsTab
+		local slots = { }
+		for _, slot in ipairs(tab.orderedSlots) do
+			if isCharmSlot(slot) then
+				local entry = tab.activeItemSet[slot.slotName]
+				slots[#slots + 1] = { slot.slotName, slot.selItemId or 0, slotChecks.flagCode(slot.active), slotChecks.flagCode(entry and entry.active) }
+			end
+		end
+		return { limit = tab.activeItemSet.charmLimit, slots = slots }
+	end
+
+	local function restoreCharms(state)
+		local tab = build.itemsTab
+		local changed = false
+		for _, s in ipairs(state.slots or { }) do
+			local slot = tab.slots[s[1]]
+			local entry = slot and tab.activeItemSet[s[1]]
+			-- (An item that is gone is the item state's to report.)
+			if slot and (s[2] == 0 or tab.items[s[2]]) then
+				if (slot.selItemId or 0) ~= s[2] then
+					slot:SetSelItemId(s[2])
+					changed = true
+				end
+				local slotActive, entryActive = slotChecks.flagValue(s[3]), slotChecks.flagValue(s[4])
+				if slot.active ~= slotActive or (entry and entry.active ~= entryActive) then
+					slotChecks.setFlaskFlags(slot, slotActive, entryActive)
+					changed = true
+				end
+			end
+		end
+		if changed then
+			tab:PopulateSlots()
+			build.buildFlag = true
+			runCallback("OnFrame")
+		end
+		tab.activeItemSet.charmLimit = state.limit
+	end
+
+	-- Whether a calculator what-if (its env, its items in the slots) lowers the
+	-- charm limit below the slot of an equipped charm: PoB would empty that
+	-- slot. One that is turned off counts too (it fills a slot: EmptyCharms).
+	local function wouldEmptyCharm(env)
+		local modDB = env and env.modDB
+		if not (reconcile and type(modDB) == "table" and type(modDB.Sum) == "function") then return false end
+		local limit = math.min(modDB:Override(nil, "CharmLimit") or modDB:Sum("BASE", nil, "CharmLimit"), charmSlotCount())
+		local before = build.itemsTab.activeItemSet.charmLimit
+		local keep = (before and limit < before) and limit or math.max(3, limit)
+		for _, slot in ipairs(build.itemsTab.orderedSlots) do
+			if isCharmSlot(slot) and tonumber(slot.slotName:match("%d+$")) > keep and (slot.selItemId or 0) ~= 0 then return true end
+		end
+		return false
+	end
+
+	if reconcile then
+		function itemsClass:ReconcileCharmSlots(limit)
+			if not build or self ~= build.itemsTab then return reconcile(self, limit) end
+			if held then return false end
+			local before = { }
+			for _, slot in ipairs(self.orderedSlots) do
+				local item = isCharmSlot(slot) and self.items[slot.selItemId or 0]
+				if item then before[#before + 1] = { slot = slot.slotName, item = tostring(item.title or item.name), active = slot.active == true } end
+			end
+			local changed = reconcile(self, limit)
+			for _, e in ipairs(before) do
+				if (self.slots[e.slot].selItemId or 0) == 0 then emptied[#emptied + 1] = e end
+			end
+			return changed
+		end
+
+		function gameCompat.holdSlots(on) held = on == true end
+		local afterCommand = gameCompat.afterCommand
+		function gameCompat.afterCommand()
+			held = false
+			return afterCommand()
+		end
+
+		-- Snapshots carry the charm slots; restores put them back.
+		local function capture(name, holder)
+			local entry = ctx.DISPATCH[name]
+			local handler = entry.handler
+			entry.handler = function(cmd)
+				local body = handler(cmd)
+				local target = holder and body[holder] or body
+				target.charmSlots = captureCharms()
+				return body
+			end
+		end
+		capture("captureItemsState", "state")
+		capture("captureSpecState", "state")
+		capture("snapshotSkills", "snapshot")
+		capture("getFullConfig")
+		local function restore(name, holder)
+			local entry = ctx.DISPATCH[name]
+			local handler = entry.handler
+			entry.handler = function(cmd)
+				local from = holder and cmd[holder] or cmd
+				local state = type(from) == "table" and from.charmSlots
+				if type(state) ~= "table" then return handler(cmd) end
+				held = true
+				local body = handler(cmd)
+				restoreCharms(state)
+				emptied = { }
+				held = false
+				return body
+			end
+		end
+		restore("restoreItemsState", "state")
+		restore("restoreTreeState", "state")
+		restore("restoreSpecState", "state")
+		restore("restoreSkills", "snapshot")
+		restore("restoreConfig")
+
+		local load = ctx.DISPATCH.loadXML.handler
+		ctx.DISPATCH.loadXML.handler = function(cmd)
+			local body = load(cmd)
+			emptied = { }
+			return body
+		end
+	end
+
+	-- ------------------------------------------------------------------
 
 	local function committedOverflow()
 		local env = build.calcsTab and build.calcsTab.mainEnv
@@ -187,23 +356,45 @@ return function(ctx)
 	function gameCompat.whatIfBlock()
 		local o = committedOverflow()
 		if not o then return nil end
-		return overflowText(o, "") .. ", so no what-if on this build can be reproduced. Turn a charm off with "
+		return overflowText(o, "") .. ", so what-ifs on this build would leave active charms out. Turn a charm off with "
 			.. "set_flask_active, or equip a belt with more charm slots, then try again"
 	end
 
 	function gameCompat.commitNote(note)
+		local parts = { note }
+		local slots = takeEmptied()
+		if #slots > 0 then
+			local names = { }
+			for i, e in ipairs(slots) do names[i] = e.slot .. " (" .. e.item .. ")" end
+			local limit = build.itemsTab.activeItemSet.charmLimit or 0
+			parts[#parts + 1] = string.format("Path of Building emptied %s: the build now has %d charm slot%s", table.concat(names, ", "),
+				limit, limit == 1 and "" or "s")
+		end
 		local o = committedOverflow()
-		if not o then return note end
-		local extra = overflowText(o, "") .. ", so its numbers may change when the build is reloaded; turn a charm off "
-			.. "(set_flask_active) or equip a belt with more charm slots"
-		if note then return note .. ". " .. extra end
-		return extra
+		if o then
+			parts[#parts + 1] = overflowText(o, "") .. "; turn a charm off (set_flask_active) or equip a belt with more charm slots"
+		end
+		return #parts > 0 and table.concat(parts, ". ") or nil
 	end
 
-	function gameCompat.whatIfRefusal(env, _checked)
-		local o = charmOverflow(env)
-		if not o then return nil end
-		return overflowText(o, "After this change ") .. ", so the result would not be reproducible. Turn a charm off in the "
+	-- `applied`: env is the build's own after a full recalculation, in which
+	-- PoB may have emptied charm slots; the active ones among them count too.
+	-- Without it, a second result says why the calculator cannot tell.
+	function gameCompat.whatIfRefusal(env, _checked, applied)
+		local dropped = 0
+		if applied then
+			for _, e in ipairs(takeEmptied()) do
+				if e.active then dropped = dropped + 1 end
+			end
+		end
+		local o = charmOverflow(env, dropped)
+		if not o then
+			if not applied and wouldEmptyCharm(env) then
+				return nil, "Path of Building empties charm slots when the charm limit drops"
+			end
+			return nil
+		end
+		return overflowText(o, "After this change ") .. ", so the result would leave active charms out. Turn a charm off in the "
 			.. "same variant (flasks: [{ slot, active: false }]) or first with set_flask_active, or equip a belt with more charm slots"
 	end
 
@@ -216,7 +407,7 @@ return function(ctx)
 		local names, tree, gear = { }, false, false
 		for _, slot in ipairs(tab.orderedSlots) do
 			local ok, valid = pcall(tab.IsItemValidForSlot, tab, item, slot.slotName)
-			if ok and valid then
+			if ok and valid and not slotChecks.hiddenGate(slot) then
 				if slot.nodeId then
 					tree = true
 				elseif slot.parentSlot then
@@ -293,6 +484,7 @@ return function(ctx)
 		if slot.nodeId or slot.weaponSet or (slot.parentSlot and slot.parentSlot.weaponSet) then return false end
 		local target = slot.parentSlot or slot
 		if type(target.shown) ~= "function" then return false end
+		if slotChecks.conditional[target.slotName] then return false end
 		local ok, shown = pcall(target.shown, target)
 		return ok and not shown
 	end

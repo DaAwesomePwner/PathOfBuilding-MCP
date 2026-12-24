@@ -32,6 +32,10 @@ export interface SnapshotNode {
   weaponSet?: WeaponSet;
   /** PoE2: an attribute node's chosen attribute. */
   attribute?: 'str' | 'dex' | 'int';
+  /** PoE2: the option chosen on a choice node. */
+  choice?: string;
+  /** PoE2: a campaign reward node (free, off the tree). */
+  questReward?: boolean;
   /** PoE2: a passive an item grants (Path of Building allocates it from the item). */
   granted?: boolean;
 }
@@ -245,7 +249,7 @@ function treeSide(nodes: SnapshotNode[]): Record<string, unknown> {
   return out;
 }
 
-/** PoE2: nodes allocated on both sides in another weapon set (null: the main tree) or with another attribute. */
+/** PoE2: nodes allocated on both sides in another weapon set (null: the main tree) or with another attribute or option. */
 function nodeChanges(a: BuildSnapshot, byIdB: Map<number, SnapshotNode>): Record<string, unknown> {
   const sets: Array<Record<string, unknown>> = [];
   const attributes: Array<Record<string, unknown>> = [];
@@ -254,7 +258,8 @@ function nodeChanges(a: BuildSnapshot, byIdB: Map<number, SnapshotNode>): Record
     if (!m) continue;
     const name = n.name !== undefined ? { name: clip(n.name, MAX_NAME_CHARS) } : {};
     if ((n.weaponSet ?? null) !== (m.weaponSet ?? null)) sets.push({ id: n.id, ...name, a: n.weaponSet ?? null, b: m.weaponSet ?? null });
-    if ((n.attribute ?? null) !== (m.attribute ?? null)) attributes.push({ id: n.id, a: n.attribute ?? null, b: m.attribute ?? null });
+    const [chosenA, chosenB] = [n.attribute ?? n.choice ?? null, m.attribute ?? m.choice ?? null];
+    if (chosenA !== chosenB) attributes.push({ id: n.id, ...(n.choice !== undefined || m.choice !== undefined ? name : {}), a: chosenA, b: chosenB });
   }
   const sc = capped(sets, MAX_NAMED_NODES);
   const ac = capped(attributes, MAX_NAMED_NODES);
@@ -797,7 +802,7 @@ export function registerCompareBuilds(tools: ToolRegistrar): void {
         '`items` (slots holding the same item; changed slots with the mod lines only in a / only in b, and `flaskActive` {a, b} when a flask slot is on in one build only; slots filled on one side only), ' +
         '`gems` (socket groups matched by their active skills: supports and other active gems added / removed, level / quality / enabled changes; groups on one side only) and `config` (options that differ). ' +
         'PoE2: `tree.points` counts shared passives plus the largest weapon set. `meta` includes the main skill\'s calculated `weaponSet`. Nodes carry `weaponSet` (1 / 2 / 3), each side lists `weaponSets` / `attributes` counts, `tree.weaponSetNodes` / `attributeNodes` give the totals of both builds and ' +
-        '`weaponSetChanges` / `attributeChanges` the nodes both allocate in another weapon set (null: the main tree) or with another attribute; item-granted passives are marked `granted`; ' +
+        '`weaponSetChanges` / `attributeChanges` the nodes both allocate in another weapon set (null: the main tree) or with another attribute or option (choice nodes); item-granted passives are marked `granted`; ' +
         'charm slots carry `flaskActive` as flask slots do, rune sockets show as "S" in `sockets` with `runes` {a, b} when the socketed runes differ, rune lines are marked {rune}, and gem changes include the stat set. Both builds must be of the same game. ' +
         'Long lists are cut; `more` says how many entries were left out.',
       inputSchema: {

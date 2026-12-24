@@ -136,8 +136,8 @@ return function(ctx)
 		if active and active + 1 > limit then
 			userError(string.format("%sthe charm slot is not active, so the search would evaluate it active, but %d charm%s "
 				.. "already active and the build has %d charm slot%s (the belt's Charm Slots and other charm slot modifiers): "
-				.. "Path of Building would count only %d of them, taken in no defined order, so the weights would not be "
-				.. "reproducible. Turn another charm off with set_flask_active, or equip a belt with more charm slots", what, active,
+				.. "Path of Building would count only the first %d by slot, so the weights would leave "
+				.. "active charms out. Turn another charm off with set_flask_active, or equip a belt with more charm slots", what, active,
 				active == 1 and " is" or "s are", limit, limit == 1 and "" or "s", limit))
 		end
 	end
@@ -278,8 +278,8 @@ return function(ctx)
 	local resultNotes = nil
 
 	local CHARM_SLOT_NOTE = "Charm slot mods are not weighed: the search keeps the charm slots of the item in this slot on every "
-		.. "tested item (so no what-if counts more active charms than the build has slots, which Path of Building would count in "
-		.. "no defined order). To require charm slots, add the \"Charm Slot\" stat to requiredMods (ids from search_trade_mods)"
+		.. "tested item (so no what-if counts more active charms than the build has slots, of which Path of Building would count "
+		.. "only the first ones by slot). To require charm slots, add the \"Charm Slot\" stat to requiredMods (ids from search_trade_mods)"
 
 	local function isCharmSlotMod(entry)
 		local text = type(entry) == "table" and entry.tradeMod and entry.tradeMod.text
@@ -492,8 +492,8 @@ return function(ctx)
 
 	local tradeQuery = DISPATCH.tradeQuery.handler
 	DISPATCH.tradeQuery.handler = withFixedCategories(function(cmd)
-		-- Every weight is a what-if: none can be reproduced while more charms
-		-- are active than the build counts (lua/poe2/items.lua).
+		-- Every weight is a what-if: refused while more charms are
+		-- active than the build counts (lua/poe2/items.lua).
 		local block = gameCompat.whatIfBlock()
 		if block then userError("Cannot build a weighted trade search: " .. block) end
 		resultNotes, testerCharmLines = nil, nil

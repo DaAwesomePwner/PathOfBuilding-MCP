@@ -367,7 +367,7 @@ set_flask_active({ slot: "Charm 2", active: true })     // undoable
 compare_items({ slot: "Charm 2", items: [<charm text>, <charm text>], activate: true })
 ```
 
-Path of Building counts only as many active charms as the build has charm slots (the belt's Charm Slots), in no defined order. So a what-if that ends with more charms active than that is refused (turn one off in the same variant), the search tools are refused while the build itself is over the limit, and a committed change that leaves too many active is kept with a `note`.
+Path of Building counts only as many active charms as the build has charm slots (the belt's Charm Slots), the first ones by slot. So a what-if that ends with more charms active than that is refused (turn one off in the same variant), the search tools are refused while the build itself is over the limit, and a committed change that leaves too many active is kept with a `note`. When a change lowers the number of charm slots, Path of Building 0.27 empties the extra ones; the `note` names them and undo puts them back.
 
 **Skills.** Supports have one level and PoB applies one support per family in a group (the later one; the earlier is marked `superseded`):
 
@@ -386,7 +386,7 @@ generate_trade_search({ slot: "Helmet", league: "Standard" })   // url: https://
 generate_trade_search({ slot: "Charm 1", league: "Standard", weightAdjustments: [{ tradeId: <id from search_trade_mods>, weight: 1 }] })
 ```
 
-Flask and charm mods move none of the stats Path of Building weighs, so those searches need `weightAdjustments`. A Belt search keeps your belt's charm slots on every tested item and does not weigh Charm Slot mods.
+Flask and charm mods move few or none of the stats Path of Building weighs, so those searches usually need `weightAdjustments`. A Belt search keeps your belt's charm slots on every tested item and does not weigh Charm Slot mods.
 
 **Both games in one session.** Each game keeps its own loaded build, undo history and engine. Pass `game` to reach the other one; a build-changing call with an explicit `game` also makes it the active game:
 
@@ -396,7 +396,7 @@ allocate_nodes({ game: "poe1", nodes: ["Coordination"] })   // the active game i
 undo_last_change({})                                    // undoes that PoE1 allocation
 ```
 
-A tool or argument the call's game does not have is refused with the game to pass, e.g. `set_attribute_nodes is PoE2 only; the active build is PoE1 — pass game: 'poe2' …`. Path of Exile 2 1.0 (2026-12-11) is supported once Path of Building Community (PoE2) releases its 1.0 support; until then the server is tested against PoB-PoE2 v0.23.1.
+A tool or argument the call's game does not have is refused with the game to pass, e.g. `set_attribute_nodes is PoE2 only; the active build is PoE1 — pass game: 'poe2' …`. The server is tested against PoB-PoE2 v0.27.0.
 
 ## Important behavior to know
 
