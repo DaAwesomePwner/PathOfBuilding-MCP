@@ -127,6 +127,13 @@ return t.hit, t.crit, t.missing`,
     run: 'OK:8',
   },
   {
+    // The next statement may be a function declaration.
+    name: 'assigned-before-method',
+    src: 'local M = {}\nlocal double = |v| -> v * 2\nfunction M.calc(v) return double(v) end\nreturn M.calc(4)',
+    count: 1,
+    run: 'OK:8',
+  },
+  {
     name: 'short-functions-ended-by-statements',
     src: [
       'local out',

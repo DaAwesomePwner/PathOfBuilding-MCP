@@ -435,11 +435,11 @@ local function shortFunction(toks, word, i)
 	local j = first
 	while toks[j] do
 		local w = word(j)
-		if w == "function" then return nil end
 		if depth == 0 and j > first and (toks[j].t == "name" or toks[j].t == "kw") and not BINARY_WORDS[w]
 			and endsOperand(toks[j - 1], word(j - 1)) then
 			return close, j - 1
 		end
+		if w == "function" then return nil end
 		if w:find("^[({[]$") then
 			depth = depth + 1
 		elseif depth == 0 and w:find("^[,;)}%]]$") then
