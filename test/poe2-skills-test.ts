@@ -223,6 +223,7 @@ async function test0FamilyPass(): Promise<void> {
           { index: 2, name: 'B', isSupport: true, enabled: true, level: 1, quality: 0 },
         ] }] } as T;
       }
+      if (c.cmd === 'getGroupActiveSkills') return { gems: [1] } as T;
       if (c.cmd === 'probe') return { supports, errors: [] } as T;
       throw new Error(`unexpected ${c.cmd}`);
     },
@@ -292,6 +293,22 @@ async function test0FamilyPass(): Promise<void> {
       { index: 1, name: 'Act', isSupport: false, enabled: false, level: 18, quality: 7, statSet: 2 },
     ] }] } as T;
   } }, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  // The ranking is by DPS alone: a winner that slows the skill down is flagged with its cause (B: speed 2 -> 0.1)
+  // and the best combination that keeps the speed; the stats it changes are listed.
+  const slowDeps = { ...deps, probe: async (request: ProbeRequest): Promise<ProbeResponse> => ({
+    base: { CombinedDPS: 100, Speed: 2, ManaCost: 10 },
+    results: request.variants.map((v) => {
+      const names = (v.gems ?? []).flatMap((g) => (g.op === 'add' ? [g.name] : []));
+      const slow = names.includes('B');
+      return { stats: { CombinedDPS: 100 + names.reduce((sum, n) => sum + (bonus[n] ?? 0), 0) + (slow ? 500 : 0), Speed: slow ? 0.1 : 2, ManaCost: 10 + names.length, ...(slow ? { Cooldown: 10 } : {}) } };
+    }),
+  }) };
+  const slow = await findOptimalLinks(slowDeps, { activeSkill: 'Act', supportSlots: 2, constraints: [], game: 'poe2' });
+  assert(JSON.stringify(slow.bestCombination) === '["B","A I"]' && slow.warnings?.length === 1 && /^Act is used 0\.1 times per second .* 2 with the current group, because of B \(2 without it\)/.test(slow.warnings[0]), `slow winner: ${JSON.stringify(slow.warnings)}`);
+  deepStrictEqual(slow.statChanges, { Speed: { before: 2, after: 0.1 }, Cooldown: { before: null, after: 10 }, ManaCost: { before: 10, after: 12 } });
+  deepStrictEqual(slow.fasterAlternative, { combo: ['A I', 'C'], dps: 135, speed: 2 });
+  assert(slow.topAlternatives[0].speed === 0.1, 'alternatives carry the speed');
+  assert(res.warnings === undefined && res.fasterAlternative === undefined, 'no warning without a drop');
   assert(/Act is disabled in the main group, so it was evaluated enabled/.test(disabled.note ?? '') && disabled.bestGroup[0].level === 18 && disabled.bestGroup[0].quality === 7, `disabled active gem: ${disabled.note} ${JSON.stringify(disabled.bestGroup[0])}`);
   log('  ok');
 }
@@ -440,6 +457,26 @@ async function test5OptimalLinks(bridge: LuaBridge): Promise<void> {
   await expectUserError('locked supports of one family', () => session.findOptimalLinks('Lightning Arrow', 3, ['Pierce I', 'Pierce II']), /same support family/);
   await expectUserError('a meta gem', () => session.findOptimalLinks('Cast on Critical', 2), /is a meta gem/);
   await expectUserError('7 slots', () => session.findOptimalLinks('Lightning Arrow', 6), /at most 6/);
+  // A skill of another group is searched there and compared with its own DPS, as set_main_skill makes it.
+  const other = createdIndex(await session.createSocketGroup({ gems: [{ name: 'Ball Lightning', level: 15 }, { name: 'Chain II' }] }));
+  const withOther = await state(session, bridge);
+  const own = await session.findOptimalLinks('Ball Lightning', 1, ['Hourglass'], { topN: 5 });
+  const free = await session.findOptimalLinks('Ball Lightning', 2, [], { topN: 5 });
+  // Not in the build: in place of the main group, with a note whose DPS the baseline is.
+  const absent = await session.findOptimalLinks('Spark', 1, [], { topN: 5 });
+  assertSameState('after find_optimal_links on another group', await state(session, bridge), withOther);
+  const mainDPS = (await session.getStats()).CombinedDPS as number;
+  await session.setMainSkill(other);
+  const ownStats = await session.getStats();
+  assert(own.mainGroup.index === other && own.bestGroup[0].level === 15 && own.baselineDPS === ownStats.CombinedDPS && own.baselineDPS !== mainDPS, `own baseline: ${JSON.stringify({ group: own.mainGroup, base: own.baselineDPS, own: ownStats.CombinedDPS, main: mainDPS })}`);
+  assert(/^Ball Lightning is not the build's main skill/.test(own.note ?? ''), `own note: ${own.note}`);
+  assert(own.warnings?.length === 1 && /because of Hourglass \(/.test(own.warnings[0]) && own.statChanges.Cooldown?.before === null && (own.statChanges.Speed?.after ?? 1) < (own.statChanges.Speed?.before ?? 0) / 2, `Hourglass: ${JSON.stringify([own.warnings, own.statChanges])}`);
+  // The winner, committed in that group, has the reported DPS.
+  const chain = (await group(session, other)).gems.find((g) => g.isSupport)!;
+  await session.applyChanges({ gems: [{ op: 'remove', group: other, index: chain.index }, ...free.bestCombination.map((name) => ({ op: 'add' as const, group: other, name, level: 1, quality: 0 }))] });
+  assert((await session.getStats()).CombinedDPS === free.bestDPS, `committed winner ${(await session.getStats()).CombinedDPS} vs ${free.bestDPS}`);
+  for (let i = 0; i < 3; i++) await session.undoLastChange();
+  assert(absent.mainGroup.index === MAIN && absent.baselineDPS === mainDPS && /^Spark is not an enabled skill/.test(absent.note ?? '') && absent.statChangesFrom === 'Spark with no supports', `absent skill: ${JSON.stringify([absent.note, absent.statChangesFrom])}`);
   // A lineage support another group already uses is flagged.
   const ice = await session.createSocketGroup({ gems: [{ name: 'Herald of Ice' }, { name: "Garukhan's Resolve" }] });
   const lineage = await session.findOptimalLinks('Lightning Arrow', 2, ["Garukhan's Resolve"]);
