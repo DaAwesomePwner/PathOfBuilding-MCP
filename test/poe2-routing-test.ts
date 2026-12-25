@@ -462,6 +462,32 @@ async function part1Registrar(luajit: string): Promise<void> {
     });
     await assert.rejects(between, /^NoBuildLoadedError|No build loaded/);
   });
+  // A call keeps its place: a load sent after it does not overtake it, so an edit never lands on the later build.
+  poe1Bridge.loadBuildXML = loadXML;
+  await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  await reg.get('poe1').run(async (session) => {
+    const order: string[] = [];
+    const note = (what: string) => () => order.push(what);
+    await Promise.all([
+      session.exportXML().then(note('first')),
+      session.requireBuild(() => session.exportXML()).then(note('queued call')),
+      session.loadBuild(POE1_XML).then(note('later load')),
+    ]);
+    assert.deepEqual(order, ['first', 'queued call', 'later load']);
+    // One that does other work before its first operation does not hold up the others, and still runs.
+    let go = () => {};
+    const slow = session.requireBuild(async () => {
+      await new Promise<void>((resolve) => { go = resolve; });
+      return session.exportXML();
+    });
+    await session.exportXML();
+    go();
+    assert.ok(await slow);
+    // One that never uses its turn, or fails before it, gives it back.
+    assert.equal(await session.requireBuild(async () => 'no operation'), 'no operation');
+    await assert.rejects(session.requireBuild(async () => { throw new Error('early'); }), /early/);
+    assert.ok(await session.exportXML());
+  });
   // A failed load that kept the build changes nothing.
   poe1Bridge.loadBuildXML = loadXML;
   await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));

@@ -389,8 +389,12 @@ export function computeDiff(before: Stats, after: Stats): StatDiff {
 export class BuildSession {
   private readonly bridge: LuaBridge;
   private readonly mutex = new AsyncMutex();
-  /** Set inside `requireBuild`: each operation is refused when no build is loaded at its turn. */
-  private readonly buildRequired = new AsyncLocalStorage<true>();
+  /**
+   * Set inside `requireBuild`: each operation is refused when no build is
+   * loaded at its turn. `turn` releases the mutex the call already holds,
+   * until its first operation takes it over (or it is given back).
+   */
+  private readonly buildRequired = new AsyncLocalStorage<{ turn: (() => void) | null }>();
   private readonly snapshots = new Map<string, { stats: Stats; timestamp: number }>();
   private readonly undoStack: UndoEntry[] = [];
   private readonly maxUndo: number;
@@ -421,7 +425,7 @@ export class BuildSession {
    * against a fresh engine.
    */
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const release = await this.mutex.acquire();
+    const release = await this.takeTurn();
     try {
       await this.bridge.start();
       this.handleRespawnUnlocked();
@@ -439,19 +443,42 @@ export class BuildSession {
 
   /**
    * Run `fn`, which works on the loaded build. It waits for operations already
-   * queued (a load sent together with it) before looking for the build, and
-   * each of its own operations looks again at its turn, since a load that ran
-   * in between may have lost it. Without one: NoBuildLoadedError.
+   * queued (a load sent together with it) before looking for the build. Its
+   * turn passes to its first operation, so a load queued behind the call
+   * cannot get in between (an edit would land on the later build); when `fn`
+   * does other work first, the turn is given back, so it never holds up other
+   * calls. Each operation looks for the build again, since a load that ran in
+   * between may have lost it. Without one: NoBuildLoadedError.
    */
   async requireBuild<T>(fn: () => Promise<T>): Promise<T> {
-    (await this.mutex.acquire())();
-    if (!this.buildInfo) throw new NoBuildLoadedError();
-    return this.buildRequired.run(true, fn);
+    const held: { turn: (() => void) | null } = { turn: await this.mutex.acquire() };
+    const giveBack = (): void => {
+      const release = held.turn;
+      held.turn = null;
+      release?.();
+    };
+    try {
+      if (!this.buildInfo) throw new NoBuildLoadedError();
+      const result = this.buildRequired.run(held, fn);
+      setImmediate(giveBack);
+      return await result;
+    } finally {
+      giveBack();
+    }
+  }
+
+  /** The turn `requireBuild` already holds for this call, else the next one in the queue. */
+  private async takeTurn(): Promise<() => void> {
+    const held = this.buildRequired.getStore();
+    const release = held?.turn;
+    if (!held || !release) return this.mutex.acquire();
+    held.turn = null;
+    return release;
   }
 
   /** load_build / reset_build replace the whole build, so they skip the restart notice. */
   private async withLoadLock<T>(fn: () => Promise<T>): Promise<T> {
-    const release = await this.mutex.acquire();
+    const release = await this.takeTurn();
     try {
       return await fn();
     } finally {
