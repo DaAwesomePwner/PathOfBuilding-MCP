@@ -281,6 +281,31 @@ async function testAnoints(): Promise<void> {
   assert((rows.equipped!.anoint as { name: string }).name === 'Divine Judgement' && rows.use.includes('position: 2') && rows.notes?.some((n) => /holds 4 anoints/.test(n)), JSON.stringify([rows.equipped, rows.use, rows.notes]));
   assert(left(rows, /already granted by an item/)!.names.includes('Tranquility'), 'the item\'s other anoints are left out');
   while (session.undoStackDepth() > 0) await session.undoLastChange();
+
+  // An anoint written as a plain mod line (item text made by hand or a tool) counts in PoB too: it is replaced, not kept.
+  const untagged = (name: string, rarity = 'RARE', title = 'Oiled Charm', base = 'Onyx Amulet'): string =>
+    [`Rarity: ${rarity}`, title, base, `Allocates ${name}`, '+20 to maximum Life'].join('\n');
+  for (const text of [untagged('Heart of Ice'), untagged('Heart of Ice', 'UNIQUE', 'Astramentis')]) {
+    await session.swapItemWithDiff('Amulet', text);
+    const plain = await search({ ...opts, limit: 5, includeText: 5 });
+    const now = plain.equipped!.anoint as { name: string; recipe: string; worth: { delta: number } } | null;
+    assert(now?.name === 'Heart of Ice' && /Oil/.test(now.recipe), `the untagged anoint is the present one: ${JSON.stringify(plain.equipped)}`);
+    for (const t of await rowsMatch('anoints replacing an untagged one', opts, plain, 5)) {
+      assert(!t.includes('Heart of Ice') && t.match(/Allocates /g)?.length === 1 && t.includes('+20 to maximum Life'), `one anoint:\n${t}`);
+    }
+    const none = text.replace('Allocates Heart of Ice\n', '');
+    const bareItem = await session.compareItems('Amulet', [none, none]);
+    assert(near(now.worth.delta, -change(bareItem.baseline.stats.CombinedDPS, bareItem.candidates[0].stats!.CombinedDPS)), `worth: ${now.worth.delta}`);
+    await session.undoLastChange();
+  }
+  // Not an anoint: a mod of a unique PoB does not know, or a passive no anoint gives.
+  for (const text of [untagged('Heart of Ice', 'UNIQUE', 'Unheard-of Charm'), untagged('Elemental Overload')]) {
+    await session.swapItemWithDiff('Amulet', text);
+    const own = await search({ ...opts, limit: 3, includeText: 3 });
+    const line = text.split('\n')[3];
+    assert(own.equipped!.anoint === null && own.results.every((row) => row.itemText!.includes(line) && !/Heart of Ice/.test(row.name)), `"${line}" stays: ${JSON.stringify(own.equipped)}`);
+    await session.undoLastChange();
+  }
   log('PASS');
 }
 

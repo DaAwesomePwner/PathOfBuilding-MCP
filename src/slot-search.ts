@@ -151,6 +151,8 @@ interface CandidateList {
     without: string;
     present?: { name: string; recipe?: string; allocated?: boolean };
     replaces?: string;
+    /** Why the game lets no anoint be added or changed (PoE2), e.g. "sanctified". */
+    lock?: string;
     position: number;
     max: number;
   };
@@ -389,14 +391,18 @@ export async function findBestForSlot(deps: SlotSearchDeps, opts: SlotSearchOpti
       equipped.anoint = present
         ? { name: present.name, ...(present.recipe ? { recipe: present.recipe } : {}), ...(without && without.error === undefined ? { worth: change(without.stats, -1) } : {}) }
         : null;
+      if (anoint.lock) equipped.anointable = false;
     }
   }
   const notes: string[] = [];
+  if (anoint?.lock) {
+    notes.push(`The equipped ${slot.toLowerCase()} is ${anoint.lock}: in the game it cannot be given a new or different anoint. These rows only help to choose the anoint for a replacement item.`);
+  }
   if (found.activate) notes.push(`${slot} is not active in the build; every row is measured with it turned on (flasks [{slot, active: true}] in apply_changes, or set_flask_active).`);
   if (present?.allocated) notes.push(`${present.name} is also allocated on the passive tree, so the present anoint adds nothing.`);
   if (anoint?.replaces) notes.push(`The anoint takes the place of the enchantment "${anoint.replaces}".`);
   if (anoint && anoint.max > 1) notes.push(`The item holds ${anoint.max} anoints; these rows are for position ${anoint.position}.`);
-  if (anoint && (found.equipped?.corrupted || found.equipped?.mirrored)) {
+  if (anoint && !anoint.lock && (found.equipped?.corrupted || found.equipped?.mirrored)) {
     notes.push(`The item is ${found.equipped.corrupted ? 'corrupted' : 'mirrored'}: Path of Building allows any anoint on it, the game may not.`);
   }
   const place = anoint && anoint.position > 1 ? `, position: ${anoint.position}` : '';

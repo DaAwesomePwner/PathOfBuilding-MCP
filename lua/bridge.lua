@@ -8724,6 +8724,48 @@ do
 		return byName
 	end
 
+	-- Whether `ml` is one of the unique's own mods, which no anoint replaces.
+	-- A unique PoB does not know is taken at its word.
+	function itemData.ownUniqueLine(item, ml)
+		if item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC" then return false end
+		local known = false
+		for _, unique in ipairs(itemData.uniques()) do
+			if unique.title == item.title and unique.baseName == item.baseName then
+				known = true
+				for _, list in ipairs({ unique.implicitModLines, unique.explicitModLines }) do
+					for _, own in ipairs(list) do
+						if own.line == ml.line then return true end
+					end
+				end
+			end
+		end
+		return not known
+	end
+
+	-- The item's anoints, each with the list and index of its line: enchant
+	-- lines, then those written as plain mod lines (item text made by hand or a
+	-- tool), which PoB counts just the same.
+	function itemData.anointLines(item, nodes)
+		local anoints = { }
+		for i, ml in ipairs(item.enchantModLines) do
+			local name = itemData.anointOf(item, ml.line)
+			if name then anoints[#anoints + 1] = { lines = item.enchantModLines, index = i, name = name } end
+		end
+		for _, lines in ipairs({ item.implicitModLines, item.explicitModLines }) do
+			for i, ml in ipairs(lines) do
+				local name = itemData.anointOf(item, ml.line)
+				if name and nodes[name:lower()] and not itemData.ownUniqueLine(item, ml) then
+					anoints[#anoints + 1] = { lines = lines, index = i, name = name }
+				end
+			end
+		end
+		return anoints
+	end
+
+	-- Why the game lets no anoint be added to or changed on the item (PoE2:
+	-- lua/poe2/itemdata.lua), else nil.
+	function itemData.anointLock(_item) return nil end
+
 	-- The item in the slot ready to be anointed at `position`: its text around
 	-- the anoint (`before` .. line .. `after`), the anoint now there and its
 	-- text without one.
@@ -8739,14 +8781,11 @@ do
 		if position > max then userError(label .. " holds " .. max .. " anoint" .. (max == 1 and "" or "s") .. ", so there is no position " .. position) end
 		local item = construct("Item", equipped:BuildRaw())
 		local lines = item.enchantModLines
-		local anoints = { }
-		for i, ml in ipairs(lines) do
-			local name = itemData.anointOf(item, ml.line)
-			if name then anoints[#anoints + 1] = { index = i, name = name } end
-		end
+		local nodes = itemData.anointNodes()
+		local anoints = itemData.anointLines(item, nodes)
 		local present = anoints[position]
-		local at = present and present.index or #lines + 1
-		local plan = { item = equipped, label = label, present = present and present.name, position = position, max = max, others = { } }
+		local at = present and present.lines == lines and present.index or #lines + 1
+		local plan = { item = equipped, label = label, nodes = nodes, present = present and present.name, position = position, max = max, others = { } }
 		for i, a in ipairs(anoints) do
 			if i ~= position then plan.others[a.name:lower()] = true end
 		end
@@ -8755,7 +8794,11 @@ do
 			at = math.min(position, #lines)
 			plan.replaces = itemData.clip(lines[at].line)
 		end
-		if at <= #lines then table.remove(lines, at) end
+		if present then
+			table.remove(present.lines, present.index)
+		elseif at <= #lines then
+			table.remove(lines, at)
+		end
 		plan.without = item:BuildRaw()
 		local MARK = "\1anoint\1"
 		table.insert(lines, at, { line = MARK, [itemData.ANOINT_FLAG] = true })
@@ -8769,7 +8812,7 @@ do
 
 	function itemData.anointCandidates(cmd, slot, leftOut)
 		local plan = itemData.anointPlan(slot, cmd.position)
-		local nodes = itemData.anointNodes()
+		local nodes = plan.nodes
 		local needle = itemData.lower(cmd.query)
 		local keys = { }
 		for key in pairs(nodes) do keys[#keys + 1] = key end
@@ -8818,14 +8861,14 @@ do
 					and not build.spec.allocNodes[entry.granted.id].isGrantedPassive) or nil }
 		end
 		return { candidates = out, anoint = { before = plan.before, after = plan.after, without = plan.without,
-			present = present, replaces = plan.replaces, position = plan.position, max = plan.max } }
+			present = present, replaces = plan.replaces, lock = itemData.anointLock(plan.item), position = plan.position, max = plan.max } }
 	end
 
 	-- get_item_text `anoint`: the text find_best_for_slot measured for that row.
 	function itemData.anointTextCommand(cmd)
 		local slot = itemData.searchSlot(cmd.slot)
 		local plan = itemData.anointPlan(slot, cmd.position)
-		local entry = itemData.anointNodes()[itemData.lower(cmd.anoint)]
+		local entry = plan.nodes[itemData.lower(cmd.anoint)]
 		if not (entry and entry.granted) then
 			userError("Unknown anoint \"" .. itemData.trim(cmd.anoint) .. "\": give a notable with an anoint recipe on this build's tree (find_best_for_slot kind \"anoint\" lists them)")
 		end

@@ -260,6 +260,46 @@ async function main(): Promise<void> {
     const perVariant = (performance.now() - t0) / 100;
     log(`   ${perVariant.toFixed(2)} ms per variant (100 node variants, ${pobLabel})`);
     assert(perVariant < 25, `probe took ${perVariant.toFixed(2)} ms per variant (limit 25 ms)`);
+
+    log('5b. Heap: a chunk of heavy variants stays within the limit, and collection runs again after it');
+    interface HeapReport { peakKB: number; nowKB: number; limitKB: number; collections: number; running: boolean }
+    /** Sets the limit (KB) and returns what happened since the last read. */
+    const heap = async (limitKB: number): Promise<HeapReport> =>
+      (await bridge.send<{ heap: HeapReport }>({ cmd: 'probe', heap: { limitKB } })).heap;
+    const { limitKB: defaultLimit } = (await bridge.send<{ heap: HeapReport }>({ cmd: 'probe', heap: true })).heap;
+    const heavyVariants = first100.slice(0, 50);
+    const heavy = (): Promise<ProbeResponse> => bridge.send<ProbeResponse>({ cmd: 'probe', variants: heavyVariants, useFullDPS: true });
+    const mb = (kb: number): string => (kb / 1024).toFixed(0);
+    try {
+      // What 50 variants leave behind when nothing is collected (once warmed up).
+      await heavy();
+      const start = await heap(16 * 1024 * 1024);
+      const free = await heavy();
+      const grown = await heap(16 * 1024 * 1024);
+      const garbage = grown.nowKB - start.nowKB;
+      assert(garbage > 4 * 1024 && grown.collections === 0 && grown.running, `uncollected: ${JSON.stringify([start, grown])}`);
+      // The limit is reached a quarter of the way through the chunk; unbounded, the peak would be 3/4 of the garbage past it.
+      const limit = grown.nowKB + garbage / 4;
+      await heap(limit);
+      const bounded = await heavy();
+      const h = await heap(limit);
+      log(`   50 Full DPS variants leave ${mb(garbage)} MB; limit ${mb(limit)} MB, peak ${mb(h.peakKB)} MB, ${h.collections} full collection(s)`);
+      assert(h.collections >= 1 && h.peakKB < limit + garbage / 4, `the peak passes the limit: ${JSON.stringify(h)}`);
+      assert(h.running, 'collection is still held after the chunk');
+      assert(JSON.stringify(bounded) === JSON.stringify(free), 'a collection inside the chunk changed the results');
+      // A build that needs more than the limit is left to the default collector: one full collection, not one per chunk.
+      await heap(1024);
+      for (let i = 0; i < 3; i++) await heavy();
+      const full = await heap(1024);
+      assert(full.collections === 1 && full.running, `a limit below the build's own size: ${JSON.stringify(full)}`);
+      // Variants that fail.
+      await heap(16 * 1024 * 1024);
+      const failing = await bridge.send<ProbeResponse>({ cmd: 'probe', variants: Array.from({ length: 12 }, () => ({ items: [{ slot: 'Ring 1', itemText: BAD_ITEM }] })) });
+      assert(failing.results.length === 12 && failing.results.every((r) => r.error), 'every variant fails');
+      assert((await heap(defaultLimit)).running, 'collection is still held after failed variants');
+    } finally {
+      await heap(defaultLimit);
+    }
     assert(speed.results.every((r) => !r.error && !r.fallback), 'a single-node allocate failed or fell back');
 
     // ------------------------------------------------------------------

@@ -10,7 +10,7 @@
 //   After every search the export, undo depth, crash journal and probe fingerprint are unchanged.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,7 @@ import { getItemText } from '../src/item-data.js';
 import { LuaBridge } from '../src/lua-bridge.js';
 import type { SlotSearchLimits, SlotSearchOptions, SlotSearchResult } from '../src/slot-search.js';
 import { UserError } from '../src/validation.js';
+import { crashAndRestart } from './_poe2-tree-state.js';
 import { setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
@@ -127,8 +128,15 @@ async function testUniques(): Promise<void> {
   // PoB 0.28 remembers a gone granted skill's settings and saves them: a what-if and an undo leave no trace, and
   // one the build already has stays.
   const staff = ((await getItemText(session, { unique: "Atziri's Rule" })) as { text: string }).text;
-  for (const label of ['none remembered', 'one remembered']) {
+  const remembers = ['Classes', 'src/Classes'].some((dir) => {
+    const file = path.join(env.paths.pobPath, dir, 'SkillsTab.lua');
+    return existsSync(file) && readFileSync(file, 'utf8').includes('removedSocketGroupList');
+  });
+  /** The remembered groups in the build's state: none before 0.28. */
+  const remembered = (lines: string[]): string[] => lines.filter((l) => l.startsWith('removedGroups'));
+  for (const [i, label] of ['none remembered', 'one remembered'].entries()) {
     const before = await state();
+    assert(remembered(before).length === (remembers ? i : 0), `${label}: ${JSON.stringify(remembered(before))}`);
     await session.compareItems('Weapon 1', [staff, staff]);
     assertSameState(`compare_items with a skill-granting staff (${label})`, await state(), before);
     await session.swapItemWithDiff('Weapon 1', staff);
@@ -137,6 +145,13 @@ async function testUniques(): Promise<void> {
     await session.swapItemWithDiff('Weapon 1', staff);
     await session.swapItemWithDiff('Weapon 1', WAND);
   }
+  // The crash replay remembers it as well.
+  const removedIn = (xml: string): string[] => xml.split('\n').filter((l) => /<Skill [^>]*removed="true"/.test(l));
+  const saved = await session.exportXML();
+  assert(removedIn(saved).length === (remembers ? 1 : 0), `remembered groups in the export: ${JSON.stringify(removedIn(saved))}`);
+  await crashAndRestart(bridge, session, 'a remembered group');
+  assert(JSON.stringify(removedIn(await session.exportXML())) === JSON.stringify(removedIn(saved)), 'the crash replay remembers the same group');
+  await session.resetBuild();
   while (session.undoStackDepth() > 0) await session.undoLastChange();
 
   const charms: SlotSearchOptions = { slot: 'Charm 1', limit: 10, includeText: 10 };
@@ -189,6 +204,31 @@ async function testAnoints(): Promise<void> {
   const present = again.equipped!.anoint as { name: string; worth: { delta: number } };
   assert(present.name === best.name && near(present.worth.delta, best.delta!), `worth: ${JSON.stringify(present)} vs ${best.delta}`);
   await rowsMatch('anoints replacing one', opts, again, 5);
+
+  // The same anoint as a plain mod line (item text made by hand or a tool) counts in PoB too: it is replaced, not kept.
+  const plainText = (rarity: string, title: string): string =>
+    [`Rarity: ${rarity}`, title, 'Crimson Amulet', `Allocates ${best.name}`, '+20 to maximum Life'].join('\n');
+  await session.swapItemWithDiff('Amulet', plainText('RARE', 'Oiled Choker'));
+  const untagged = await search({ ...opts, limit: 5, includeText: 5 });
+  const now = untagged.equipped!.anoint as { name: string; recipe: string; worth: { delta: number } } | null;
+  assert(now?.name === best.name && now.recipe === best.recipe && near(now.worth.delta, best.delta!), `the untagged anoint is the present one: ${JSON.stringify(untagged.equipped)}`);
+  assert(untagged.equipped!.anointable === undefined && untagged.notes === undefined, `a plain rare can be anointed: ${JSON.stringify([untagged.equipped, untagged.notes])}`);
+  for (const text of await rowsMatch('anoints replacing an untagged one', opts, untagged, 5)) {
+    assert(!text.includes(`Allocates ${best.name}`) && text.match(/Allocates /g)?.length === 1 && text.includes('+20 to maximum Life'), `one anoint:\n${text}`);
+  }
+  // A unique PoB does not know: the line is taken as its own mod.
+  await session.swapItemWithDiff('Amulet', plainText('UNIQUE', 'Unheard-of Choker'));
+  const own = await search({ ...opts, limit: 3, includeText: 3 });
+  assert(own.equipped!.anoint === null && own.results.every((r) => r.itemText!.includes(`Allocates ${best.name}`)), `a unique's own line stays: ${JSON.stringify(own.equipped)}`);
+
+  // Corrupted, mirrored and sanctified items take no new anoint in the game: ranked all the same, but said first.
+  for (const [line, word] of [['Sanctified', 'sanctified'], ['Mirrored', 'mirrored'], ['Corrupted', 'corrupted'], ['Twice Corrupted', 'twice corrupted']]) {
+    await session.swapItemWithDiff('Amulet', AMULET.replace(/Corrupted$/, line));
+    const locked = await search({ ...opts, limit: 3 });
+    assert(locked.results.length === 3 && locked.equipped!.anointable === false, `${line}: ${JSON.stringify(locked.equipped)}`);
+    assert(locked.notes?.[0].startsWith(`The equipped amulet is ${word}: `) && /cannot be given a new or different anoint/.test(locked.notes[0]), `${line}: ${JSON.stringify(locked.notes)}`);
+    await session.undoLastChange();
+  }
   while (session.undoStackDepth() > 0) await session.undoLastChange();
   log('PASS');
 }

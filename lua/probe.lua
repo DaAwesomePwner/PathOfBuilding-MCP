@@ -1291,12 +1291,48 @@ return function(ctx)
 	-- calcs.initEnv is wrapped the same way to keep the cached mod DBs of that
 	-- pass, which a Full DPS roll-up run here needs.
 	local capturedEnv, capturedInit = nil, nil
-	-- Below this heap size (KB) a chunk of calculator what-ifs runs without
-	-- garbage collection: a third of a long search went into cycles over PoB's
-	-- data. Loading a build already takes the heap past it, so the peak hardly moves.
-	M.GC_HOLD_KB = 450 * 1024
+	-- Garbage collection during a chunk of calculator what-ifs. The default
+	-- collector lets the heap reach 850-1000 MB in a long search. A chunk of at
+	-- least GC_HOLD_VARIANTS runs without it instead, with a full collection
+	-- whenever the heap passes GC_HOLD_KB between two variants (checked before
+	-- the first one too), so the peak is that limit plus one variant.
+	M.GC_HOLD_KB = 600 * 1024
+	M.GC_HOLD_VARIANTS = 10
+	-- For `heap` reads: the largest heap between two variants (KB) and the
+	-- full collections since the last read.
+	M.heapPeak, M.heapCollections = 0, 0
 
-	local function withEnvCapture(fn)
+	-- Between two variants, and before the first (`starting`). When a full
+	-- collection leaves more than three quarters of the limit (the build itself
+	-- needs that much), the default collector takes over until it has brought
+	-- the heap below that.
+	function M.boundHeap(starting)
+		local count = collectgarbage("count")
+		if count > M.heapPeak then M.heapPeak = count end
+		if not (starting or M.gcHeld) then return end
+		local low = M.GC_HOLD_KB * 0.75
+		if starting and M.heapFull and count >= low then return end
+		M.heapFull = false
+		if count >= M.GC_HOLD_KB then
+			collectgarbage("collect")
+			M.heapCollections = M.heapCollections + 1
+			M.heapFull = collectgarbage("count") >= low
+		end
+		M.gcHeld = not M.heapFull
+		collectgarbage(M.gcHeld and "stop" or "restart")
+	end
+
+	-- `probe` with `heap` (tests): what the last chunks did to the heap.
+	-- `heap.limitKB` sets the limit.
+	function M.heapReport(opts)
+		if type(opts) == "table" and type(opts.limitKB) == "number" then M.GC_HOLD_KB = opts.limitKB end
+		local report = { peakKB = M.heapPeak, nowKB = collectgarbage("count"), limitKB = M.GC_HOLD_KB,
+			collections = M.heapCollections, running = collectgarbage("isrunning") }
+		M.heapPeak, M.heapCollections = 0, 0
+		return { heap = report }
+	end
+
+	local function withEnvCapture(fn, count)
 		local calcsMod = build.calcsTab.calcs
 		local perform = calcsMod and calcsMod.perform
 		local initEnv = calcsMod and calcsMod.initEnv
@@ -1312,10 +1348,10 @@ return function(ctx)
 			if capturedInit == nil then capturedInit = results end
 			return unpack(results, 1, table.maxn(results))
 		end
-		local held = collectgarbage("count") < M.GC_HOLD_KB
-		if held then collectgarbage("stop") end
+		if count >= M.GC_HOLD_VARIANTS then M.boundHeap(true) end
 		local ok, res = pcall(fn)
-		if held then collectgarbage("restart") end
+		if M.gcHeld then collectgarbage("restart") end
+		M.gcHeld = false
 		calcsMod.perform = perform
 		calcsMod.initEnv = initEnv
 		capturedEnv, capturedInit = nil, nil
@@ -1430,6 +1466,7 @@ return function(ctx)
 		-- `fingerprint`: the committed state by value (see fingerprint), which
 		-- the caller compares before and after a fallback variant's restore.
 		if cmd.fingerprint then return { fingerprint = fingerprint(true) } end
+		if cmd.heap then return M.heapReport(cmd.heap) end
 		if cmd.supportsFor ~= nil then return M.listSupports(cmd.supportsFor) end
 		if cmd.parseModLines ~= nil then return M.parseModLines(cmd.parseModLines) end
 		local keys = statKeyList(cmd.stats)
@@ -1497,8 +1534,9 @@ return function(ctx)
 				else
 					results[i] = variantErrorResult(res)
 				end
+				M.boundHeap()
 			end
-		end)
+		end, #variants)
 
 		wipeTable(cache)
 		for k, v in pairs(savedCache) do cache[k] = v end
