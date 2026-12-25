@@ -40,10 +40,10 @@ const oneLine = (max: number) =>
 /** A mod id or mod text; " / " (or a newline) separates the lines of a multi-line mod. */
 const modSpec = z.string().trim().min(1).max(300);
 const rollSchema = z.enum(ROLLS).optional()
-  .describe('Where ranged values roll: "max" (default), "min" or "avg". A mod given with a rolled value ("+110 to maximum Life") keeps that value.');
+  .describe('Where ranged values roll (default "max", the last number of each range as written, usually the best roll).');
 const influencesSchema = z.array(z.enum(INFLUENCES)).max(2).optional()
-  .describe('(PoE1 only) Influences of the item; they unlock influenced mods (PoB\'s spawn weights use them).');
-const itemLevelSchema = z.number().int().min(1).max(100).optional().describe(`Item level (default ${DEFAULT_ITEM_LEVEL}): mods above it cannot roll.`);
+  .describe('[PoE1 only] Influences on the item; they unlock more mods.');
+const itemLevelSchema = z.number().int().min(1).max(100).optional().describe(`Default ${DEFAULT_ITEM_LEVEL}. Mods above it cannot roll.`);
 
 export interface SearchItemsArgs {
   query?: string;
@@ -55,11 +55,11 @@ export interface SearchItemsArgs {
 
 export const searchItemsSchema = {
   query: z.string().trim().max(100).optional()
-    .describe('Case-insensitive text in the item name; also matches the base name and item type ("vaal regalia", "kaom", "two handed sword").'),
-  kind: z.enum(['unique', 'base', 'any']).optional().describe('Uniques, item bases or both (default "any").'),
-  slot: oneLine(60).optional().describe('Only items for this slot ("Body Armour", "Ring 1", "Weapon 1", "Weapon 2"; PoE2 also "Flask 1" life / "Flask 2" mana flasks, "Charm 1", "Arm 1", "Leg 1") or of this item type ("Bow", "Jewel: Abyss").'),
-  modQuery: z.string().trim().max(100).optional().describe('Only items with a mod line (uniques, any variant) or base implicit containing this text, e.g. "maximum power charges".'),
-  limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT).optional().describe(`Maximum results (default ${DEFAULT_SEARCH_LIMIT}).`),
+    .describe('In the name, base or item type, e.g. "kaom", "two handed sword".'),
+  kind: z.enum(['unique', 'base', 'any']).optional().describe('Default "any".'),
+  slot: oneLine(60).optional().describe('Slot ("Ring 1", "Weapon 2") or item type ("Bow", "Jewel: Abyss").'),
+  modQuery: z.string().trim().max(100).optional().describe('Text in a mod line or base implicit, e.g. "maximum power charges".'),
+  limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT).optional().describe(`Default ${DEFAULT_SEARCH_LIMIT}.`),
 };
 
 export interface ItemTextArgs {
@@ -73,14 +73,14 @@ export interface ItemTextArgs {
 }
 
 export const itemTextSchema = {
-  unique: oneLine(100).optional().describe('Unique name ("Kaom\'s Heart"), or "Name, Base" when several uniques share the name.'),
+  unique: oneLine(100).optional().describe('E.g. "Kaom\'s Heart"; "Name, Base" when several uniques share the name.'),
   variant: z.union([oneLine(100), z.number().int().min(1).max(100)]).optional()
-    .describe('Unique variant by name (or a unique part of it, e.g. "Current") or 1-based index; default: PoB\'s default (usually the current version).'),
-  base: oneLine(100).optional().describe('Item base name for a plain normal item ("Vaal Regalia").'),
+    .describe('Name, a unique part of it ("Current") or 1-based index. Default: Path of Building\'s, usually the current version.'),
+  base: oneLine(100).optional().describe('E.g. "Vaal Regalia".'),
   roll: rollSchema,
-  anoint: oneLine(100).optional().describe('Notable name: the build\'s item in `slot` with this anoint (a find_best_for_slot anoint row).'),
-  slot: oneLine(60).optional().describe('With `anoint`: the slot of the item.'),
-  position: z.number().int().min(1).max(4).optional().describe('With `anoint`: which anoint to replace on an item that holds several (default 1).'),
+  anoint: oneLine(100).optional().describe('Name of the notable to anoint; needs `slot`.'),
+  slot: oneLine(60).optional().describe('With `anoint`: slot of the item.'),
+  position: z.number().int().min(1).max(4).optional().describe('With `anoint`: which one to replace when the item holds several (default 1).'),
 };
 
 export interface ListItemModsArgs {
@@ -94,13 +94,13 @@ export interface ListItemModsArgs {
 }
 
 export const listItemModsSchema = {
-  base: oneLine(100).describe('Item base name, e.g. "Vaal Regalia" (search_items with kind "base" finds them).'),
-  affix: z.enum(['prefix', 'suffix', 'any']).optional().describe('Prefixes, suffixes or both (default "any").'),
-  query: z.string().trim().max(100).optional().describe('Only mods whose text, id or affix name contains this, e.g. "maximum life".'),
+  base: oneLine(100).describe('E.g. "Vaal Regalia".'),
+  affix: z.enum(['prefix', 'suffix', 'any']).optional().describe('Default "any".'),
+  query: z.string().trim().max(100).optional().describe('Text in the mod, its id or affix name.'),
   itemLevel: itemLevelSchema,
   influences: influencesSchema,
-  includeCrafted: z.boolean().optional().describe('(PoE1 only) Also list crafting bench mods for this item class. PoB\'s bench data has no ids: a bench mod is named by its `text` (with ranges), which build_item `crafted` takes.'),
-  limit: z.number().int().min(1).max(MAX_MODS_LIMIT).optional().describe(`Maximum mods listed (default ${DEFAULT_MODS_LIMIT}; the same cap applies to bench mods).`),
+  includeCrafted: z.boolean().optional().describe('[PoE1 only] Also list crafting bench mods; pass their `text` to build_item `crafted`.'),
+  limit: z.number().int().min(1).max(MAX_MODS_LIMIT).optional().describe(`Default ${DEFAULT_MODS_LIMIT}.`),
 };
 
 export interface BuildItemArgs {
@@ -120,25 +120,25 @@ export interface BuildItemArgs {
 }
 
 export const buildItemSchema = {
-  base: oneLine(100).describe('Item base name, e.g. "Vaal Regalia".'),
+  base: oneLine(100).describe('E.g. "Vaal Regalia".'),
   rarity: z.enum(['normal', 'magic', 'rare']).optional()
-    .describe('Default "rare" ("magic" for flasks, tinctures and charms, which cannot be rare). Magic: 1 prefix + 1 suffix; rare: 3 + 3 (jewels 2 + 2).'),
-  name: oneLine(60).optional().describe('Rare item name (default "New Item").'),
+    .describe('Default: the highest the base can be, usually "rare" (3 prefixes, 3 suffixes; jewels 2 and 2). Flasks, tinctures and charms are at most "magic" (1 and 1), PoE2 limbs always "normal".'),
+  name: oneLine(60).optional(),
   itemLevel: itemLevelSchema,
-  quality: z.number().int().min(0).max(30).optional().describe('Quality (default: as Path of Building adds a crafted item; PoE1: 20 for armour and weapons; PoE2: PoB-PoE2\'s default item quality on bases with quality).'),
+  quality: z.number().int().min(0).max(30).optional().describe('Default: as Path of Building makes new items (PoE1: 20 on weapons and armour).'),
   mods: z.array(modSpec).max(MAX_ITEM_MODS).optional()
-    .describe('Prefixes and suffixes: mod ids from list_item_mods ("IncreasedLife7"), their text ("+(100-114) to maximum Life", takes `roll`) or a rolled line ("+110 to maximum Life": the tier whose range holds the value, at that value).'),
+    .describe('Ids from list_item_mods ("IncreasedLife7"), their text ("+(100-114) to maximum Life", takes `roll`) or a rolled line ("+110 to maximum Life").'),
   crafted: z.array(modSpec).max(MAX_CRAFTED_MODS).optional()
-    .describe('(PoE1 only) Crafting bench mods by their text from list_item_mods with includeCrafted ("+(16-20)% to Lightning Resistance", takes `roll`) or a rolled line ("+20% to Lightning Resistance"). They count as prefixes or suffixes.'),
+    .describe('[PoE1 only] Crafting bench mods, by text or rolled line as in `mods`. They take up prefixes or suffixes.'),
   implicits: z.array(oneLine(200)).max(MAX_IMPLICITS).optional()
-    .describe('Replace the base implicits with these modifier lines (e.g. eldritch or corruption implicits); not validated against the base. Lines PoB reads as item headers or flags ("Corrupted", "Shaper Item", "Quality: 30", ...) are refused: use corrupted / influences / quality.'),
+    .describe("Lines that replace the base's implicits (eldritch, corruption, cluster jewel enchant). Not checked against the base."),
   influences: influencesSchema,
-  corrupted: z.boolean().optional().describe('Mark the item corrupted.'),
+  corrupted: z.boolean().optional(),
   roll: rollSchema,
   sockets: z.number().int().min(0).max(MAX_RUNE_SOCKETS).optional()
-    .describe('(PoE2 only) Rune sockets (default: the base\'s socket limit, as Path of Building crafts weapons and armour; at most that limit).'),
+    .describe('[PoE2 only] Rune sockets (default: as many as the base allows).'),
   runes: z.array(oneLine(100)).max(MAX_RUNE_SOCKETS).optional()
-    .describe('(PoE2 only) Runes and soul cores for the sockets, in order, by Path of Building\'s names ("Storm Rune", "Hayoxi\'s Soul Core of Heatproofing"; "None" leaves a socket empty); each must fit the item (Path of Building\'s rune list for its type), and there can be no more than sockets.'),
+    .describe('[PoE2 only] Runes and soul cores by name, in socket order, e.g. "Storm Rune"; "None" leaves a socket empty.'),
 };
 
 function hasText(value: string | undefined): value is string {
@@ -232,17 +232,13 @@ export async function buildItem(session: BuildSession, args: BuildItemArgs, game
   });
 }
 
-const TEXT_USE = 'The returned `text` is Path of Building\'s own item text: pass it to swap_item, compare_items, evaluate_changes (items) or apply_changes as-is.';
-
 export function registerItemDataTools(tools: ToolRegistrar): void {
   tools.engine<SearchItemsArgs>(
     'search_items',
     {
       description:
-        'Search Path of Building\'s unique items and item bases by name, base or item type (case-insensitive), optionally only those for a slot ' +
-        'or with a mod text. Each result: kind (unique/base), name, base, type, slot, levelReq, variant names (uniques), implicits and the first mod lines ' +
-        '(with ranges; `modsMore` counts the rest). Exact names rank first. Use get_item_text for the full item text. ' +
-        'PoE2 bases also give runeSockets, charmSlots and spirit. Read-only.',
+        "Search Path of Building's unique items and item bases by name, type, slot or mod text: base, slot, level requirement, variants and the first mod lines (`modsMore` counts the rest). " +
+        'get_item_text gives the full item; find_best_for_slot ranks uniques on the build.',
       inputSchema: searchItemsSchema,
     },
     (args, session) => searchItems(session, args),
@@ -252,10 +248,8 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     'get_item_text',
     {
       description:
-        'Full item text for a unique (a chosen variant; ranged mods at `roll`, default "max"), for a plain normal item base, or for the build\'s item in `slot` with another `anoint`, built by Path of Building ' +
-        '(PoB\'s quality default, 20 for armour and weapons, as when adding the item from its item list). Also returns the rolled implicit and mod lines, ' +
-        `the variant names and levelReq (PoE2: also sockets and runes, charmSlots, spirit; weapon and armour bases come with every rune socket ` +
-        `of the base, as Path of Building crafts them). ${TEXT_USE} Read-only.`,
+        "Item text to pass to swap_item, compare_items, evaluate_changes or apply_changes: of a `unique`, of a plain normal `base`, or of the build's item in `slot` with another `anoint`. The build is not changed. " +
+        'Ranged mods of a unique take the last number of their range unless `roll` says otherwise, usually better than a real item.',
       inputSchema: itemTextSchema,
     },
     (args, session) => getItemText(session, args),
@@ -265,11 +259,8 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     'list_item_mods',
     {
       description:
-        'Prefixes and suffixes that can roll on an item base per Path of Building\'s spawn weights (the same filter as its crafting dropdowns; delve mods ' +
-        'left out), at an item level (default 86) and with influences: id, type, tier (1 = best of `tiers` in its family, item level ignored), level, group ' +
-        '(one mod per group on an item), weight, affix name and text with ranges; prefixLimit / suffixLimit for a rare item. `includeCrafted` adds ' +
-        'crafting bench mods. Not covered: essences, eldritch implicits, fossils/harvest/veiled mods. Use the ids or texts in build_item. ' +
-        'PoE2: Path of Building\'s spawn weights for the base (no influences, no bench mods; desecrated mods not covered). Read-only.',
+        'List the prefixes and suffixes that can roll on an item base: id, tier (1 is the best), group (an item takes one mod per group), weight (how often it rolls) and text with ranges. Use the ids or texts in build_item. ' +
+        'Not listed: essence, eldritch, fossil, harvest, veiled, delve and (PoE2) desecrated mods.',
       inputSchema: listItemModsSchema,
     },
     (args, session, { game }) => listItemMods(session, args, game),
@@ -279,13 +270,8 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     'build_item',
     {
       description:
-        'Build a normal, magic or rare item on a base with Path of Building\'s crafting (Item:Craft / BuildRaw), checking that every mod can roll on the ' +
-        'base at the item level with its influences (or is a bench craft for the item class), the prefix/suffix limits of the rarity (crafted mods count) ' +
-        'and one mod per mod group (each mod checked with the tags the other chosen mods add, as PoB\'s crafting dropdowns do); anything else is refused, ' +
-        'and PoB\'s parse of the result must match the request (name, implicits, mods, influences, corruption, item level, quality). Returns `text`, the rolled lines, each affix with its tier, and warnings (e.g. a line PoB ' +
-        `does not model). PoE2: no influences or bench mods; \`sockets\` and \`runes\` set the rune sockets and the runes / soul cores in them ` +
-        `(checked against Path of Building's rune list for the item; their mods are the item's rune lines). ${TEXT_USE} ` +
-        'Read-only: the build is unchanged until you equip the item.',
+        'Make a normal, magic or rare item from a base and mods, and return its text for swap_item, compare_items, evaluate_changes or apply_changes. The build is not changed. ' +
+        'Refused when a mod cannot roll on the base at that item level, for too many prefixes or suffixes, or for two mods of one group. Pass on `warnings`.',
       inputSchema: buildItemSchema,
     },
     (args, session, { game }) => buildItem(session, args, game),

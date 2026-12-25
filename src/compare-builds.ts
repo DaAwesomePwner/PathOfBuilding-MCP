@@ -787,27 +787,19 @@ export async function compareBuilds(
 const sourceSchema = z
   .string()
   .min(1)
-  .describe('Build code (base64), pastebin URL, pobb.in URL, or raw XML starting with <?xml or <PathOfBuilding (as load_build takes)');
+  .describe('As load_build takes it: build code, pobb.in or pastebin URL, or XML.');
 
 export function registerCompareBuilds(tools: ToolRegistrar): void {
   tools.engine<CompareBuildsArgs>(
     'compare_builds',
     {
       description:
-        'Compare the loaded build (side a) with another build (side b: `source`, anything load_build accepts), or two other builds (`against` = a, `source` = b), ' +
-        "with Path of Building's own numbers for both. The other build is evaluated in a short-lived second engine started for this call (a few seconds); " +
-        'the loaded build, its undo history and its config are never changed. Returns `meta` (class, ascendancy, level, main skill, tree version of each side), ' +
-        `\`stats\` (a, b, delta = b - a, pct = delta in % of a: ${KEY_STATS.join(', ')} always, other stats only when they differ, largest change first), ` +
-        '`tree` (points; nodes only in a / only in b: keystones, notables, masteries with their effect and ascendancy nodes named with ids, normal nodes and jewel sockets counted; mastery effect changes), ' +
-        '`items` (slots holding the same item; changed slots with the mod lines only in a / only in b, and `flaskActive` {a, b} when a flask slot is on in one build only; slots filled on one side only), ' +
-        '`gems` (socket groups matched by their active skills: supports and other active gems added / removed, level / quality / enabled changes; groups on one side only) and `config` (options that differ). ' +
-        'PoE2: `tree.points` counts shared passives plus the largest weapon set. `meta` includes the main skill\'s calculated `weaponSet`. Nodes carry `weaponSet` (1 / 2 / 3), each side lists `weaponSets` / `attributes` counts, `tree.weaponSetNodes` / `attributeNodes` give the totals of both builds and ' +
-        '`weaponSetChanges` / `attributeChanges` the nodes both allocate in another weapon set (null: the main tree) or with another attribute or option (choice nodes); item-granted passives are marked `granted`; ' +
-        'charm slots carry `flaskActive` as flask slots do, rune sockets show as "S" in `sockets` with `runes` {a, b} when the socketed runes differ, rune lines are marked {rune}, and gem changes include the stat set. Both builds must be of the same game. ' +
-        'Long lists are cut; `more` says how many entries were left out.',
+        'Compare the loaded build (side a) with another build (`source`, side b), or `against` (a) with `source` (b): stats, passive tree, items, gems and config. The build is not changed. ' +
+        'delta = b - a, pct = delta in % of a. Each side is calculated with its own main skill and config (`meta`, `config`): mention differences there before comparing DPS. ' +
+        'Both builds must be of the same game. `more` counts entries cut from long lists. Takes a few seconds.',
       inputSchema: {
         source: sourceSchema,
-        against: sourceSchema.optional().describe('Optional: compare this build (side a) with `source` instead of the loaded build.'),
+        against: sourceSchema.optional().describe('Side a, instead of the loaded build.'),
       },
     },
     async (args, session, { engine }) => compareBuilds(engine, session, args),

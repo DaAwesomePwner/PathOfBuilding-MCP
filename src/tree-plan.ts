@@ -42,7 +42,6 @@ import {
 import type { Stats } from './lua-bridge.js';
 import { attributeSchema, weaponSetSchema } from './poe2-tree.js';
 import {
-  CHARM_LIMIT_REFUSAL_NOTE,
   MAX_PROBE_VARIANTS,
   type AttributeChoice,
   type AttributeKey,
@@ -692,24 +691,23 @@ const objectiveSchema = z
   .object({
     weights: z
       .record(z.string().min(1), z.number().finite())
-      .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= 20, { message: '1 to 20 weighted stats' })
-      .describe('Stat key -> weight (negative penalises), e.g. {"CombinedDPS":1,"TotalEHP":0.5}.'),
-    mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): weight x delta/|start value|; "absolute": weight x raw delta.'),
+      .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= 20, { message: '1 to 20 weighted stats' }),
+    mode: z.enum(['relative', 'absolute']).optional(),
   })
-  .describe('Plan for a weighted score (as evaluate_changes `objective`) instead of one stat; changes are measured from the build as it is now.');
+  .describe('Weighted score instead of `optimizeFor`, as in evaluate_changes.');
 
 const constraintsSchema = z
   .array(
     z.object({
       stat: z.string().min(1),
-      min: z.number().finite().optional().describe('Smallest allowed value after a step.'),
-      max: z.number().finite().optional().describe('Largest allowed value after a step.'),
-      minDelta: z.number().finite().optional().describe('Smallest allowed change from the build as it is now.'),
-      maxDelta: z.number().finite().optional().describe('Largest allowed change from the build as it is now.'),
+      min: z.number().finite().optional(),
+      max: z.number().finite().optional(),
+      minDelta: z.number().finite().optional(),
+      maxDelta: z.number().finite().optional(),
     }),
   )
   .max(20)
-  .describe('Limits every step keeps when it can (as evaluate_changes `constraints`; deltas from the build as it is now).');
+  .describe('Limits as in evaluate_changes, kept by every step when possible.');
 
 const statsSchema = z.array(z.string().min(1)).min(1).max(30);
 
@@ -726,17 +724,13 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
     'plan_passive_points',
     {
       description:
-        `Plan how to spend several passive points (1-${MAX_PLAN_POINTS}): repeatedly picks the unallocated node (with its PoB path from the tree, at most \`maxPathCost\` points per step) that gains the most \`optimizeFor\` stat (default CombinedDPS) or \`objective\` score per point, allocates it on a temporary copy of the tree, and searches again from there, until the points are spent or nothing improves. ` +
-        "Every candidate is evaluated through Path of Building's own calculator (as find_best_next_nodes), and each step's numbers are read from the recalculated tree, so `after` is what applying the plan gives. NOTHING IS APPLIED and nothing is pushed to undo. " +
-        'Returns `steps` in order (node, `path` = the nodes the step allocates in join order, `points`, cumulative `pointsUsed`, `gain`, `gainPerPoint`, the focus stats `after` the step), `gain` (total), `before` / `after` / `delta` of the key stats, `nodeIds` (join order), and ready-to-use arguments: `applyChanges` (one undoable apply_changes variant) and `allocateNodes` (allocate_nodes). ' +
-        '`constraints` (as evaluate_changes) are kept by every step when possible (`violates` lists any broken); `beamWidth` 2-3 keeps several partial plans (slower, sometimes better than greedy); `includeMasteries` also considers each free effect of reachable masteries; `excludeNodes` (ids or names) are never allocated, nor paths through them. Jewel sockets, ascendancy nodes and class starts are skipped. ' +
-        `Nodes needing a full recalculation are capped (\`skippedSlow\`), and the search stops after ${PLAN_TIME_BUDGET_MS / 1000} s with the steps applied by then (\`truncated\`); \`stoppedEarly\` says why fewer points were used, \`pointsRemaining\` the unspent points before and after, \`warnings\` anything doubtful (a constraint stat that is not a number, more points than the build has left). ` +
-        `The call holds the engine for its whole duration (about 1 s per step greedy, up to ${PLAN_TIME_BUDGET_MS / 1000} s): other tool calls wait for it. ` +
-        'An unknown `optimizeFor`, an objective with no usable weighted stat, or an unknown `excludeNodes` entry is refused.' +
-        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
+        'Plan how to spend several passive points: takes the node with the best gain per point (path included), then searches again from the new tree, until the points are spent or nothing improves. For one step use find_best_next_nodes. ' +
+        'The build is not changed. To keep the plan, pass `applyChanges` to apply_changes. It is a good plan, not proven to be the best one. ' +
+        'Jewel sockets and ascendancy nodes are left out; `skippedSlow` counts nodes that were not measured. `pointsRemaining.after` below 0: more points than the build has. Pass on `warnings` and `violates`. ' +
+        `Takes about 1 s per step, at most ${PLAN_TIME_BUDGET_MS / 1000} s (\`truncated\`: stopped by time); other calls wait meanwhile.`,
       inputSchema: {
-        points: z.number().int().min(1).max(MAX_PLAN_POINTS).describe('Passive points to spend.'),
-        optimizeFor: z.string().min(1).optional().describe('Stat key to maximize (default "CombinedDPS"); not with `objective`.'),
+        points: z.number().int().min(1).max(MAX_PLAN_POINTS),
+        optimizeFor: z.string().min(1).optional().describe('Stat key (default CombinedDPS).'),
         objective: objectiveSchema.optional(),
         constraints: constraintsSchema.optional(),
         maxPathCost: z
@@ -745,16 +739,16 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
           .min(1)
           .max(MAX_PLAN_PATH_COST)
           .optional()
-          .describe(`Largest path cost of one step in points (default ${DEFAULT_PLAN_PATH_COST}): a notable that far away is reachable in one step.`),
-        beamWidth: z.number().int().min(1).max(MAX_BEAM_WIDTH).optional().describe('1 (default): greedy; 2-3: keep that many partial plans (that many times slower).'),
-        includeMasteries: z.boolean().optional().describe('[PoE1 only] Also consider allocating reachable masteries with each effect no other mastery has (default false).'),
-        excludeNodes: z.array(nodeRef).max(100).optional().describe('Node ids or names (every node of that name) never to allocate.'),
+          .describe(`Most points one step may cost, path included (default ${DEFAULT_PLAN_PATH_COST}).`),
+        beamWidth: z.number().int().min(1).max(MAX_BEAM_WIDTH).optional().describe('1 (default): follow one plan; 2-3: keep that many side by side (slower, sometimes better).'),
+        includeMasteries: z.boolean().optional().describe('[PoE1 only] Also try mastery effects (default false).'),
+        excludeNodes: z.array(nodeRef).max(100).optional().describe('Ids or names never to allocate, not on a path either.'),
         weaponSet: weaponSetSchema
           .optional()
-          .describe("[PoE2 only] Plan in weapon set 1, 2 or 3 (when available): every step is allocated there (its budget is that weapon set's points; keystones and jewel sockets are skipped). Omitted: the main tree."),
+          .describe('[PoE2 only] Spend the points of this weapon set (3 only when unlocked). Default: the main tree.'),
         attribute: attributeSchema
           .optional()
-          .describe("[PoE2 only] The attribute every attribute node of the plan gets. Omitted: path attribute nodes get Path of Building's default (Strength) and an attribute node as a step is tried as each attribute."),
+          .describe('[PoE2 only] For every attribute node. Default: "str" on paths, the best one for a node picked itself.'),
       },
     },
     (args, session) => session.planPassivePoints(args),
@@ -764,16 +758,13 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
     'plan_respec',
     {
       description:
-        'Plan a respec from the current passive tree to a target node set: `target` (ids or names; a name must be unique) is what should be allocated afterwards. Allocated nodes not in the target are removed (with PoB\'s dependents) unless they are class starts, ascendancy nodes (with `keepAscendancy`, default true) or needed to connect kept nodes; unallocated target nodes are then allocated with PoB\'s shortest paths, nearest first. ' +
-        "The change is applied to a temporary copy of the tree and recalculated by Path of Building, then the tree is restored exactly: NOTHING IS APPLIED and nothing is pushed to undo. " +
-        'Returns `removed` / `added` (net; counts in `removedCount` / `addedCount`), `points` (before, after, net, refunded, spent, max, remaining, ascendancy), `before` / `after` / `delta` of the key stats, and ready-to-use arguments: `applyChanges` (one undoable apply_changes variant: `deallocate` then `allocate`, in order), or `deallocateNodes` then `allocateNodes`. A target equal to the current tree gives `unchanged: true`. ' +
-        'Refused (nothing computed) when a target node is unknown, a name several nodes share, no path reaches it (another class\'s ascendancy), an unallocated mastery (allocate it afterwards with allocate_nodes `masteries`), or two options of one choice. ' +
-        "PoE2: nodes kept stay in their weapon set, while new nodes go on the main tree and new attribute nodes get Path of Building's default, Strength (switch them afterwards with set_attribute_nodes)." +
-        ' ' + CHARM_LIMIT_REFUSAL_NOTE,
+        'Plan a respec from the current passive tree to `target`, the full set of nodes to end up with: which nodes to remove and add, the points, and the stat change. The build is not changed. To keep it, pass `applyChanges` to apply_changes. ' +
+        'Nodes missing from `target` are removed unless they connect kept ones; missing target nodes are added by the shortest paths. ' +
+        'New masteries are refused: add them afterwards with allocate_nodes. PoE2: new nodes go on the main tree, new attribute nodes are Strength.',
       inputSchema: {
-        target: z.array(nodeRef).min(1).max(MAX_RESPEC_TARGET).describe('Node ids or unique names that should be allocated after the respec (allocated masteries keep their effect).'),
-        keepAscendancy: z.boolean().optional().describe('Keep every allocated ascendancy node (default true); false removes those not in `target`.'),
-        stats: statsSchema.optional().describe(`Stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}).`),
+        target: z.array(nodeRef).min(1).max(MAX_RESPEC_TARGET).describe('Node ids or unique names, including the nodes to keep.'),
+        keepAscendancy: z.boolean().optional().describe('Keep ascendancy nodes that are not in `target` (default true).'),
+        stats: statsSchema.optional().describe('Stat keys (default as in evaluate_changes).'),
       },
     },
     async (args, session) => {

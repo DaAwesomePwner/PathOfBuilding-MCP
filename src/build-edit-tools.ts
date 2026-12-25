@@ -149,13 +149,11 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'apply_changes',
     {
       description:
-        'Apply one what-if variant to the build and keep it: exactly the variant format evaluate_changes takes (passive nodes to allocate / deallocate by name or id, `masteries` [{node, effect}], items to equip or unequip, flask slots to turn on or off (`flasks` [{slot, active}]), gem changes, config options, `mainSkill` {group, activeSkill?, statSet? (PoE2)}; `label` is optional and echoed back), ' +
-        'applied in the same order (config, gems, items, flasks, nodes and masteries, main skill) and as ONE undo step, so a winning evaluate_changes variant can be committed as-is with the stats evaluate_changes reported for it. PERMANENTLY mutates the build (undo_last_change reverts the whole variant; export_build includes it). ' +
-        'The whole variant is checked first and refused with an error (nothing changes) if any node is unknown, ambiguous, already allocated, unreachable or a mastery listed in `allocate` (masteries go in `masteries`), a mastery effect is not offered by that mastery or already chosen on another one, an item does not fit its slot or cannot be parsed, an item would go in a flask slot left inactive or a `flasks` slot is empty or not a flask slot, a gem name or group / gem index is wrong (indices refer to the group as it is when that change applies), a gem change targets a group granted by an item or the passive tree, a config key is unknown, or the main skill group has no such active skill. ' +
-        "Returns the nodes `added` (each allocation with its path, tree side first) and `removed`, the `masteries` given an effect, the `mainSkill` when set, the points used / refunded and the tree's point totals when nodes changed, and the before/after stat diff (as swap_item, `ignoredMods` included). " +
-        "Path of Exile 2: `levelChanged` lists gem `set` changes whose kept level the new gem lacks (it gets its natural maximum), `statSet` the main skill's stat set when `mainSkill.statSet` chose one; a variant that leaves more charms active than the build has charm slots (the belt's Charm Slots) is committed with a `note` saying so (Path of Building counts only the first that many by slot, and some versions empty the charm slots a smaller limit removes, which the `note` says too; evaluate_changes refuses such a variant).",
+        'Make one variant part of the build, in exactly the format evaluate_changes takes, as one step. Changes the build; undo_last_change reverts it. ' +
+        'Try it with evaluate_changes first: the stats come out the same. The whole variant is checked before anything changes, so a refused one changes nothing. ' +
+        'Returns nodes added and removed, points and the stat change. Pass on `note` (PoE2: for example charms that no longer count) and `ignoredMods` (item lines Path of Building does not count).',
       inputSchema: {
-        variant: variantSchema.describe('One variant, as in evaluate_changes `variants`.'),
+        variant: variantSchema,
       },
     },
     async ({ variant }, session) => {
@@ -174,10 +172,8 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'create_socket_group',
     {
       description:
-        'Add a new socket group (skill setup) to the build, after the existing groups, and return its index, its gems and the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes it). ' +
-        "Gems are given by name (abbreviations as lookup_gem takes them), level defaults to 20 on Path of Exile 1 (PoB caps a level the gem cannot have) and to the gem's natural maximum on Path of Exile 2 (a level the gem does not have is refused; support gems have one level), quality to 0. `setAsMain: true` also makes it the main skill group. " +
-        "Path of Exile 2: `statSet` picks an active gem's stat set (index or label, see lookup_gem `statSets`); the reply carries `warnings` when Path of Building would warn (a lineage support socketed more than once in the build, more skill groups than skill slots). " +
-        'Refused without changing anything when a gem is unknown. Edit its gems afterwards with apply_changes (gem ops on the returned group index).',
+        'Add a skill with its supports as a new socket group, and return its index and the stat change. Changes the build; undo_last_change reverts it. ' +
+        'DPS stays that of the main skill unless `setAsMain` (in a build without skills the first group is the main one). Change its gems later with apply_changes. PoE2: pass on `warnings`.',
       inputSchema: {
         gems: z
           .array(
@@ -186,16 +182,16 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
               level: gemLevel.optional(),
               quality: gemQuality.optional(),
               enabled: z.boolean().optional(),
-              statSet: statSetArg.optional().describe("[PoE2 only] The active gem's stat set: a 1-based index or its label (lookup_gem `statSets`)."),
+              statSet: statSetArg.optional().describe('[PoE2 only] Index or label (lookup_gem `statSets`).'),
             }),
           )
           .min(1)
           .max(MAX_VARIANT_GEMS)
-          .describe('The gems, in order (active skill gems and supports).'),
-        slot: z.enum(GROUP_SLOTS).optional().describe('Item slot (default none). Weapon 1 Set 3 and Weapon 2 Set 3 require a PoE2 build with a third weapon set unlocked.'),
-        label: z.string().max(MAX_LABEL).optional().describe('Group label (default none: PoB names it after its active skills).'),
-        enabled: z.boolean().optional().describe('Whether the group is enabled (default true).'),
-        setAsMain: z.boolean().optional().describe('Make it the main skill group (default false).'),
+          .describe('Active skill and supports by name. Default level: PoE1 20, PoE2 the highest natural level (supports have one); default quality 0.'),
+        slot: z.enum(GROUP_SLOTS).optional().describe('Default none. The "Set 3" slots need a PoE2 build with a third weapon set.'),
+        label: z.string().max(MAX_LABEL).optional(),
+        enabled: z.boolean().optional().describe('Default true.'),
+        setAsMain: z.boolean().optional().describe('Default false.'),
       },
     },
     async (args, session) => {
@@ -209,11 +205,10 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'delete_socket_group',
     {
       description:
-        'Delete a socket group from the build and return the deleted group, the main skill group after the change and the before/after stat diff. PERMANENTLY mutates the build (use undo_last_change to revert). ' +
-        'Every group after it moves up by one index (re-read indices with list_skill_groups before using them again). Deleting the main skill group makes the group that takes its place (the last group, if it was last) the main one. ' +
-        'A group granted by an item or the passive tree is refused (remove the item or node instead), as is an index with no group. Path of Exile 2: the reply carries `warnings` when Path of Building still warns (see create_socket_group).',
+        'Delete a socket group and return the stat change. Changes the build; undo_last_change reverts it. ' +
+        'Every later group moves up one index, so read list_skill_groups again. Deleting the main group makes the one that takes its place the main skill.',
       inputSchema: {
-        group: z.number().int().positive().describe('1-based socket group index from list_skill_groups.'),
+        group: z.number().int().positive().describe('1-based, from list_skill_groups.'),
       },
     },
     async ({ group }, session) => {
@@ -226,13 +221,12 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_main_skill',
     {
       description:
-        "Make a socket group the build's main skill group (the skill get_stats and the DPS numbers describe) and, with `activeSkill`, pick which of its active skills is the main one when it has several (1-based, in the group's order). Returns the main group, the main skill and the before/after stat diff. " +
-        "Path of Exile 2: `statSet` picks the stat set that skill uses, as the stat set list under the main skill in Path of Building's sidebar does (a 1-based index or a label, case-insensitive; list_skill_groups shows each active gem's `statSets` and `statSet`); the reply carries `statSet` {index, label, options}, and a request that changes nothing is reported `unchanged` (nothing pushed to undo). " +
-        'PERMANENTLY mutates the build (use undo_last_change to revert). A group with no enabled active skill gem, an out-of-range index or a stat set the skill does not have is refused without changing anything.',
+        'Choose the skill the DPS numbers are for: a socket group and, when it has several active skills, which one. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
+        "To see another skill's DPS only once, use evaluate_changes `mainSkill`.",
       inputSchema: {
-        group: z.number().int().positive().describe('1-based socket group index from list_skill_groups.'),
-        activeSkill: z.number().int().positive().optional().describe('1-based active skill within the group (default: keep its current choice).'),
-        statSet: statSetArg.optional().describe('[PoE2 only] The skill\'s stat set: a 1-based index or its label (e.g. "Beam").'),
+        group: z.number().int().positive().describe('1-based, from list_skill_groups.'),
+        activeSkill: z.number().int().positive().optional().describe('1-based within the group (default: the current one).'),
+        statSet: statSetArg.optional().describe('[PoE2 only] Index or label, e.g. "Beam" (list_skill_groups `statSets`).'),
       },
     },
     async ({ group, activeSkill, statSet }, session) => {
@@ -254,11 +248,9 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_character_level',
     {
       description:
-        "Set the character level (1-100), as Path of Building's level box does, and return the before/after stat diff (life, mana, energy shield, accuracy, evasion and the enemy level used by the calculations follow the level). " +
-        "The level is in manual mode afterwards (PoB's automatic level-from-passive-points mode is turned off, so the level stays put as passives change). PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes it). " +
-        'The same level already set manually is reported `unchanged` (nothing pushed to undo).',
+        'Set the character level and return the stat change (life, accuracy, the enemy level and so on follow it). Changes the build; undo_last_change reverts it.',
       inputSchema: {
-        level: z.number().int().min(1).max(100).describe('Character level, 1-100.'),
+        level: z.number().int().min(1).max(100),
       },
     },
     async ({ level }, session) => levelResponse(await session.setCharacterLevel(level), (r) => summarize(r, session.game)),
@@ -268,10 +260,9 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_weapon_set',
     {
       description:
-        'Select a weapon set in the Items tab and return the stat diff, selectedWeaponSet and effectiveWeaponSet. ' +
-        'PoE2 may use a different set for the main skill. This preserves skill restrictions and reports any override in a note. ' +
-        'The selection persists in export_build. An unchanged selection adds no undo step. ' + UNDO,
-      inputSchema: { weaponSet: weaponSetSchema.describe('1 or 2, or 3 when unlocked in Path of Exile 2.') },
+        'Choose the weapon set the build uses and return the stat change. Changes the build; undo_last_change reverts it. ' +
+        'PoE2: the main skill can still use the other set; `effectiveWeaponSet` is the one that counts.',
+      inputSchema: { weaponSet: weaponSetSchema.describe('3 only on PoE2, when unlocked.') },
     },
     async ({ weaponSet }, session) => {
       const result = await session.setWeaponSet(weaponSet);
@@ -288,15 +279,12 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_flask_active',
     {
       description:
-        "Turn a flask slot (Flask 1-5; Path of Exile 2: Flask 1-2 or a charm slot, Charm 1-3, or up to Charm 6 while the build has that many charm slots) on or off, as the \"Activate this flask\" / \"Activate this charm\" check box beside it in Path of Building's Items tab does, and return the before/after stat diff. " +
-        'Path of Building applies a flask, tincture or charm (its effect, and modifiers that need it in use) only while its slot is active; list_equipped_items / list_valid_slots show each such slot\'s `active` state. ' +
-        'Path of Exile 2: PoB counts at most as many active charms as the build has charm slots (the belt\'s Charm Slots), the first ones by slot; a change that leaves more active is committed with a `note` saying so. ' +
-        'PERMANENTLY mutates the build (use undo_last_change to revert; export_build includes it). A slot already in that state is reported `unchanged` (nothing pushed to undo). ' +
-        'A slot that is not a flask or charm slot, or an empty one (PoB disables the box there), is refused without changing anything. ' +
-        'This is not set_config\'s `flasks` alias (conditionUsingFlask), which only sets the "while using a flask" condition; to try it without committing, use evaluate_changes `flasks` [{slot, active}] or compare_items `activate: true`.',
+        'Turn a flask slot (PoE2: also a charm slot) on or off, as the "Activate this flask" box in Path of Building, and return the stat change. A flask, tincture or charm counts only while its slot is on. Changes the build; undo_last_change reverts it. ' +
+        'To try it first use evaluate_changes `flasks`. The `flasks` buff of toggle_buffs is something else: the "while using a flask" condition. ' +
+        'PoE2: only as many active charms count as the build has charm slots; `note` says when some are left out.',
       inputSchema: {
-        slot: z.string().min(1).describe('"Flask 1" to "Flask 5" (Path of Exile 2: "Flask 1", "Flask 2", "Charm 1" and so on).'),
-        active: z.boolean().describe('true to turn the flask, tincture or charm in the slot on, false to turn it off.'),
+        slot: z.string().min(1).describe('E.g. "Flask 1", PoE2 also "Charm 1".'),
+        active: z.boolean(),
       },
     },
     async ({ slot, active }, session) => flaskResponse(await session.setFlaskActive(slot, active), (r) => summarize(r, session.game)),
@@ -306,15 +294,12 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_ascendancy',
     {
       description:
-        "Change the build's ascendancy, secondary ascendancy (bloodline, on 3.25+ trees) or class, as Path of Building's class / ascendancy dropdowns do, and return what changed, the passives removed, the point totals and the before/after stat diff. " +
-        "Switching ascendancy removes the old ascendancy's passives (PoB keeps only passives that still connect to a start); `None` removes the ascendancy. PERMANENTLY mutates the build (undo_last_change restores the class, ascendancies and every removed passive; export_build includes it). " +
-        "An ascendancy of another class needs `className` too. A class change keeps the allocated passives only when they connect to the new class's start (PoB changes class without asking then); otherwise it is refused unless `allowTreeReset: true` (PoB's Continue: every passive that no longer connects is removed). " +
-        'Unknown names are refused without changing anything, with the choices listed (names ignore case).',
+        "Change the ascendancy, bloodline or class, and return the passives lost, the points and the stat change. A new ascendancy or bloodline removes the passives of the old one. Changes the build; undo_last_change reverts it.",
       inputSchema: {
-        ascendancy: z.string().min(1).max(60).optional().describe('Ascendancy name, e.g. "Elementalist", or "None".'),
-        secondaryAscendancy: z.string().min(1).max(60).optional().describe('Secondary ascendancy (bloodline), e.g. "Aul Bloodline", or "None".'),
-        className: z.string().min(1).max(30).optional().describe('Class name, e.g. "Witch" (only to change class).'),
-        allowTreeReset: z.boolean().optional().describe('Allow a class change that removes the passive tree (default false).'),
+        ascendancy: z.string().min(1).max(60).optional().describe('E.g. "Elementalist", or "None".'),
+        secondaryAscendancy: z.string().min(1).max(60).optional().describe('[PoE1 only] Bloodline, e.g. "Aul Bloodline", or "None".'),
+        className: z.string().min(1).max(30).optional().describe('E.g. "Witch"; also needed for an ascendancy of another class.'),
+        allowTreeReset: z.boolean().optional().describe('Accept that a class change removes passives which do not connect to the new start (default false: refused).'),
       },
     },
     async (args, session) => ascendancyResponse(await session.setAscendancy(args), (r) => summarize(r, session.game)),

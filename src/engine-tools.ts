@@ -14,28 +14,21 @@ export function registerEngineTools(tools: ToolRegistrar, engines: EngineRegistr
     'configure_pob_path',
     {
       description:
-        'Point the server at the user\'s Path of Building Community install for Path of Exile 1 ("Path of Building Community") or Path of Exile 2 ("Path of Building Community (PoE2)") and (re)start that game\'s engine. ' +
-        'Validates the folder (must contain Launch.lua + Modules/Build.lua, or src/ for a source clone; an install of the other game than `game` is rejected), ' +
-        'saves it to the server\'s config file so it is remembered across restarts, and returns the detected PoB version and `game`. ' +
-        'Use when another tool reports that Path of Building is not configured — ask the user for the folder first. ' +
-        'A loaded build is carried over to the new engine; undo history is cleared.',
+        'Tell the server where Path of Building Community is installed, for Path of Exile 1 or for Path of Exile 2 ("Path of Building Community (PoE2)"), and start that game\'s engine. The path is remembered. ' +
+        'Use it when a tool says Path of Building is not configured; ask the user for the folder first. A loaded build is carried over; undo history is cleared.',
       inputSchema: {
         pobPath: z
           .string()
           .min(1)
-          .describe('PoB install folder, e.g. C:\\Users\\me\\AppData\\Roaming\\Path of Building Community. Pass the literal path: ~ is expanded, environment variables (%VAR%, $VAR) are not.'),
+          .describe('Folder that contains Launch.lua (or a source clone), e.g. C:\\Users\\me\\AppData\\Roaming\\Path of Building Community. Environment variables (%VAR%, $VAR) are not expanded.'),
         luajitPath: z
           .string()
           .optional()
-          .describe(
-            'Optional full path to the luajit binary itself: an existing file whose name starts with "luajit" (e.g. luajit.exe). ' +
-              'THE SERVER EXECUTES THIS FILE — only pass a path the user gave you. Needed on Windows when LuaJIT is not on PATH ' +
-              '(the PoB installer does not ship luajit.exe). Environment variables are not expanded.',
-          ),
+          .describe('Full path to the luajit program (file name starting with "luajit"), only needed when a tool says it was not found. THE SERVER RUNS THIS FILE: only pass a path the user gave you.'),
         game: z
           .enum(['poe1', 'poe2'])
           .optional()
-          .describe('Which game this install is for (default: detected from the folder).'),
+          .describe('Default: detected from the folder.'),
       },
     },
     async ({ pobPath, luajitPath, game }) => engines.configure(pobPath, luajitPath, game),
@@ -45,13 +38,10 @@ export function registerEngineTools(tools: ToolRegistrar, engines: EngineRegistr
     'get_engine_info',
     {
       description:
-        'Report the engine state: status (unconfigured/starting/ready/stopped/failed/stale/updating), Path of Building version, ' +
-        'PoB and LuaJIT paths and where they came from, install layout, whether PoB was updated on disk since the engine ' +
-        'started, the config file location, and basic info (incl. tree version fields when available) about the loaded build. ' +
-        'Top-level fields are for `game` (default: the active game, else poe1); `otherEngine` holds the other game\'s engine; `activeGame` is the game of the last load_build / new_build. ' +
-        'Never starts an engine.',
+        'Engine status (ready, unconfigured, stale, failed and so on), Path of Building version, paths, config file and loaded build. ' +
+        'The top level is for `game`, `otherEngine` for the other game. Works without a configured engine and starts nothing.',
       inputSchema: {
-        game: z.enum(['poe1', 'poe2']).optional().describe('Which game\'s engine to report at the top level (default: the active game).'),
+        game: z.enum(['poe1', 'poe2']).optional().describe('Default: the active game.'),
       },
     },
     async ({ game }) => engines.info(game),
@@ -61,11 +51,10 @@ export function registerEngineTools(tools: ToolRegistrar, engines: EngineRegistr
     'reload_engine',
     {
       description:
-        'Restart the LuaJIT engine against the Path of Building install currently on disk — use after PoB updates itself ' +
-        '(e.g. a new league patch) or when a tool reports the install changed. The current build is exported and reloaded ' +
-        'into the new engine; undo history and stat snapshots are cleared, and reset_build will return to the reloaded state.',
+        'Restart the engine on the Path of Building now on disk: after it updated itself, or when a tool says the install changed. ' +
+        'The loaded build is kept, but undo history and stat snapshots are cleared, and reset_build then returns to the build as it is now.',
       inputSchema: {
-        game: z.enum(['poe1', 'poe2']).optional().describe('Which game\'s engine to restart (default: the active game).'),
+        game: z.enum(['poe1', 'poe2']).optional().describe('Default: the active game.'),
       },
     },
     async ({ game }) => {
