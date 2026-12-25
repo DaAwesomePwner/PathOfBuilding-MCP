@@ -6775,6 +6775,17 @@ local DISPATCH = {
 		-- `warnings` (PoE2): Path of Building's skill warnings (lua/poe2/skills.lua).
 		handler = function(_cmd) return { groups = getSocketGroups(), warnings = gameCompat.skillWarnings() } end,
 	},
+	-- The active skills PoB makes from a socket group, as the index of the gem
+	-- each comes from: what `mainSkill.activeSkill` counts.
+	getGroupActiveSkills = {
+		handler = function(cmd)
+			local group = buildEdit.groupAt(cmd.group)
+			local indexOf, gems = { }, { }
+			for i, gem in ipairs(group.gemList or { }) do indexOf[gem] = i end
+			for i, entry in ipairs(buildEdit.activeEffects(group)) do gems[i] = indexOf[entry.gem] end
+			return { gems = gems }
+		end,
+	},
 	getGemByName = {
 		handler = function(cmd)
 			local gem, errMsg = getGemByNameImpl(cmd.name)

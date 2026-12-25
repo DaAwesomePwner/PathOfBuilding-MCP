@@ -1,6 +1,12 @@
 // find_optimal_links on the read-only probe engine (src/probe.ts, lua/probe.lua).
 //
-// Every evaluation is one probe variant that rebuilds the main socket group
+// The group searched is the one holding the active skill: the main group when
+// the skill is there, else the first other enabled group with it that is not
+// granted by an item or the tree (every evaluation then makes the skill the main
+// one, so DPS and baseline are its own, not the build's main skill's), else the
+// main group, with a `note` that the baseline is another skill's.
+//
+// Every evaluation is one probe variant that rebuilds that group
 // as [active skill, locked supports..., candidate supports...], each gem at
 // its natural maximum level capped at 20 (20 for most; 3 for Empower and the
 // like) and quality 20 (a `clear` op, then `add` ops: what
@@ -17,6 +23,8 @@
 //      budget allows), and then the best combination found is improved by
 //      pairwise swaps (each member against each other pool support) until no
 //      swap improves it or MAX_COMBINATIONS are evaluated.
+// Only CombinedDPS is ranked, so the best combination is evaluated once more for
+// what else it changes (`statChanges`, `warnings`; src/link-tradeoffs.ts).
 // The build never changes; nothing is pushed to the undo stack or the journal.
 // Callers hold the session lock.
 //
@@ -44,8 +52,10 @@
 
 import type { GemDataInfo, SkillGroupInfo } from './build-session.js';
 import type { Game } from './game.js';
+import { isMuchSlower, slowWarning, statChanges, TRADEOFF_STATS, type StatChange } from './link-tradeoffs.js';
+import type { Stats } from './lua-bridge.js';
 import { sharesFamily } from './poe2-skills.js';
-import { MAX_PROBE_VARIANTS, type ProbeGemChange, type ProbeRequest, type ProbeResponse } from './probe.js';
+import { MAX_PROBE_VARIANTS, type ProbeGemChange, type ProbeRequest, type ProbeResponse, type ProbeVariant } from './probe.js';
 import { toNumber } from './stat-values.js';
 import { UserError } from './validation.js';
 
@@ -63,6 +73,7 @@ export const FAMILY_ALTERNATES = 3;
 /** The probe takes at most this many gem changes per variant (lua/probe.lua MAX_GEM_CHANGES). */
 const MAX_GEM_CHANGES = 20;
 const STAT = 'CombinedDPS';
+const SEARCH_STATS = [STAT, 'Speed'];
 
 export interface LinkSearchDeps {
   send<T>(command: object): Promise<T>;
@@ -87,23 +98,31 @@ export interface OptimalLinksResult {
   activeSkill: string;
   lockedSupports: string[];
   bestCombination: string[];
-  /** CombinedDPS with the main group set to the active skill, the locked supports and bestCombination. */
+  /** CombinedDPS of the active skill with its group (`mainGroup`) set to the active skill, the locked supports and bestCombination. */
   bestDPS: number;
-  /** CombinedDPS of the build as it is (the current main group). */
+  /** CombinedDPS of the active skill as the build has it; of the current main skill (`note` says so) when the build does not have it enabled. */
   baselineDPS: number;
   /** bestDPS - baselineDPS. */
   dpsDelta: number;
-  /** The main socket group the combinations replace (1-based) and its gems now. */
+  /** The socket group the combinations replace (1-based; the active skill's group, else the main one) and its gems now. */
   mainGroup: { index: number; gems: string[] };
-  /** The main group as evaluated for bestDPS: the active skill, the locked supports, bestCombination, with levels. */
+  /** That group as evaluated for bestDPS: the active skill, the locked supports, bestCombination, with levels. */
   bestGroup: Array<{ name: string; level: number; quality: number; statSet?: number; corruptLevel?: number }>;
-  /** PoE2: the main group was rebuilt instead of keeping its active gem as it is (see the header). */
+  /** The group searched is not the main one, the baseline is another skill's, or (PoE2) the group was rebuilt instead of keeping its active gem as it is (see the header). */
   note?: string;
+  /** What bestGroup changes besides DPS: the stats that differ from `statChangesFrom`. */
+  statChanges: Record<string, StatChange>;
+  statChangesFrom: string;
+  /** Downsides the DPS ranking hides (the skill used far less often). */
+  warnings?: string[];
+  /** With that warning: the best evaluated combination that keeps more than half the uses per second. */
+  fasterAlternative?: { combo: string[]; dps: number; speed?: number };
   /** PoE2: lineage supports of bestGroup also socketed in another enabled group (Path of Building allows one of each). */
   lineageConflict?: Array<{ name: string; groups: number[] }>;
   /** The pool: the best single supports (active skill + locked supports + that one), best first. */
   singleSupportDPS: Array<{ name: string; dps: number }>;
-  topAlternatives: Array<{ combo: string[]; dps: number }>;
+  /** `speed`: uses per second. */
+  topAlternatives: Array<{ combo: string[]; dps: number; speed?: number }>;
   search: {
     /** "exhaustive": every combination of the pool; "exhaustive+swap": every combination of the best `exhaustiveOver` singles, then pairwise swaps with the rest of the pool. */
     method: 'exhaustive' | 'exhaustive+swap';
@@ -183,6 +202,12 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   const groups = (await deps.send<{ groups: SkillGroupInfo[] }>({ cmd: 'getSocketGroups' })).groups ?? [];
   let mainIndex = groups.findIndex((g) => g.isMainGroup);
   if (mainIndex < 0) mainIndex = 0;
+  const buildMainIndex = mainIndex;
+  const holds = (g: SkillGroupInfo | undefined): boolean => g?.gems.some((gem) => gem.enabled && gem.name === active.name) ?? false;
+  if (!holds(groups[mainIndex])) {
+    const own = groups.findIndex((g) => g.enabled && !g.source && holds(g));
+    if (own >= 0) mainIndex = own;
+  }
   const main = groups[mainIndex];
   if (!main) throw new UserError('The build has no skill groups');
   if (main.source) {
@@ -190,7 +215,26 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   }
   const group = mainIndex + 1;
 
-  // PoE2: the active skill gem of the main group, kept as it is (see the header); a disabled one (`source`)
+  // The active skill among those PoB makes from the group (`mainSkill.activeSkill` counts them): `now` in the
+  // group as it is, `then` once its other gems are gone (a gem can grant several; the selected one is kept).
+  const inGroup = main.gems.find((g) => g.enabled && g.name === active.name);
+  let now: { group: number; activeSkill: number } | undefined;
+  let then: { group: number; activeSkill: number } | undefined;
+  let isBuildMain = false;
+  if (inGroup) {
+    const listedSkills = (await deps.send<{ gems: unknown }>({ cmd: 'getGroupActiveSkills', group })).gems;
+    const skills = (Array.isArray(listedSkills) ? listedSkills : []) as number[];
+    const selected = Math.min(main.mainActiveSkill ?? 1, skills.length) - 1;
+    const isSelected = skills[selected] === inGroup.index;
+    const first = skills.indexOf(inGroup.index);
+    if (first >= 0) {
+      now = { group, activeSkill: (isSelected ? selected : first) + 1 };
+      then = { group, activeSkill: now.activeSkill - first };
+      isBuildMain = isSelected && mainIndex === buildMainIndex;
+    }
+  }
+
+  // PoE2: the active skill gem of the group, kept as it is (see the header); a disabled one (`source`)
   // lends its level, quality and stat set to the gem added in its place.
   const source = poe2 ? (main.gems.find((g) => !g.isSupport && g.enabled && g.name === active.name) ?? main.gems.find((g) => !g.isSupport && g.name === active.name)) : undefined;
   const current = source?.enabled ? source : undefined;
@@ -202,13 +246,21 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   if (source?.level !== undefined) levelOf.set(active.name, source.level);
   const corruptionLost = (g: { corruptLevel?: number }): string =>
     g.corruptLevel ? ` but not its corruption level (${g.corruptLevel > 0 ? '+' : ''}${g.corruptLevel}), so the numbers can differ from the group as it is` : '';
+  const groupName = mainIndex === buildMainIndex ? 'main group' : `group ${group}`;
   let rebuiltNote: string | undefined;
   if (current !== undefined && keep === undefined) {
-    rebuiltNote = `The main group has ${main.gems.length} gems, more than one evaluation can remove, so it was rebuilt: ${active.name} keeps its level, quality and stat set${corruptionLost(current)}`;
+    rebuiltNote = `The ${groupName} has ${main.gems.length} gems, more than one evaluation can remove, so it was rebuilt: ${active.name} keeps its level, quality and stat set${corruptionLost(current)}`;
   } else if (source !== undefined && current === undefined) {
     rebuiltNote = `${active.name} is disabled in the main group, so it was evaluated enabled: the group was rebuilt with ${active.name} at its level, quality and stat set${corruptionLost(source)}; the baseline is the build as it is (the gem disabled)`;
   }
-  const noteField = rebuiltNote ? { note: rebuiltNote } : {};
+  let baselineNote: string | undefined;
+  if (now && !isBuildMain) {
+    baselineNote = `${active.name} is not the build's main skill: it was evaluated as the main skill in its own group (${group}), so bestDPS and baselineDPS are its own DPS`;
+  } else if (!now && source === undefined) {
+    baselineNote = `${active.name} is not an enabled skill of a group whose gems can be replaced, so it was evaluated in place of the main group (${group}); baselineDPS is the build's current main skill's DPS, not ${active.name}'s`;
+  }
+  const notes = [baselineNote, rebuiltNote].filter((n) => n !== undefined);
+  const noteField = notes.length > 0 ? { note: notes.join('. ') } : {};
   const gemSpec = (name: string): { name: string; level: number; quality: number; statSet?: number; corruptLevel?: number } => {
     const level = levelOf.get(name) ?? MAX_GEM_LEVEL;
     if (!poe2) return { name, level, quality: GEM_QUALITY };
@@ -226,21 +278,27 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     return { op: 'add', group, ...spec };
   };
 
-  const variant = (supports: string[]): { gems: ProbeGemChange[] } =>
-    keep
-      ? { gems: [...removals, ...[...locked, ...supports].map(addOf)] }
-      : { gems: [{ op: 'clear', group }, ...[active.name, ...locked, ...supports].map(addOf)] };
+  /** The group with the active skill and exactly `supports`. */
+  const groupVariant = (supports: string[]): ProbeVariant => ({
+    gems: keep ? [...removals, ...supports.map(addOf)] : [{ op: 'clear', group }, ...[active.name, ...supports].map(addOf)],
+    ...(then ? { mainSkill: then } : {}),
+  });
+  const variant = (supports: string[]): ProbeVariant => groupVariant([...locked, ...supports]);
 
-  let baselineDPS = 0;
+  /** Speed per evaluated combination (its key), for topAlternatives. */
+  const speeds = new Map<string, number>();
+  const speedKey = (combo: string[]): string => [...combo].sort().join('|');
   /** DPS per combination (null: refused as input); internal errors fail the search. */
   async function evaluate(combos: string[][]): Promise<Array<{ dps: number | null; error?: string }>> {
     const out: Array<{ dps: number | null; error?: string }> = [];
     for (let i = 0; i < combos.length; i += MAX_PROBE_VARIANTS) {
       const chunk = combos.slice(i, i + MAX_PROBE_VARIANTS);
-      const res = await deps.probe({ stats: [STAT], variants: chunk.map(variant) });
-      baselineDPS = toNumber(res.base[STAT]);
+      const res = await deps.probe({ stats: SEARCH_STATS, variants: chunk.map(variant) });
       res.results.forEach((r, j) => {
-        if (r.error === undefined) out.push({ dps: toNumber(r.stats[STAT]) });
+        if (r.error === undefined) {
+          out.push({ dps: toNumber(r.stats[STAT]) });
+          if (typeof r.stats.Speed === 'number') speeds.set(speedKey(chunk[j]), r.stats.Speed);
+        }
         else if (r.userError) out.push({ dps: null, error: r.error });
         else throw new Error(`find_optimal_links: evaluating [${chunk[j].join(', ')}] failed: ${r.error}`);
       });
@@ -248,11 +306,47 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     return out;
   }
 
+  /** The stats of a few variants the search needs in full; a refusal here is an internal error (they were accepted before). */
+  async function measure(variants: ProbeVariant[]): Promise<{ base: Stats; stats: Stats[] }> {
+    const res = await deps.probe({ stats: TRADEOFF_STATS, variants });
+    const failed = res.results.find((r) => r.error !== undefined);
+    if (failed) throw new Error(`find_optimal_links: measuring ${active.name} failed: ${failed.error}`);
+    return { base: res.base, stats: res.results.map((r) => r.stats) };
+  }
+  /** The baseline and what the best combination changes besides DPS. */
+  async function compareBest(
+    combo: string[],
+  ): Promise<{ before: Stats } & Pick<OptimalLinksResult, 'baselineDPS' | 'statChanges' | 'statChangesFrom' | 'warnings'>> {
+    const names = [...locked, ...combo];
+    // Skill stats only compare with the same skill: the group as it is, else the skill without the searched supports.
+    const reference: ProbeVariant[] = isBuildMain ? [] : [now ? { mainSkill: now } : variant([])];
+    const measured = await measure([variant(combo), ...reference]);
+    const best = measured.stats[0];
+    const before = isBuildMain ? measured.base : measured.stats[1];
+    const statChangesFrom = now ? 'the current group' : `${active.name} with ${locked.length > 0 ? 'only the locked supports' : 'no supports'}`;
+    const warnings: string[] = [];
+    if (isMuchSlower(before, best)) {
+      const without = (await measure(names.map((name) => groupVariant(names.filter((n) => n !== name))))).stats;
+      warnings.push(slowWarning(active.name, statChangesFrom, before, best, names.map((name, i) => ({ name, stats: without[i] }))));
+    }
+    return {
+      before,
+      baselineDPS: toNumber((now ? before : measured.base)[STAT]),
+      statChanges: statChanges(before, best),
+      statChangesFrom,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
   const currentGems = main.gems.map((g) => g.name);
   const base = {
     activeSkill: opts.activeSkill,
     lockedSupports: opts.constraints,
     mainGroup: { index: group, gems: currentGems },
+  };
+  const speedOf = (combo: string[]): { speed?: number } => {
+    const speed = speeds.get(speedKey(combo));
+    return speed === undefined ? {} : { speed: Math.round(speed * 100) / 100 };
   };
   const freeSlots = Math.max(0, opts.supportSlots - locked.length);
   /** Supports by name with their families and lineage flag (PoE2). */
@@ -273,16 +367,18 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
   if (freeSlots === 0) {
     const [r] = await evaluate([[]]);
     if (r.dps === null) throw new UserError(r.error ?? 'the combination was refused');
+    const { baselineDPS, before: _before, ...tradeoffs } = await compareBest([]);
     return {
       ...base,
       bestCombination: [],
       bestDPS: r.dps,
       baselineDPS,
       dpsDelta: r.dps - baselineDPS,
+      ...tradeoffs,
       bestGroup: [active.name, ...locked].map(gemSpec),
       ...lineageConflicts(locked),
       singleSupportDPS: [],
-      topAlternatives: [{ combo: [], dps: r.dps }],
+      topAlternatives: [{ combo: [], dps: r.dps, ...speedOf([]) }],
       ...noteField,
       search: { method: 'exhaustive', supportsEvaluated: 0, poolSize: 0, exhaustiveOver: 0, combinationsEvaluated: 1 },
     };
@@ -409,7 +505,13 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     .filter(([, dps]) => dps !== -Infinity)
     .sort((a, b) => b[1] - a[1])
     .slice(0, opts.topAlternatives ?? 5)
-    .map(([key, dps]) => ({ combo: key.split('|'), dps }));
+    .map(([key, dps]) => ({ combo: key.split('|'), dps, ...speedOf(key.split('|')) }));
+  const { baselineDPS, before, ...tradeoffs } = await compareBest(winner.combo);
+  const faster = tradeoffs.warnings
+    ? [...seen.entries()]
+        .filter(([key, dps]) => dps !== -Infinity && !isMuchSlower(before, { Speed: speeds.get(speedKey(key.split('|'))) ?? 0 }))
+        .sort((a, b) => b[1] - a[1])[0]
+    : undefined;
 
   return {
     ...base,
@@ -417,6 +519,8 @@ export async function findOptimalLinks(deps: LinkSearchDeps, opts: LinkSearchOpt
     bestDPS: winner.dps,
     baselineDPS,
     dpsDelta: winner.dps - baselineDPS,
+    ...tradeoffs,
+    ...(faster ? { fasterAlternative: { combo: faster[0].split('|'), dps: faster[1], ...speedOf(faster[0].split('|')) } } : {}),
     bestGroup: [active.name, ...locked, ...winner.combo].map(gemSpec),
     ...lineageConflicts([...locked, ...winner.combo]),
     singleSupportDPS: ranked.slice(0, pool.length),
