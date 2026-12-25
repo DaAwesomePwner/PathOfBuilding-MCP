@@ -422,6 +422,10 @@ async function test11OwnWorth(): Promise<void> {
   const pair = [tiny, await stubbedBenchmark(120, 120)].map(({ benchmark }, i) => ({ slot: `Ring ${i + 1}`, benchmark }));
   foldSameMods(pair);
   assert(pair[1].benchmark.mods?.[0].dpsPct === 20 && pair[1].benchmark.sameModsAs === undefined, `not folded: ${JSON.stringify(pair)}`);
+  // Nor does a row whose mods are worth something else in its slot.
+  const other = [await stubbedBenchmark(120, 120), await stubbedBenchmark(130, 130)].map(({ benchmark }, i) => ({ slot: `Ring ${i + 1}`, benchmark }));
+  foldSameMods(other);
+  assert(other[1].benchmark.mods?.[0].dpsPct === 30 && other[1].benchmark.sameModsAs === undefined, `other worths folded: ${JSON.stringify(other)}`);
   // A row without the worths does not stand in for one with them.
   const rows = [off, await stubbedBenchmark(120, 120), await stubbedBenchmark(120, 120)].map(({ benchmark }, i) => ({ slot: `Ring ${i + 1}`, benchmark }));
   foldSameMods(rows);
