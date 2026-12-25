@@ -7,7 +7,7 @@ import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
-  POE2_DIAGNOSTIC_EXTRA_STATS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
+  HIT_CHECK_STATS, POE2_DIAGNOSTIC_EXTRA_STATS, hitChecksThatMatter, type HitInflictedDPS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
   runPoE2CampaignDiagnostics, runPoE2WeaponDiagnostics,
 } from './poe2-diagnostics.js';
 import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
@@ -15,8 +15,8 @@ import {
   checkVariant,
   committedFingerprint,
   fingerprintDiff,
-  PROBE_CHUNK,
   runProbe,
+  variantChunks,
   withoutNulls,
   type AttributeChoice,
   type AttributeKey,
@@ -1076,24 +1076,23 @@ export class BuildSession {
       const resolver = new NodeNameResolver((command) => this.bridge.send(command));
       const out: Array<{ fallback: boolean; error?: string; userError?: boolean }> = new Array(variants.length);
       const toEngine: number[] = [];
-      const checked: ProbeVariant[] = [];
+      const checked: ProbeVariant[] = new Array(variants.length);
       for (let i = 0; i < variants.length; i++) {
         try {
           const v = await resolveNamedVariant(resolver, variants[i]);
-          checked.push(await checkVariant({ validateConfig: (o) => this.validateConfigOptionsUnlocked(o) }, v));
+          checked[i] = await checkVariant({ validateConfig: (o) => this.validateConfigOptionsUnlocked(o) }, v);
           toEngine.push(i);
         } catch (error) {
           if (!(error instanceof UserError)) throw error;
           out[i] = { fallback: false, error: error.message, userError: true };
         }
       }
-      for (let start = 0; start < toEngine.length; start += PROBE_CHUNK) {
-        const chunk = toEngine.slice(start, start + PROBE_CHUNK);
+      for (const chunk of variantChunks(toEngine, checked)) {
         const res = await this.bridge.send<{ ok: true; results: Array<{ fallback?: boolean; error?: string; userError?: boolean }> }>({
           cmd: 'probe',
           classifyOnly: true,
           stats: [],
-          variants: chunk.map((_, j) => checked[start + j]),
+          variants: chunk.map((i) => checked[i]),
         });
         chunk.forEach((i, j) => {
           const raw = res.results?.[j] ?? {};
@@ -1480,7 +1479,7 @@ export class BuildSession {
         const r = probed.results[i];
         if (r.error !== undefined && !r.userError) throw new Error(`compare_items: candidate ${i}: ${r.error}`);
         const stats = r.error === undefined ? withoutNulls(r.stats) : null;
-        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null, ...(r.ignoredMods ? { ignoredMods: r.ignoredMods.map((line) => line.slice(slot.length + 2)) } : {}) };
+        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null, ...(r.userError ? { userError: true } : {}), ...(r.ignoredMods ? { ignoredMods: r.ignoredMods.map((line) => line.slice(slot.length + 2)) } : {}) };
       });
 
       const bestForKey = (key: string): number | null => {
@@ -2579,11 +2578,13 @@ export class BuildSession {
     });
   }
 
-  async getGemByName(name: string): Promise<GemDataInfo> {
+  /** `describe` adds the gem's `description` and `stats` as PoB's gem tooltip shows them (lookup_gem). */
+  async getGemByName(name: string, describe = false): Promise<GemDataInfo> {
     return this.withLock(async () => {
       const result = await this.bridge.send<{ ok: true; gem: GemDataInfo }>({
         cmd: 'getGemByName',
         name,
+        ...(describe ? { describe } : {}),
       });
       return result.gem;
     });
@@ -3208,6 +3209,8 @@ export class BuildSession {
         ok: true;
         disabledFixed?: FixedCampaignReward[];
         stats: Stats;
+        mainSkillAttack: boolean;
+        hitInflicted: HitInflictedDPS;
         items: EquippedItem[];
         groups: SkillGroupInfo[];
         allocatedNodes: TreeNodeInfo[];
@@ -3244,11 +3247,11 @@ export class BuildSession {
         // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
         checks.push(...runPoE2ResourceDiagnostics(diagStats));
         if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
-        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree));
+        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.hitInflicted));
         if (want('qol')) checks.push(...runPoE2QoLDiagnostics(diagStats));
       } else {
         if (want('defense')) checks.push(...runDefenseDiagnostics(diagStats));
-        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree));
+        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.hitInflicted));
         if (want('qol')) checks.push(...runQoLDiagnostics(snap.groups, snap.items));
       }
 
@@ -3581,9 +3584,8 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   no_buffs: {
-    description: 'Worst-case: no charges, no auras-as-buffs, no flask uptime.',
+    description: "Worst-case buffs: no charges, no onslaught, no fortification. The enemy stays as the build has it.",
     options: {
-      enemyIsBoss: 'None',
       usePowerCharges: false,
       useFrenzyCharges: false,
       useEnduranceCharges: false,
@@ -3721,7 +3723,10 @@ export interface SkillBreakdown {
 }
 
 export interface ItemModLine {
+  /** The line with the value Path of Building uses (its roll and value scaling applied). */
   line: string;
+  /** The unrolled range(s) of a rolled line, before value scaling: "(30-50)". */
+  range?: string;
   crafted: boolean;
   fractured: boolean;
   enchant: boolean;
@@ -3805,6 +3810,10 @@ export interface SlotItem {
   rarity?: string;
   name?: string;
   baseName?: string;
+  /** The rolled mod lines, as list_equipped_items gives them. */
+  implicits?: ItemModLine[];
+  explicits?: ItemModLine[];
+  enchants?: ItemModLine[];
 }
 
 export interface StatDiffResult {
@@ -3828,6 +3837,8 @@ export interface ComparisonCandidate {
   stats: Stats | null;
   diff: StatDiff;
   error: string | null;
+  /** Present with an `error` the item text caused (every candidate error is one; anything else fails the call). */
+  userError?: boolean;
   /** Mod lines of the item Path of Building does not count. */
   ignoredMods?: string[];
 }
@@ -4397,6 +4408,11 @@ export interface GemDataInfo {
   maxLevel?: number;
   statSets?: string[];
   spiritReservation?: number;
+  /** lookup_gem only: PoB's tooltip text, and its other lines at naturalMaxLevel (`statsMore`: lines left out). */
+  description?: string;
+  stats?: string[];
+  statsMore?: number;
+  statsError?: string;
 }
 
 /**
@@ -4658,7 +4674,7 @@ function computeUpgradePriority(dpsLoss: number, ehpLoss: number, baseline: Stat
 }
 
 /** PoB output keys the diagnostics read that the bridge's default stat list does not return. */
-const DIAGNOSTIC_EXTRA_STATS = ['SpellSuppressionChance', 'CritChance', 'HitChance'] as const;
+const DIAGNOSTIC_EXTRA_STATS = ['SpellSuppressionChance', ...HIT_CHECK_STATS] as const;
 
 function pct(n: Stats[string]): number {
   return Math.round(toNumber(n));
@@ -4727,25 +4743,30 @@ function runOffenseDiagnostics(
   stats: Stats,
   groups: SkillGroupInfo[],
   tree: PassiveTreeInfo,
+  mainSkillAttack: boolean,
+  inflicted: HitInflictedDPS,
 ): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  if (crit > 5 && crit < 40 && !hasRT) {
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, inflicted);
+  if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
-      message: `Low crit chance (${crit.toFixed(1)}%) without Resolute Technique`,
-      suggestion: 'Either invest in crit (50%+ effective) or take Resolute Technique.',
+      message: `Low crit chance (${crit.toFixed(1)}%)${matters.resolute ? ' without Resolute Technique' : ''}`,
+      suggestion: matters.resolute
+        ? 'Either invest in crit (50%+ effective) or take Resolute Technique.'
+        : 'Either invest in crit (50%+ effective) or spend on other damage instead.',
     });
   }
   const hit = toNumber(stats.HitChance ?? 100);
-  if (hit < 95 && !hasRT) {
+  if (matters.accuracy && hit < 95 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
       message: `Low hit chance (${hit.toFixed(0)}%)`,
-      suggestion: 'Add accuracy on gear/tree or take Resolute Technique.',
+      suggestion: `Add accuracy on gear/tree${matters.resolute ? ' or take Resolute Technique' : ''}.`,
     });
   }
   for (const group of groups) {

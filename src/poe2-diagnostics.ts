@@ -10,7 +10,8 @@
  *   - Spirit or Mana reserved past the pool is critical (category
  *     `resources`, under every focus).
  *   - Gem advice names uncut gems; the crit / hit / life / ES heuristics are
- *     PoE1's numbers.
+ *     PoE1's numbers. hitChecksThatMatter (both games) decides whether the
+ *     main skill's damage depends on crit and accuracy at all.
  *   - The PoE1 quality-of-life checks (Flame Dash, guard skills) do not
  *     apply; unreserved Spirit is noted instead.
  */
@@ -18,9 +19,52 @@ import type { DiagnosticCheck, EquippedItem, PassiveTreeInfo, SkillGroupInfo, We
 import type { FixedCampaignReward, Stats } from './lua-bridge.js';
 import { toNumber } from './stat-values.js';
 
+/** PoB output keys the crit and hit checks read, on both games. */
+export const HIT_CHECK_STATS = [
+  'CritChance', 'HitChance', 'AccuracyHitChance',
+  'TotalDPS', 'ImpaleDPS', 'MirageDPS', 'TotalDot', 'TotalDotDPS',
+] as const;
+
+/** Least share of the main skill's DPS that must depend on crit / accuracy for its check to be reported. */
+const MIN_DEPENDENT_SHARE = 0.2;
+
+/**
+ * DPS the main skill's hits deal besides TotalDPS and ImpaleDPS, from the
+ * bridge (`gameCompat.hitInflictedDPS`): the ailments they inflict (with the
+ * ground made from an ignite or poison), those of them that crits raise, and
+ * the hits of its mirages (MirageDPS also has their damage over time).
+ */
+export interface HitInflictedDPS { ailments: number; critAilments: number; mirageHits: number }
+
+/**
+ * Which hit checks concern the main skill: each part's share of the skill's
+ * total DPS (TotalDPS + ImpaleDPS + MirageDPS + TotalDotDPS; PoB multiplies
+ * culling and the like onto all of it alike). Crit changes hits and
+ * `critAilments`; landing a hit, hits and all `ailments`. Everything else
+ * (the skill's own damage over time, ground effects, corrupting blood, decay)
+ * depends on neither. Only attacks use accuracy (AccuracyHitChance leaves out
+ * the enemy's block chance, which HitChance has). `resolute`: Resolute
+ * Technique is an option, i.e. an attack whose ailments from crits do not
+ * outweigh its hits.
+ */
+export function hitChecksThatMatter(stats: Stats, attack: boolean, inflicted: HitInflictedDPS): { crit: boolean; accuracy: boolean; resolute: boolean } {
+  const n = (key: string): number => Math.max(0, toNumber(stats[key] ?? 0));
+  const direct = n('TotalDPS') + n('ImpaleDPS');
+  const total = direct + n('MirageDPS') + Math.max(n('TotalDotDPS'), n('TotalDot'));
+  const hits = direct + Math.min(inflicted.mirageHits, n('MirageDPS'));
+  const ailments = Math.min(inflicted.ailments, total - hits);
+  const critAilments = Math.min(inflicted.critAilments, ailments);
+  const enough = (part: number): boolean => total > 0 && part / total >= MIN_DEPENDENT_SHARE;
+  return {
+    crit: enough(hits + critAilments),
+    accuracy: attack && toNumber(stats.AccuracyHitChance ?? stats.HitChance ?? 100) < 95 && enough(hits + ailments),
+    resolute: attack && critAilments <= hits,
+  };
+}
+
 /** PoB-PoE2 output keys the checks read besides the bridge's default stat list. */
 export const POE2_DIAGNOSTIC_EXTRA_STATS = [
-  'CritChance', 'HitChance',
+  ...HIT_CHECK_STATS,
   'MissingFireResist', 'MissingColdResist', 'MissingLightningResist',
   'SpiritUnreserved', 'Spirit', 'ManaUnreserved',
   'EvadeChance', 'DeflectChance', 'EffectiveBlockChance',
@@ -150,25 +194,28 @@ export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
   return out;
 }
 
-export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo): DiagnosticCheck[] {
+export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo, mainSkillAttack: boolean, inflicted: HitInflictedDPS): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  if (crit > 5 && crit < 40 && !hasRT) {
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, inflicted);
+  if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
-      message: `Low critical hit chance (${crit.toFixed(1)}%) without Resolute Technique`,
-      suggestion: 'Either invest in critical hits (50%+ effective) or take Resolute Technique.',
+      message: `Low critical hit chance (${crit.toFixed(1)}%)${matters.resolute ? ' without Resolute Technique' : ''}`,
+      suggestion: matters.resolute
+        ? 'Either invest in critical hits (50%+ effective) or take Resolute Technique.'
+        : 'Either invest in critical hits (50%+ effective) or spend on other damage instead.',
     });
   }
   const hit = toNumber(stats.HitChance ?? 100);
-  if (hit < 95 && !hasRT) {
+  if (matters.accuracy && hit < 95 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
       message: `Low hit chance (${hit.toFixed(0)}%)`,
-      suggestion: 'Add accuracy on gear/tree or take Resolute Technique.',
+      suggestion: `Add accuracy on gear/tree${matters.resolute ? ' or take Resolute Technique' : ''}.`,
     });
   }
   for (const group of groups) {

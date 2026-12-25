@@ -198,6 +198,11 @@ export const MAX_FALLBACK_VARIANTS = 50;
  * build 50x heavier, so a large request never times out (and strikes) the engine.
  */
 export const PROBE_CHUNK = 50;
+/**
+ * Item text per bridge command, in characters, unless one variant alone has
+ * more: PoB can take seconds to parse 100,000 characters of long mod lines.
+ */
+export const PROBE_CHUNK_TEXT = 100_000;
 
 /** What probe needs from BuildSession; every call runs under its lock. */
 export interface ProbeDeps {
@@ -311,9 +316,21 @@ function failed(error: unknown): ProbeVariantResult {
   return { stats: {}, error: errorText(error), userError: error instanceof UserError };
 }
 
-function chunks<T>(list: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+/** `indices` of `variants` in bridge commands of at most PROBE_CHUNK variants and about PROBE_CHUNK_TEXT characters of item text. */
+export function variantChunks(indices: number[], variants: ProbeVariant[]): number[][] {
+  const out: number[][] = [];
+  let text = 0;
+  for (const i of indices) {
+    const length = (variants[i].items ?? []).reduce((sum, item) => sum + ('itemText' in item ? item.itemText.length : 0), 0);
+    const last = out.at(-1);
+    if (last === undefined || last.length >= PROBE_CHUNK || text + length > PROBE_CHUNK_TEXT) {
+      out.push([i]);
+      text = length;
+    } else {
+      last.push(i);
+      text += length;
+    }
+  }
   return out;
 }
 
@@ -402,7 +419,7 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
   const fast: number[] = [];
   const fallbacks: PendingFallback[] = [];
   let base: Stats | undefined;
-  for (const chunk of chunks(toEngine, PROBE_CHUNK)) {
+  for (const chunk of variantChunks(toEngine, variants)) {
     const res = await deps.send<{ ok: true; base: Stats; results: BridgeProbeResult[] }>({
       cmd: 'probe',
       classifyOnly: true,
@@ -424,7 +441,7 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
     base = (await deps.send<{ ok: true; base: Stats }>({ cmd: 'probe', stats: request.stats, variants: [] })).base;
   }
 
-  for (const chunk of chunks(fast, PROBE_CHUNK)) {
+  for (const chunk of variantChunks(fast, variants)) {
     const res = await deps.send<{ ok: true; base: Stats; results: BridgeProbeResult[] }>({
       cmd: 'probe',
       stats: request.stats,

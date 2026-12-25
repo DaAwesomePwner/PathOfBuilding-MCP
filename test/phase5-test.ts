@@ -44,6 +44,11 @@ function approxEq(a: unknown, b: unknown, tol = 1e-3): boolean {
   return Math.abs(an - bn) <= tol * Math.max(1, Math.abs(an), Math.abs(bn));
 }
 
+function supportsAreShort(result: unknown): boolean {
+  const { supports } = JSON.parse(extractText(result)) as { supports: Array<Record<string, unknown>> };
+  return supports.length > 0 && supports.every((s) => !('description' in s) && !('stats' in s));
+}
+
 async function getKeyStats(client: Client): Promise<{ Life: number; CombinedDPS: number; TotalEHP: number }> {
   const stats = JSON.parse(extractText(await call(client, 'get_stats'))) as Record<string, Record<string, number>>;
   return {
@@ -116,6 +121,21 @@ async function main(): Promise<void> {
     assert(Array.isArray(vortex.tags) && vortex.tags.length > 0, 'tags should be a non-empty array');
     log(`PASS: Vortex tags=${vortex.tags.join(',')}`);
 
+    // What PoB's gem tooltip says, for an active gem and a support, without colour codes and bounded.
+    type GemText = { description?: string; stats?: string[]; statsMore?: number; statsError?: string };
+    const gemText = async (name: string): Promise<GemText> => {
+      const gem = JSON.parse(extractText(await call(client, 'lookup_gem', { name }))) as GemText;
+      assert(gem.statsError === undefined && gem.description && gem.stats?.length, `${name}: ${JSON.stringify(gem)}`);
+      const lines = [gem.description, ...gem.stats];
+      assert(lines.every((l) => l.length <= 303 && !/\^\d|\^x[0-9A-F]{6}|\n/i.test(l)) && gem.stats.length <= 40, `${name} lines: ${JSON.stringify(lines)}`);
+      return gem;
+    };
+    const vortexText = await gemText('Vortex');
+    assert(/icy blast/i.test(vortexText.description!) && vortexText.stats!.some((l) => /Cold Damage per second/i.test(l)), `Vortex text: ${JSON.stringify(vortexText)}`);
+    const concText = await gemText('Concentrated Effect');
+    assert(/less Area of Effect/i.test(concText.stats!.join('\n')) && concText.stats!.some((l) => /Cost.*Multiplier: 140%/.test(l)), `Concentrated Effect text: ${JSON.stringify(concText)}`);
+    log('PASS: descriptions and stat lines');
+
     // Test 3: lookup_gem on a support
     log('Test 3: lookup_gem (Concentrated Effect)');
     const conc = JSON.parse(extractText(await call(client, 'lookup_gem', { name: 'Concentrated Effect' }))) as {
@@ -134,6 +154,7 @@ async function main(): Promise<void> {
     assert(supports.count > 5, `expected many viable supports, got ${supports.count}`);
     assert(supports.supports.every((s) => s.isSupport === true), 'all should be supports');
     assert(supports.supports.every((s) => s.isAwakened === false), 'awakened should be excluded');
+    assert(supportsAreShort(await call(client, 'list_available_supports', { activeSkillTags: vortex.tags })), 'list_available_supports has no descriptions or stat lines');
     const list = async (args: Record<string, unknown>) => JSON.parse(extractText(await call(client, 'list_available_supports', args)));
     deepStrictEqual(await list({ activeSkillTags: vortex.tags, detail: 'names' }), {
       count: supports.count, supports: supports.supports.map((s) => s.name),
