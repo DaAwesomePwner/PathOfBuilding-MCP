@@ -8745,7 +8745,10 @@ do
 	-- The item's anoints in order, each with the index of its enchant line.
 	-- Those written as plain mod lines (item text made by hand or a tool), which
 	-- PoB counts just the same, become enchant lines after the others first, so
-	-- an anoint keeps its position in the text made here.
+	-- an anoint keeps its position in the text made here. The line itself moves,
+	-- so what else PoB writes of it (switched off, custom, variants, ...) stays;
+	-- PoB reads a line with the flag as an enchant line whatever else it has.
+	-- `inactive`: switched off or of a variant not selected, so it adds nothing.
 	function itemData.anointLines(item, nodes)
 		local enchants = item.enchantModLines
 		for _, lines in ipairs({ item.implicitModLines, item.explicitModLines }) do
@@ -8753,7 +8756,9 @@ do
 			while lines[i] do
 				local name = itemData.anointOf(item, lines[i].line)
 				if name and nodes[name:lower()] and not itemData.ownUniqueLine(item, lines[i]) then
-					enchants[#enchants + 1] = { line = table.remove(lines, i).line, [itemData.ANOINT_FLAG] = true }
+					local ml = table.remove(lines, i)
+					ml[itemData.ANOINT_FLAG] = true
+					enchants[#enchants + 1] = ml
 				else
 					i = i + 1
 				end
@@ -8762,7 +8767,10 @@ do
 		local anoints = { }
 		for i, ml in ipairs(enchants) do
 			local name = itemData.anointOf(item, ml.line)
-			if name then anoints[#anoints + 1] = { index = i, name = name } end
+			if name then
+				local inactive = ml.disabled or (item.CheckModLineVariant and not item:CheckModLineVariant(ml)) or false
+				anoints[#anoints + 1] = { index = i, name = name, inactive = inactive }
+			end
 		end
 		return anoints
 	end
@@ -8791,9 +8799,9 @@ do
 		-- No gaps: an anoint past the last one is the next.
 		position = math.min(position, #anoints + 1)
 		local present = anoints[position]
-		local plan = { item = equipped, label = label, nodes = nodes, present = present and present.name, position = position, max = max, others = { } }
+		local plan = { item = equipped, label = label, nodes = nodes, present = present and present.name, inactive = present and present.inactive, position = position, max = max, others = { } }
 		for i, a in ipairs(anoints) do
-			if i ~= position then plan.others[a.name:lower()] = true end
+			if i ~= position and not a.inactive then plan.others[a.name:lower()] = true end
 		end
 		if present then
 			table.remove(lines, present.index)
@@ -8848,7 +8856,7 @@ do
 			if needle ~= "" and not (key:find(needle, 1, true) or table.concat(node.sd or { }, "\n"):lower():find(needle, 1, true)
 				or recipe:lower():find(needle, 1, true)) then
 				-- The caller's own filter: not reported.
-			elseif key == presentKey then
+			elseif key == presentKey and not plan.inactive then
 				leftOut.add("the present anoint (see equipped.anoint)", node.dn)
 			elseif not target then
 				leftOut.add("this build's passive tree has no such notable", node.dn)
@@ -8865,7 +8873,7 @@ do
 		local present = nil
 		if plan.present then
 			local entry = nodes[presentKey]
-			present = { name = plan.present, recipe = entry and itemData.recipeText(entry.node) or nil,
+			present = { name = plan.present, recipe = entry and itemData.recipeText(entry.node) or nil, inactive = plan.inactive or nil,
 				allocated = (entry and entry.granted and build.spec.allocNodes[entry.granted.id]
 					and not build.spec.allocNodes[entry.granted.id].isGrantedPassive) or nil }
 		end

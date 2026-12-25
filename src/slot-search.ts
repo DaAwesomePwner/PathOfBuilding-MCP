@@ -149,7 +149,7 @@ interface CandidateList {
     after: string;
     /** The item without the anoint at this position. */
     without: string;
-    present?: { name: string; recipe?: string; allocated?: boolean };
+    present?: { name: string; recipe?: string; allocated?: boolean; /** Switched off on the item: it adds nothing. */ inactive?: boolean };
     replaces?: string;
     /** Why the game lets no anoint be added or changed (PoE2), e.g. "sanctified". */
     lock?: string;
@@ -389,7 +389,7 @@ export async function findBestForSlot(deps: SlotSearchDeps, opts: SlotSearchOpti
     equipped = { name: found.equipped.name, base: found.equipped.base };
     if (anoint) {
       equipped.anoint = present
-        ? { name: present.name, ...(present.recipe ? { recipe: present.recipe } : {}), ...(without && without.error === undefined ? { worth: change(without.stats, -1) } : {}) }
+        ? { name: present.name, ...(present.recipe ? { recipe: present.recipe } : {}), ...(present.inactive ? { inactive: true } : {}), ...(without && without.error === undefined ? { worth: change(without.stats, -1) } : {}) }
         : null;
       if (anoint.lock) equipped.anointable = false;
     }
@@ -399,6 +399,7 @@ export async function findBestForSlot(deps: SlotSearchDeps, opts: SlotSearchOpti
     notes.push(`The equipped ${slot.toLowerCase()} is ${anoint.lock}: in the game it cannot be given a new or different anoint. These rows only help to choose the anoint for a replacement item.`);
   }
   if (found.activate) notes.push(`${slot} is not active in the build; every row is measured with it turned on (flasks [{slot, active: true}] in apply_changes, or set_flask_active).`);
+  if (present?.inactive) notes.push(`${present.name} is switched off on the item, so the present anoint adds nothing.`);
   if (present?.allocated) notes.push(`${present.name} is also allocated on the passive tree, so the present anoint adds nothing.`);
   if (anoint?.replaces) notes.push(`The anoint takes the place of the enchantment "${anoint.replaces}".`);
   if (anoint && anoint.max > 1) notes.push(`The item holds ${anoint.max} anoints; these rows are for position ${anoint.position}.`);

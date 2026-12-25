@@ -265,6 +265,20 @@ async function testAnoints(): Promise<void> {
     }
     await session.undoLastChange();
   }
+  // An untagged anoint that is switched off keeps that and its other marks; as the present one it is worth nothing.
+  await session.swapItemWithDiff('Amulet', mixes[1][1].replace(/^Allocates /m, '{custom}{disabled}Allocates '));
+  const offLine = (t: string): string | undefined => t.split('\n').find((l) => l.endsWith(`Allocates ${two}`));
+  const beside = (await getItemText(session, { slot: 'Amulet', position: 1, anoint: names[0] })) as { text: string };
+  for (const t of [beside.text, await sameNumbers('one switched off', 1, one)]) {
+    assert(['{disabled}', '{custom}', '{enchant}'].every((mark) => offLine(t)?.includes(mark)), `the untouched anoint keeps its marks:\n${t}`);
+  }
+  const offOpts: SlotSearchOptions = { slot: 'Amulet', kind: 'anoint', position: 2, query: two, limit: 50, includeText: 50 };
+  const off = await search(offOpts);
+  const switchedOff = off.equipped!.anoint as { name: string; inactive?: boolean; worth: { delta: number; deltas: object } };
+  assert(switchedOff.name === two && switchedOff.inactive === true && switchedOff.worth.delta === 0 && Object.keys(switchedOff.worth.deltas).length === 0, `switched off, worth nothing: ${JSON.stringify(switchedOff)}`);
+  assert(off.notes?.some((n) => n.includes(`${two} is switched off`)) && off.results.some((r) => r.name === two && !offLine(r.itemText!)?.includes('{disabled}')), `switching it on is a row: ${JSON.stringify([off.notes, off.results.map((r) => r.name)])}`);
+  await rowsMatch('switching an anoint on', offOpts, off, 1);
+  await session.undoLastChange();
 
   // Corrupted, mirrored and sanctified items take no new anoint in the game: ranked all the same, but said first.
   for (const [line, word] of [['Sanctified', 'sanctified'], ['Mirrored', 'mirrored'], ['Corrupted', 'corrupted'], ['Twice Corrupted', 'twice corrupted']]) {

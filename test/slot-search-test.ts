@@ -326,6 +326,20 @@ async function testAnoints(): Promise<void> {
     assert(third.replaces === undefined && /Allocates Tranquility[^]*Allocates Divine Judgement[^]*Allocates Heart of Ice/.test(third.text), `${label}: a third anoint:\n${third.text}`);
     await session.undoLastChange();
   }
+  // An untagged anoint that is switched off keeps that and its other marks; as the present one it is worth nothing.
+  await session.swapItemWithDiff('Amulet', mixes[1][1].replace(/^Allocates /m, '{custom}{disabled}Allocates '));
+  const offLine = (t: string): string | undefined => t.split('\n').find((l) => l.endsWith(`Allocates ${two[1]}`));
+  const beside = (await getItemText(session, { slot: 'Amulet', position: 1, anoint: 'Heart of Ice' })) as { text: string };
+  for (const t of [beside.text, await sameNumbers('one switched off', 1, two[0])]) {
+    assert(['{disabled}', '{custom}', '{crafted}'].every((mark) => offLine(t)?.includes(mark)), `the untouched anoint keeps its marks:\n${t}`);
+  }
+  const offOpts: SlotSearchOptions = { slot: 'Amulet', kind: 'anoint', position: 2, query: two[1], limit: 50, includeText: 50 };
+  const off = await search(offOpts);
+  const switchedOff = off.equipped!.anoint as { name: string; inactive?: boolean; worth: { delta: number; deltas: object } };
+  assert(switchedOff.name === two[1] && switchedOff.inactive === true && switchedOff.worth.delta === 0 && Object.keys(switchedOff.worth.deltas).length === 0, `switched off, worth nothing: ${JSON.stringify(switchedOff)}`);
+  assert(off.notes?.some((n) => n.includes(`${two[1]} is switched off`)) && off.results.some((r) => r.name === two[1] && !offLine(r.itemText!)?.includes('{disabled}')), `switching it on is a row: ${JSON.stringify([off.notes, off.results.map((r) => r.name)])}`);
+  await rowsMatch('switching an anoint on', offOpts, off, 1);
+  await session.undoLastChange();
   const free = await (async () => { await session.swapItemWithDiff('Amulet', mixes[0][1]); return search({ ...opts, position: 4, limit: 1 }); })();
   assert(free.use.includes('position: 3') && free.equipped!.anoint === null, `the position that is filled is named: ${free.use}`);
   await session.undoLastChange();
