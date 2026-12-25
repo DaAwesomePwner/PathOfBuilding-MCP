@@ -294,7 +294,7 @@ tools.engine<{ skillIndex?: number }>(
 
 /** A mod line with only its true flags (`{ line, crafted: true }`), so `line` and flag checks keep working. */
 function compactMod(mod: ItemModLine): Partial<ItemModLine> & { line: string } {
-  const out: Partial<ItemModLine> & { line: string } = { line: mod.line };
+  const out: Partial<ItemModLine> & { line: string } = { line: mod.line, ...(mod.range !== undefined ? { range: mod.range } : {}) };
   for (const flag of ['crafted', 'fractured', 'enchant', 'implicit'] as const) {
     if (mod[flag]) out[flag] = true;
   }
@@ -329,7 +329,8 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
       'Path of Exile 2: charm slots (Charm 1-3, and up to Charm 6 while the build has that many charm slots) carry `active` too, and a note when more charms are active than the build has charm slots (PoB then counts only the first ones by slot); each row has a `kind` (gear, flask, charm, gearJewelSocket, treeJewel, treeCharmSocket), and items list their `runeSockets` / `runes` (rune or soul core per socket, "None" when empty), `jewelSockets`, `charmSlots`, `spirit` and sanctified / twiceCorrupted / desecrated when set; jewels in gear jewel sockets ("<slot> Jewel Socket N") carry `parentSlot`. ' +
       'An item in a slot Path of Building hides on this passive tree (Wickerman Head/Body/Arm/Leg off 3.30, Graft 1/2 off 3.27) is listed with hidden: true and a note: PoB still counts a hidden Wickerman item in its calculations but ignores a hidden graft; unequip_item removes either. ' +
       'Abyss jewels in abyssal sockets carry the `parentSlot` of the item that has the socket; a jewel in an unallocated passive-tree socket is listed with `allocated: false` and a note (PoB ignores it). ' +
-      'By default each mod is `{ line }` plus only its true flags (e.g. `crafted: true`), false item flags are left out and the item text is not included; ' +
+      'Each mod `line` has the value Path of Building uses; `range` is its unrolled range (e.g. "(30-50)"), before catalysts, corruption and other value scaling. ' +
+      'By default each mod is `{ line, range? }` plus only its true flags (e.g. `crafted: true`), false item flags are left out and the item text is not included; ' +
       '`includeItemText: true` adds each item\'s PoB text as `raw`; `detail: "full"` returns every field (all flags and `raw`).',
     inputSchema: {
       detail: detailSchema.optional().describe('"summary" (default) or "full" (every field, including the item text).'),
@@ -413,7 +414,7 @@ tools.engine<{ slot: string }>(
   'get_item_in_slot',
   {
     description:
-      'Get the full item text and parsed metadata for whatever is equipped in a slot. Returns null when the slot is empty.',
+      'Get the full item text (`raw`) and the parsed mods (rolled values, as list_equipped_items gives them) of whatever is equipped in a slot. Returns null when the slot is empty.',
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot name (e.g. "Ring 1", "Body Armour").'),
     },
@@ -421,7 +422,12 @@ tools.engine<{ slot: string }>(
   async ({ slot }, session) => {
     const item = await session.getItemInSlot(slot);
     if (!item) return { slot, empty: true, item: null };
-    return { slot, empty: false, item };
+    const { implicits = [], explicits = [], enchants = [], ...rest } = item;
+    return {
+      slot,
+      empty: false,
+      item: { ...rest, implicits: implicits.map(compactMod), explicits: explicits.map(compactMod), enchants: enchants.map(compactMod) },
+    };
   },
 );
 
@@ -470,7 +476,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
     inputSchema: {
       slot: z.string().min(1).describe('Equipment slot to compare in.'),
       items: z
-        .array(z.string().min(1))
+        .array(z.string())
         .min(2)
         .max(5)
         .describe('Array of 2-5 item texts to compare (PoB format). Viscera items copied from the game (first line "Item Class: Viscera") need no Rarity line.'),
@@ -896,14 +902,14 @@ tools.engine<{ name: string }>(
   'lookup_gem',
   {
     description:
-      'Look up gem metadata by name (active or support). Returns tags, color, requirements, max level, and whether it is a support / vaal / awakened gem. ' +
+      'Look up a gem by name (active or support). Returns what it does as Path of Building\'s tooltip shows it (`description`, and `stats`: cost, cooldown, multipliers and stat lines at `naturalMaxLevel`, quality 0), tags, color, requirements, max level, and whether it is a support / vaal / awakened gem. ' +
       "Path of Exile 2 (no vaal / awakened flags): `gemType`, `family` / `familyIds` (a support's family: Path of Building applies one support of a family per group, the later one), `tier` (a support's tier from its name, e.g. Pierce II = 2), `gemTier`, `weaponRequirements`, `isLineage`, `isMeta`, `maxLevel` (levels Path of Building has; supports have one), an active gem's `statSets` labels and `spiritReservation`.",
     inputSchema: {
       name: z.string().min(1).describe('Gem name. Fuzzy abbreviations supported (e.g. "Mlts" → Multistrike).'),
     },
   },
   async ({ name }, session) => {
-    return session.getGemByName(name);
+    return session.getGemByName(name, true);
   },
 );
 

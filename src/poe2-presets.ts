@@ -68,9 +68,8 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   no_buffs: {
-    description: 'Worst-case: no charges, no onslaught, no flask or charm uptime.',
+    description: 'Worst-case buffs: no charges, no onslaught, no flask or charm uptime. The enemy stays as the build has it.',
     options: {
-      enemyIsBoss: 'None',
       usePowerCharges: false,
       useFrenzyCharges: false,
       useEnduranceCharges: false,

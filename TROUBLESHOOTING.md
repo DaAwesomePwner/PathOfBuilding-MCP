@@ -166,6 +166,12 @@ The engine runs but holds no build, because nothing was loaded yet or because th
 
 `swap_item`, `compare_items` and item variants in `evaluate_changes` require PoB item-paste format. Copy the item text from PoB itself (`Right click → Copy`) — the first line is always `Rarity: <Normal|Magic|Rare|Unique>`. The one exception is a Viscera (Wickerman) item copied from the game, whose first line is `Item Class: Viscera` and which has no `Rarity:` line; it is accepted as is.
 
+In `evaluate_changes` and `compare_items` such a text is refused for its own variant or candidate only (its row has the `error`); the others are still evaluated. `swap_item` and `apply_changes` refuse it and change nothing.
+
+## "Item text is too long" / "Item text line N is too long"
+
+An item text may have at most 100,000 characters and 1,000 per line; every unique from `get_item_text` fits. Check that only one item was pasted. In `evaluate_changes` and `compare_items` only that variant or candidate is refused.
+
 ## `build_item` / `list_item_mods` refusals
 
 - **"… cannot roll on <base>"** — Path of Building's spawn weights give that mod weight 0 on the base's tags (e.g. a local weapon mod on armour). Influenced mods need `influences` (e.g. `["Shaper"]`). `list_item_mods` lists what can roll.

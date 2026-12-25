@@ -187,6 +187,16 @@ async function test2Scenarios(bridge: LuaBridge): Promise<void> {
     /Unknown scenario: "delirium". Valid: mapping, .*boss_debuffed \("delirium" is a Path of Exile 1 preset; pass game: 'poe1'/);
   await expectUserError('delirium in compare', () => session.compareScenarios(['mapping', 'delirium']), /Unknown scenario: "delirium"/);
 
+  // no_buffs turns buffs off and leaves the enemy as the build has it, so it never raises DPS.
+  const { description, options } = POE2_SCENARIO_PRESETS.no_buffs;
+  assert(!Object.keys(options).some((k) => /enemy/i.test(k)) && /enemy stays as the build has it/i.test(description), `no_buffs: ${JSON.stringify(options)}`);
+  for (const boss of ['None', 'Pinnacle']) {
+    await session.setConfigWithUndo({ enemyIsBoss: boss });
+    const sim = await session.simulateScenario('no_buffs');
+    assert(Number(sim.after.CombinedDPS) > 0 && Number(sim.after.CombinedDPS) <= Number(sim.before.CombinedDPS), `no_buffs against ${boss}: ${sim.before.CombinedDPS} -> ${sim.after.CombinedDPS}`);
+    await session.undoLastChange();
+  }
+
   // Aliases map to their PoE2 keys: the same numbers as the raw keys.
   const aliased = await unchanged('toggle', session, bridge, () => session.toggleBuffs({
     charms: true, enemyShocked: true, armourBreak: true, fireExposure: true, onslaught: true, rage: 10,
@@ -218,6 +228,27 @@ async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
   assert(checks[0].severity === 'critical', 'most severe first');
   const qol = await session.diagnoseBuild('qol');
   assert(qol.length === 1 && qol[0].message === '70 Spirit unreserved', `qol focus: ${JSON.stringify(qol)}`);
+
+  // Crit, accuracy and Resolute Technique only where the main skill's damage depends on them.
+  const offense = async (gem?: string, statSet?: number): Promise<string> => {
+    if (gem !== undefined) {
+      const groupIndex = (await session.listSkillGroups()).find((g) => g.isMainGroup)!.index;
+      await bridge.send({ cmd: 'replaceSocketGroup', groupIndex, gems: [{ name: gem, level: 20, quality: 0 }] });
+      if (statSet !== undefined) await session.setMainSkill(groupIndex, 1, statSet);
+    }
+    return (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n');
+  };
+  const bow = await offense();
+  assert(/^Low hit chance \(87%\)/m.test(bow) && /accuracy/i.test(bow), `attack: ${bow}`);
+  await session.loadBuild(poe2FixtureXml(env, ['200% increased Critical Hit Chance']));
+  const critBow = await offense();
+  assert(/crit/i.test(critBow) && /Resolute Technique/.test(critBow), `attack with some crit: ${critBow}`);
+  const spark = await offense('Spark');
+  assert(/^Low critical hit chance/m.test(spark) && !/Resolute Technique|accuracy|hit chance \(100/i.test(spark), `hit spell: ${spark}`);
+  const drain = await offense('Essence Drain', 2); // its damage over time; set 1 is the projectile's hit
+  const { base: drainStats } = await session.probe({ stats: ['CritChance', 'TotalDot', 'TotalDPS'], variants: [] });
+  assert(Number(drainStats.CritChance) > 5 && Number(drainStats.TotalDot) > 0, `Essence Drain stats: ${JSON.stringify(drainStats)}`);
+  assert(!/crit|hit chance|accuracy|Resolute Technique/i.test(drain), `damage over time skill: ${drain}`);
 
   // Spirit reserved past the pool: critical, category resources, under every focus.
   await session.loadBuild(poe2FixtureXml(env, ['-80 to Spirit']));

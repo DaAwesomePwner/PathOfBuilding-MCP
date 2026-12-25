@@ -26,6 +26,7 @@ import path from 'path';
 import { BuildSession, type NamedProbeVariant, type TreeNodeInfo } from '../src/build-session.js';
 import { DEFAULT_EVALUATE_STATS, evaluateChanges, makeScorer, roundStat, violations,type EvaluateChangesResult, type EvaluateChangesVariant } from '../src/evaluate-changes.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
+import { PROBE_CHUNK, PROBE_CHUNK_TEXT, variantChunks, type ProbeVariant } from '../src/probe.js';
 import { setupTestEnv } from './_skip.js';
 
 process.env.POB_MCP_CONFIG_DIR ??= mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-evaluate-'));
@@ -68,7 +69,18 @@ async function assertExportUnchanged2(session: BuildSession, xml0: string, after
 }
 const sameNumber = (a: unknown, b: unknown): boolean => a === b || (Number.isNaN(a) && Number.isNaN(b));
 
+/** Long item texts are spread over several bridge commands, so a call full of them cannot reach the bridge timeout. */
+function checkVariantChunks(): void {
+  const withText = (length: number): ProbeVariant => ({ items: [{ slot: 'Ring 1', itemText: 'x'.repeat(length) }] });
+  const sizes = (variants: ProbeVariant[]): number[] => variantChunks(variants.map((_v, i) => i), variants).map((c) => c.length);
+  assert(JSON.stringify(sizes(Array.from({ length: PROBE_CHUNK + 1 }, () => withText(500)))) === JSON.stringify([PROBE_CHUNK, 1]), 'short texts: by count');
+  assert(JSON.stringify(sizes(Array.from({ length: 5 }, () => withText(PROBE_CHUNK_TEXT / 2)))) === '[2,2,1]', 'long texts: by length');
+  assert(JSON.stringify(sizes([withText(PROBE_CHUNK_TEXT + 1), { allocate: [1] }, { allocate: [2] }])) === '[1,2]', 'one variant over the limit goes alone');
+  assert(JSON.stringify(variantChunks([3, 1], [{}, { allocate: [1] }, {}, { allocate: [2] }])) === '[[3,1]]' && variantChunks([], []).length === 0, 'indices kept');
+}
+
 async function main(): Promise<void> {
+  checkVariantChunks();
   const { paths, fixturePath } = setupTestEnv();
   const bridge = new LuaBridge(paths, 120_000);
   const session = new BuildSession(bridge);

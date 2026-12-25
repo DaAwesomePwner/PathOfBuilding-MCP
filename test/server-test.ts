@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { TOOL_GAME_TAGS } from '../src/game.js';
 import { BUILD_CHANGING_TOOLS, NOT_BUILD_CHANGING, TOOL_ANNOTATIONS, TOOL_GAMES } from '../src/tool-registry.js';
+import { MAX_ITEM_TEXT } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -315,7 +316,12 @@ async function main(): Promise<void> {
     await refused('evaluate_changes', { variants: [{ allocate: ids51 }] }, 'evaluate_changes with 51 nodes to allocate');
     await refused('evaluate_changes', { variants: [{ deallocate: ids51 }] }, 'evaluate_changes with 51 nodes to deallocate');
     await refused('evaluate_changes', { variants: [{ items: Array.from({ length: 11 }, () => ({ slot: 'Ring 1', itemText: ring })) }] }, '11 items');
-    await refused('evaluate_changes', { variants: [{ items: [{ slot: 'Ring 1', itemText: ring + '\n' + 'x'.repeat(10_000) }] }] }, 'item text over 10 KB');
+    // An item text over the limit refuses its own variant only.
+    const overLong = JSON.parse(await text('evaluate_changes', {
+      variants: [ring + '\n' + 'filler line\n'.repeat(MAX_ITEM_TEXT / 12), ring].map((itemText) => ({ items: [{ slot: 'Ring 1', itemText }] })),
+    })) as { evaluated: number; results: Array<{ index: number; error?: string; userError?: boolean }> };
+    assert(overLong.evaluated === 1 && overLong.results[1].index === 0 && overLong.results[1].userError === true && /too long/.test(overLong.results[1].error ?? ''),
+      `item text over the limit: ${JSON.stringify(overLong)}`);
     await refused('evaluate_changes', { variants: [{ gems: Array.from({ length: 21 }, () => ({ op: 'remove', group: 1, index: 1 })) }] }, '21 gem changes');
     await refused('evaluate_changes', { variants: [{ label: 'x'.repeat(101) }] }, 'a 101-character label');
     await refused('evaluate_changes', { variants: [{ config: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, true])) }] }, '51 config keys');

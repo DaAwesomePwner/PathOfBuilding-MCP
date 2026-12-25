@@ -10,7 +10,8 @@
  *   - Spirit or Mana reserved past the pool is critical (category
  *     `resources`, under every focus).
  *   - Gem advice names uncut gems; the crit / hit / life / ES heuristics are
- *     PoE1's numbers.
+ *     PoE1's numbers. hitChecksThatMatter (both games) decides whether the
+ *     main skill's damage depends on crit and accuracy at all.
  *   - The PoE1 quality-of-life checks (Flame Dash, guard skills) do not
  *     apply; unreserved Spirit is noted instead.
  */
@@ -18,9 +19,39 @@ import type { DiagnosticCheck, EquippedItem, PassiveTreeInfo, SkillGroupInfo, We
 import type { FixedCampaignReward, Stats } from './lua-bridge.js';
 import { toNumber } from './stat-values.js';
 
+/** PoB output keys the crit and hit checks read, on both games. */
+export const HIT_CHECK_STATS = [
+  'CritChance', 'HitChance', 'AccuracyHitChance',
+  'TotalDPS', 'ImpaleDPS', 'MirageDPS', 'TotalDot', 'TotalDotDPS',
+] as const;
+
+/** Least share of the main skill's DPS that must depend on crit / accuracy for its check to be reported. */
+const MIN_DEPENDENT_SHARE = 0.2;
+
+/**
+ * Which hit checks concern the main skill, from PoB's own DPS parts: hits
+ * (TotalDPS, impales, mirages), the skill's own damage over time (TotalDot,
+ * which neither crit nor accuracy changes) and the rest of TotalDotDPS
+ * (ailments its hits inflict). Ailments always need the hit to land; they
+ * gain from crits only where `critScalesAilments`. Only attacks use accuracy
+ * (AccuracyHitChance leaves out the enemy's block chance, which HitChance has).
+ */
+export function hitChecksThatMatter(stats: Stats, attack: boolean, critScalesAilments: boolean): { crit: boolean; accuracy: boolean } {
+  const n = (key: string): number => Math.max(0, toNumber(stats[key] ?? 0));
+  const hits = n('TotalDPS') + n('ImpaleDPS') + n('MirageDPS');
+  const allDot = Math.max(n('TotalDotDPS'), n('TotalDot'));
+  const ailments = allDot - n('TotalDot');
+  const total = hits + allDot;
+  const enough = (part: number): boolean => total > 0 && part / total >= MIN_DEPENDENT_SHARE;
+  return {
+    crit: enough(hits + (critScalesAilments ? ailments : 0)),
+    accuracy: attack && toNumber(stats.AccuracyHitChance ?? stats.HitChance ?? 100) < 95 && enough(hits + ailments),
+  };
+}
+
 /** PoB-PoE2 output keys the checks read besides the bridge's default stat list. */
 export const POE2_DIAGNOSTIC_EXTRA_STATS = [
-  'CritChance', 'HitChance',
+  ...HIT_CHECK_STATS,
   'MissingFireResist', 'MissingColdResist', 'MissingLightningResist',
   'SpiritUnreserved', 'Spirit', 'ManaUnreserved',
   'EvadeChance', 'DeflectChance', 'EffectiveBlockChance',
@@ -150,20 +181,24 @@ export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
   return out;
 }
 
-export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo): DiagnosticCheck[] {
+export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo, mainSkillAttack: boolean): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  if (crit > 5 && crit < 40 && !hasRT) {
+  // PoB-PoE2 bases an ailment on the hit that inflicts it, critical damage bonus included.
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, true);
+  if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
-      message: `Low critical hit chance (${crit.toFixed(1)}%) without Resolute Technique`,
-      suggestion: 'Either invest in critical hits (50%+ effective) or take Resolute Technique.',
+      message: `Low critical hit chance (${crit.toFixed(1)}%)${mainSkillAttack ? ' without Resolute Technique' : ''}`,
+      suggestion: mainSkillAttack
+        ? 'Either invest in critical hits (50%+ effective) or take Resolute Technique.'
+        : 'Either invest in critical hits (50%+ effective) or spend on other damage instead.',
     });
   }
   const hit = toNumber(stats.HitChance ?? 100);
-  if (hit < 95 && !hasRT) {
+  if (matters.accuracy && hit < 95 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',

@@ -3,6 +3,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { LuaBridge } from '../src/lua-bridge.js';
+import { MAX_ITEM_TEXT, validateItemText } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +79,20 @@ async function getKeyStats(client: Client): Promise<{ Life: number; CombinedDPS:
   };
 }
 
+/** The full text get_item_text gives for every unique Path of Building has passes the item text checks. */
+async function checkUniqueTexts(bridge: LuaBridge): Promise<string> {
+  const { results } = await bridge.send<{ results: Array<{ name: string; base: string }> }>({ cmd: 'itemSearch', query: '', kind: 'unique', limit: 100_000 });
+  const names = new Set(results.map((u) => `${u.name}, ${u.base.replace(/ \(.*\)$/, '')}`));
+  let longest = 0;
+  for (const unique of names) {
+    const { text } = await bridge.send<{ text: string }>({ cmd: 'itemText', unique });
+    validateItemText(text);
+    longest = Math.max(longest, text.length);
+  }
+  assert(names.size > 400 && longest > 10_000, `${names.size} uniques, longest ${longest}`);
+  return `${names.size} uniques, the longest ${longest} characters`;
+}
+
 async function main(): Promise<void> {
   const { paths, fixturePath } = setupTestEnv();
   const xml = readFileSync(fixturePath, 'utf8');
@@ -127,6 +143,29 @@ async function main(): Promise<void> {
     };
     assert(!itemResp.empty && itemResp.item?.raw, 'Ring 1 item should have raw text');
     log(`PASS: ${itemResp.item?.baseName}`);
+
+    log('Test 2b: mod lines carry the value PoB uses and the unrolled range');
+    const rolled = ['Rarity: RARE', 'Rolled Loop', 'Ruby Ring', 'Catalyst: Fertile', 'CatalystQuality: 20', 'Implicits: 1',
+      '{range:0.5}+(20-30)% to Fire Resistance', '{tags:life}{range:0.2}+(30-50) to maximum Life', '{range:0.25}Adds (2-6) to (8-16) Cold Damage to Attacks',
+      '{corruptedRange:1.2}{range:0}+(20-30) to Strength', '+11 to Dexterity', '1.50% of Physical Attack Damage Leeched as Life'].join('\n');
+    await call(client, 'swap_item', { slot: 'Ring 1', itemText: rolled });
+    const shown = JSON.parse(extractText(await call(client, 'get_item_in_slot', { slot: 'Ring 1' }))).item;
+    // The life line is scaled by the catalyst (34 x 1.2), the Strength line by its corruption (20 x 1.2).
+    const wantMods = [
+      { line: '+40 to maximum Life', range: '(30-50)' }, { line: 'Adds 3 to 10 Cold Damage to Attacks', range: '(2-6), (8-16)' },
+      { line: '+24 to Strength', range: '(20-30)' }, { line: '+11 to Dexterity' }, { line: '1.50% of Physical Attack Damage Leeched as Life' },
+    ];
+    assert(JSON.stringify(shown.implicits) === JSON.stringify([{ line: '+25% to Fire Resistance', range: '(20-30)' }]), `implicits: ${JSON.stringify(shown.implicits)}`);
+    assert(JSON.stringify(shown.explicits) === JSON.stringify(wantMods), `explicits: ${JSON.stringify(shown.explicits)}`);
+    assert(/\{range:0\.2\}\+\(30-50\) to maximum Life/.test(shown.raw), `raw keeps PoB's own text: ${shown.raw}`);
+    const listedRing = JSON.parse(extractText(await call(client, 'list_equipped_items'))).items.find((i: { slot: string }) => i.slot === 'Ring 1');
+    assert(JSON.stringify([listedRing.implicits, listedRing.explicits]) === JSON.stringify([shown.implicits, shown.explicits]), `listed: ${JSON.stringify(listedRing)}`);
+    // They are the values PoB counts: an item with those plain lines gives the same stats.
+    const plain = ['Rarity: RARE', 'Plain Loop', 'Ruby Ring', 'Implicits: 1', ...[...shown.implicits, ...shown.explicits].map((m: { line: string }) => m.line)].join('\n');
+    const same = JSON.parse(extractText(await call(client, 'compare_items', { slot: 'Ring 1', items: [plain, plain] })));
+    assert(same.candidates[0].error === null && Object.keys(same.candidates[0].diff).length === 0, `rolled lines vs PoB: ${JSON.stringify(same.candidates[0].diff)}`);
+    await call(client, 'undo_last_change');
+    log('PASS: rolled lines');
 
     log('Test 3: get_item_in_slot (empty Weapon 1 Swap)');
     const emptyResp = JSON.parse(extractText(await call(client, 'get_item_in_slot', { slot: 'Weapon 1 Swap' }))) as {
@@ -253,11 +292,40 @@ async function main(): Promise<void> {
     };
     assert(mixedResp.candidates[0].error === null, 'first candidate should succeed');
     assert(mixedResp.candidates[1].error !== null, 'second candidate should report error');
+    // Too long, empty or not parseable: that candidate's error, the others compared.
+    const tooLong = `${ALT_RING_RAW}\n${'filler line\n'.repeat(MAX_ITEM_TEXT / 12)}`;
+    const noBase = 'Rarity: RARE\nLost Loop\nNo Such Base';
+    const perCandidate = JSON.parse(extractText(await call(client, 'compare_items', { slot: 'Ring 1', items: [tooLong, '', noBase, ALT_RING_RAW] }))) as {
+      candidates: Array<{ error: string | null }>; bestForLife: number;
+    };
+    const wantErrors = [/^Item text is too long: \d+ characters \(at most 100000\)$/, /^Item text is empty$/, /could not parse/i];
+    assert(wantErrors.every((re, i) => re.test(perCandidate.candidates[i].error ?? '')) && perCandidate.candidates[3].error === null && perCandidate.bestForLife === 3,
+      `per candidate: ${JSON.stringify(perCandidate.candidates.map((c) => c.error))}`);
+    const ranked = JSON.parse(extractText(await call(client, 'evaluate_changes', {
+      variants: [tooLong, '', noBase, 'no rarity line', ALT_RING_2, ALT_RING_RAW].map((itemText) => ({ items: [{ slot: 'Ring 1', itemText }] })),
+      rankBy: 'Life',
+    }))) as { evaluated: number; failed: number; results: Array<{ index: number; error?: string; userError?: boolean }> };
+    assert(ranked.evaluated === 2 && ranked.failed === 4 && JSON.stringify(ranked.results.map((r) => r.index)) === '[5,4,0,1,2,3]',
+      `evaluate_changes order: ${JSON.stringify(ranked.results)}`);
+    assert([...wantErrors, /must start with a "Rarity: /].every((re, i) => re.test(ranked.results[i + 2].error ?? '') && ranked.results[i + 2].userError === true),
+      `evaluate_changes errors: ${JSON.stringify(ranked.results.slice(2))}`);
+    // A malformed call is still refused as a whole.
+    assert(isError(await call(client, 'compare_items', { slot: 'Ring 1', items: [ALT_RING_RAW, 5] })), 'compare_items: a wrong type');
+    assert(isError(await call(client, 'compare_items', { slot: 'Nonexistent', items: [ALT_RING_RAW, ALT_RING_2] })), 'compare_items: an unknown slot');
+    assert(isError(await call(client, 'evaluate_changes', { variants: [{ items: [{ slot: 'Ring 1', itemText: 5 }] }] })), 'evaluate_changes: a wrong type');
     const afterMixed = await getKeyStats(client);
     assert(approxEq(afterMixed.Life, baseline.Life), 'state should be restored after partially-bad compare');
     log('PASS: partially-failed compare restored state');
   } finally {
     try { await client.close(); } catch { /* ignore */ }
+  }
+
+  log('Test 12: the text of every unique passes the item text checks');
+  const bridge = new LuaBridge(paths, 60_000);
+  try {
+    log(`PASS: ${await checkUniqueTexts(bridge)}`);
+  } finally {
+    await bridge.dispose();
   }
 }
 

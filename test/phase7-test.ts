@@ -3,7 +3,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { decodeBuildCode } from '../src/lua-bridge.js';
+import { BuildSession } from '../src/build-session.js';
+import { decodeBuildCode, LuaBridge } from '../src/lua-bridge.js';
+import type { ResolvedPaths } from '../src/paths.js';
+import { hitChecksThatMatter } from '../src/poe2-diagnostics.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -65,6 +68,41 @@ interface UpgradeResp {
     currentItemName: string | null;
   }>;
   modsNote?: string;
+}
+
+/** diagnose_build judges crit and hit chance only by the damage that depends on them. */
+async function checkOffenseAdvice(paths: ResolvedPaths, xml: string): Promise<void> {
+  // Shares: a hit skill, a damage over time skill, a poison build whose ailments crit scales or not.
+  const hit = { TotalDPS: 100, CombinedDPS: 100, CritChance: 20, AccuracyHitChance: 80, HitChance: 80 };
+  const dot = { ...hit, TotalDPS: 5, TotalDot: 95, TotalDotDPS: 95 };
+  const judge = (stats: Record<string, number>, attack: boolean, ailments: boolean) => JSON.stringify(hitChecksThatMatter(stats, attack, ailments));
+  assert(judge(hit, true, false) === '{"crit":true,"accuracy":true}', `attack: ${judge(hit, true, false)}`);
+  assert(judge(hit, false, false) === '{"crit":true,"accuracy":false}', `spell: ${judge(hit, false, false)}`);
+  assert(judge(dot, true, false) === '{"crit":false,"accuracy":false}', `damage over time: ${judge(dot, true, false)}`);
+
+  const bridge = new LuaBridge(paths, 60_000);
+  try {
+    const session = new BuildSession(bridge);
+    await session.loadBuild(xml);
+    const groupIndex = (await session.listSkillGroups()).find((g) => g.isMainGroup)!.index;
+    const advice = async (gem: string): Promise<{ stats: Record<string, unknown>; text: string }> => {
+      await bridge.send({ cmd: 'replaceSocketGroup', groupIndex, gems: [{ name: gem, level: 20, quality: 0 }] });
+      const { base } = await session.probe({ stats: ['CritChance', 'TotalDPS', 'TotalDot', 'CombinedDPS', 'AccuracyHitChance'], variants: [] });
+      return { stats: base, text: (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n') };
+    };
+    const ABOUT_HITS = /crit|hit chance|accuracy|Resolute Technique/i;
+    await session.setConfigWithUndo({ customMods: '+20% to Critical Strike Chance\n+400% to Damage over Time Multiplier' });
+    const drain = await advice('Essence Drain');
+    assert(Number(drain.stats.CritChance) > 5 && Number(drain.stats.TotalDot) > 4 * Number(drain.stats.TotalDPS), `Essence Drain stats: ${JSON.stringify(drain.stats)}`);
+    assert(!ABOUT_HITS.test(drain.text), `damage over time skill: ${drain.text}`);
+    const fireball = await advice('Fireball');
+    assert(/Low crit chance/.test(fireball.text) && !/Resolute Technique|accuracy|hit chance/i.test(fireball.text), `hit spell: ${fireball.text} ${JSON.stringify(fireball.stats)}`);
+    await session.equipItem('Weapon 1', 'Rarity: RARE\nTest Blade\nRusted Sword\nImplicits: 0\nAdds 100 to 200 Physical Damage');
+    const cleave = await advice('Cleave');
+    assert(/Low crit chance/.test(cleave.text) && /Resolute Technique/.test(cleave.text) && /Low hit chance/.test(cleave.text), `attack: ${cleave.text} ${JSON.stringify(cleave.stats)}`);
+  } finally {
+    await bridge.dispose();
+  }
 }
 
 async function main(): Promise<void> {
@@ -314,6 +352,10 @@ async function main(): Promise<void> {
   } finally {
     try { await client.close(); } catch { /* ignore */ }
   }
+
+  log('Test 15: crit and hit chance advice only where the damage depends on them');
+  await checkOffenseAdvice(paths, xml);
+  log('PASS: offense advice');
 }
 
 main()

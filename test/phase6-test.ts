@@ -129,6 +129,16 @@ async function main(): Promise<void> {
     }
     log(`PASS: scenarios=[${scenarioNames.join(',')}]`);
 
+    // no_buffs turns buffs off and leaves the enemy alone, so it never raises DPS (also on a build set to a boss).
+    const noBuffs = scenariosList.scenarios.find((s) => s.name === 'no_buffs')!;
+    assert(!Object.keys(noBuffs.options).some((k) => /enemy/i.test(k)) && /enemy stays as the build has it/i.test(noBuffs.description), `no_buffs: ${JSON.stringify(noBuffs)}`);
+    for (const boss of ['None', 'Pinnacle']) {
+      await call(client, 'set_config', { options: { enemyIsBoss: boss } });
+      const sim = JSON.parse(extractText(await call(client, 'simulate_scenario', { scenario: 'no_buffs' }))) as { keyDeltas: Record<string, number> };
+      assert((sim.keyDeltas.CombinedDPS ?? 0) <= 0, `no_buffs raised DPS against ${boss}: ${JSON.stringify(sim.keyDeltas)}`);
+      await call(client, 'undo_last_change');
+    }
+
     // Test 3: simulate_scenario — pinnacle_boss
     log('Test 3: simulate_scenario (pinnacle_boss)');
     const pinnacleSim = JSON.parse(extractText(await call(client, 'simulate_scenario', { scenario: 'pinnacle_boss' }))) as {

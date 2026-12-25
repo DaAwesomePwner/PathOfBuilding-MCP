@@ -26,7 +26,6 @@ export const MAX_VARIANT_ITEMS = 10;
 export const MAX_VARIANT_GEMS = 20;
 export const MAX_VARIANT_CONFIG_KEYS = 50;
 export const MAX_VARIANT_MASTERIES = 20;
-export const MAX_ITEM_TEXT = 10_000;
 export const MAX_LABEL = 100;
 
 export interface EvaluateChangesVariant extends NamedProbeVariant {
@@ -398,7 +397,8 @@ export const variantSchema = z.object({
     .array(
       z.object({
         slot: z.string().min(1),
-        itemText: z.string().min(1).max(MAX_ITEM_TEXT).optional(),
+        // Checked per variant (validateItemText), so one bad text refuses only its variant.
+        itemText: z.string().optional(),
         unequip: z.literal(true).optional(),
       }),
     )
@@ -442,7 +442,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
         'NOTHING IS APPLIED TO THE BUILD and nothing is pushed to undo. To keep a winner, pass the same variant to apply_changes (one undoable step). ' +
         'Returns `base` (the requested stats now), then `results` sorted by the change of `rankBy` (default CombinedDPS, `order` desc): ' +
         'each row has `index` (position in `variants`), `label`, `value` (the variant\'s rankBy stat), `delta` (change of every requested stat, null when not a number), ' +
-        '`pointsAdded` / `pointsRemoved` for node changes, and `fallback`. A refused variant (unknown node or gem, item that does not fit, bad config) is listed after the others with its `error`; the call still succeeds. ' +
+        '`pointsAdded` / `pointsRemoved` for node changes, and `fallback`. A refused variant (unknown node or gem, item that does not fit or parse, bad config) is listed after the others with its `error`; the call still succeeds. ' +
         "A row's `ignoredMods` lists item mod lines Path of Building does not count (misspelled, unsupported, or an anoint this tree does not have): the row's numbers leave them out. " +
         "Path of Exile 2: rows list `levelChanged` [{change, from, to}] for gem `set` changes whose kept level the new gem lacks (evaluated at its natural maximum; support gems have one level), and a variant that ends with more charms active than the build has charm slots (the belt's Charm Slots) is refused, whatever it changes (also while the build is already over that limit; e.g. a charm turned on, or a belt with fewer Charm Slots): Path of Building would leave some of those charms out (turn a charm off in the same variant, `flasks`). " +
         'Numbers are rounded to 2 decimals (4 significant digits below 1). A node name resolves among the nodes the change can apply to (unallocated ones for allocate, allocated ones for deallocate); a name several of them share (e.g. "Strength") refuses that variant with the candidate ids, so pass ids for those. ' +

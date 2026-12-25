@@ -174,6 +174,15 @@ export function validateSlot(slot: unknown, validSlots?: string[]): string {
 }
 
 /**
+ * Longest item text any tool takes, in characters. The longest text PoB writes
+ * for a unique (get_item_text) is about 78,000 (Pearl of Tsoatha, one line per
+ * variant); test/phase3-test.ts and test/poe2-items-test.ts check them all.
+ */
+export const MAX_ITEM_TEXT = 100_000;
+/** Longest line of it (uniques reach 237): PoB's mod parser takes quadratic time in a line's length. */
+export const MAX_ITEM_LINE = 1_000;
+
+/**
  * Item text as it goes to the engine: a leading UTF-8 byte order mark (some
  * clipboards and editors add one) is removed, so PoB sees the real first line
  * ("Rarity: ..." or "Item Class: Viscera").
@@ -185,6 +194,13 @@ export function normalizeItemText(text: string): string {
 export function validateItemText(text: unknown): string {
   if (typeof text !== 'string') {
     throw new UserError('Item text must be a string');
+  }
+  if (text.length > MAX_ITEM_TEXT) {
+    throw new UserError(`Item text is too long: ${text.length} characters (at most ${MAX_ITEM_TEXT})`);
+  }
+  const longLine = text.split('\n').findIndex((line) => line.length > MAX_ITEM_LINE);
+  if (longLine >= 0) {
+    throw new UserError(`Item text line ${longLine + 1} is too long (at most ${MAX_ITEM_LINE} characters)`);
   }
   const trimmed = normalizeItemText(text).trim();
   if (trimmed.length === 0) {

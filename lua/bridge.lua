@@ -1106,6 +1106,9 @@ local function getItemInSlot(slotName)
 		rarity = item.rarity,
 		name = item.name,
 		baseName = item.baseName,
+		implicits = gameCompat.describeModLines(item.implicitModLines),
+		explicits = gameCompat.describeModLines(item.explicitModLines),
+		enchants = gameCompat.describeModLines(item.enchantModLines),
 	}
 end
 
@@ -4134,13 +4137,34 @@ local function getValidSlots()
 	return result
 end
 
-local function describeModLines(lines)
+-- A mod line as Path of Building shows and counts it, and its unrolled ranges
+-- ("(30-50)", several joined with ", "; nil for a line without one). PoB keeps
+-- the roll next to the text (`range`, 0 to 1) and scales some values
+-- (catalysts, corruption, modifier magnitudes); its formatModLine applies all
+-- of them, and returns nothing for a line whose value is 0.
+function gameCompat.rolledLine(modLine)
+	local ranges = { }
+	for range in modLine.line:gmatch("%(%-?%d+%.?%d*%-%-?%d+%.?%d*%)") do ranges[#ranges + 1] = range end
+	local function scales(key) return (tonumber(modLine[key]) or 1) ~= 1 end
+	if #ranges == 0 and not (scales("valueScalar") or scales("corruptedRange") or scales("displayValueScalar")) then
+		return modLine.line, nil
+	end
+	-- `extra` hidden: PoB's "not supported" remark is not part of the line.
+	local shown = itemLib.formatModLine(setmetatable({ extra = false }, { __index = modLine }))
+	local line = shown and stripColorCodes(shown)
+		or itemLib.applyRange(modLine.line, modLine.range or main.defaultItemAffixQuality or 0.5, modLine.valueScalar, modLine.corruptedRange)
+	return line, (#ranges > 0 and line ~= modLine.line) and table.concat(ranges, ", ") or nil
+end
+
+function gameCompat.describeModLines(lines)
 	local out = { }
 	if not lines then return out end
 	for _, modLine in ipairs(lines) do
 		if modLine and modLine.line then
+			local line, range = gameCompat.rolledLine(modLine)
 			table.insert(out, {
-				line = modLine.line,
+				line = line,
+				range = range,
 				crafted = modLine.crafted or false,
 				fractured = modLine.fractured or false,
 				enchant = modLine.enchant or false,
@@ -4208,9 +4232,9 @@ local function listEquippedItems()
 						corrupted = item.corrupted or false,
 						shaper = item.shaper or false,
 						elder = item.elder or false,
-						implicits = describeModLines(item.implicitModLines),
-						explicits = describeModLines(item.explicitModLines),
-						enchants = describeModLines(item.enchantModLines),
+						implicits = gameCompat.describeModLines(item.implicitModLines),
+						explicits = gameCompat.describeModLines(item.explicitModLines),
+						enchants = gameCompat.describeModLines(item.enchantModLines),
 						raw = item.raw,
 					}
 					slotChecks.weaponRow(slot, row)
@@ -4266,6 +4290,77 @@ local function describeGemData(gemData)
 	}
 	gameCompat.gemDataRow(gemData, row)
 	return row
+end
+
+-- lookup_gem's `description` and `stats`: what PoB's gem tooltip shows at the
+-- gem's natural maximum level and no quality. PoB's own tooltip code
+-- (GemSelectControl:AddGemTooltip) runs on a stand-in tooltip that collects
+-- its lines; the gem is a plain table, so the build does not change. Lines
+-- describeGemData already covers (name, tags, type, tier, family, level,
+-- requirements, Spirit) and a support's "Cast Time: Instant" are left out,
+-- and the title of a further effect or stat set becomes "<title>:".
+gameCompat.GEM_STAT_LINES = 40
+gameCompat.GEM_LINE_CHARS = 300
+function gameCompat.describeGemText(gemData, row)
+	local effect = gemData.grantedEffect
+	if not effect then return end
+	local function clean(text) return (stripColorCodes(text):gsub("%s*\n%s*", " "):gsub("^%s+", ""):gsub("%s+$", "")) end
+	local function clip(text)
+		if #text <= gameCompat.GEM_LINE_CHARS then return text end
+		return text:sub(1, gameCompat.GEM_LINE_CHARS - 3):gsub("[\192-\255]?[\128-\191]*$", "") .. "..."
+	end
+	if type(effect.description) == "string" and effect.description ~= "" then
+		row.description = clean(effect.description)
+	end
+	local lines = { }
+	local tooltip = setmetatable({
+		AddLine = function(_, size, text)
+			if type(text) == "string" and text ~= "" then lines[#lines + 1] = { size = tonumber(size) or 0, text = clean(text) } end
+		end,
+		-- Its other methods (AddSeparator, ...) do nothing; its fields stay unset.
+	}, { __index = function(_, key) if tostring(key):find("^%u") then return function() end end end })
+	local class = common.classes.GemSelectControl
+	if not class then
+		LoadModule("Classes/GemSelectControl")
+		class = common.classes.GemSelectControl
+	end
+	local gem = {
+		gemData = gemData, grantedEffect = effect, nameSpec = gemData.name, gemId = gemData.id, skillId = gemData.grantedEffectId,
+		level = gemData.naturalMaxLevel or 1, quality = 0, enabled = true, count = 1, enableGlobal1 = true, enableGlobal2 = true,
+	}
+	local ok, err = pcall(class.AddGemTooltip, setmetatable({ tooltip = tooltip, skillsTab = build.skillsTab }, { __index = class }), gem)
+	if not ok then
+		ConPrintf("[pob-mcp] gem tooltip for %s failed: %s", tostring(gemData.name), tostring(err))
+		row.statsError = "Path of Building's gem tooltip failed, so its stat lines are missing"
+		return
+	end
+	local titleSize = lines[1] and lines[1].size or 0
+	local stats, more = { }, 0
+	local known = { [clean(effect.description or "")] = true, [clean(gemData.tagString or "")] = true, [gemData.gemType or ""] = true }
+	for i, entry in ipairs(lines) do
+		local text = entry.text
+		local covered = i == 1 or known[text] or text:find("^Level: ") or text:find("^Tier: ") or text:find("^Category: ") or text:find("^Requires:? ")
+			or (row.spiritReservation and text:find("Reservation: %d+ Spirit$")) or (effect.support and text == "Cast Time: Instant")
+		if text ~= "" and not covered then
+			if #stats < gameCompat.GEM_STAT_LINES then
+				stats[#stats + 1] = clip(text) .. (entry.size >= titleSize and ":" or "")
+			else
+				more = more + 1
+			end
+		end
+	end
+	if #stats > 0 then row.stats = stats end
+	if more > 0 then row.statsMore = more end
+end
+
+-- CalcOffence's own test for the main skill (PoB-PoE2 keeps the flags on the stat set in use).
+function gameCompat.mainSkillAttack()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local skill = env and env.player and env.player.mainSkill
+	if not skill then return false end
+	local statSet = skill.activeEffect and skill.activeEffect.statSet
+	local flags = type(statSet) == "table" and statSet.skillFlags or skill.skillFlags
+	return (flags and flags.attack) == true
 end
 
 local function getSocketGroups()
@@ -4464,12 +4559,14 @@ local function replaceSocketGroupImpl(groupIndex, gems)
 	end
 end
 
-local function getGemByNameImpl(name)
+local function getGemByNameImpl(name, describe)
 	local gemData, errMsg = findGemByName(name)
 	if not gemData then
 		return nil, errMsg
 	end
-	return describeGemData(gemData), nil
+	local row = describeGemData(gemData)
+	if describe then gameCompat.describeGemText(gemData, row) end
+	return row, nil
 end
 
 local function getAvailableSupports(cmd, probe)
@@ -6788,7 +6885,7 @@ local DISPATCH = {
 	},
 	getGemByName = {
 		handler = function(cmd)
-			local gem, errMsg = getGemByNameImpl(cmd.name)
+			local gem, errMsg = getGemByNameImpl(cmd.name, cmd.describe)
 			if not gem then
 				userError(errMsg or ("Gem not found: " .. tostring(cmd.name)))
 			end
@@ -6855,6 +6952,8 @@ local DISPATCH = {
 			return slotChecks.weaponSetStatus({
 				disabledFixed = gameCompat.diagnoseCampaign and gameCompat.diagnoseCampaign(),
 				stats = getStats(),
+				-- Whether the main skill is an attack to PoB (only attacks use accuracy).
+				mainSkillAttack = gameCompat.mainSkillAttack(),
 				items = listEquippedItems(),
 				groups = getSocketGroups(),
 				allocatedNodes = getAllocatedNodesDetailed(),
