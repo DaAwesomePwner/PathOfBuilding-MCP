@@ -379,6 +379,7 @@ async function part1Registrar(luajit: string): Promise<void> {
     },
     { route: routeLoadBuild },
   );
+  tools.engine('diagnose_build', { description: 'Diagnose.', inputSchema: {} }, async (_args, session) => ({ xml: await session.exportXML() }));
   tools.plain('list_scenarios', { description: 'Scenarios.', inputSchema: {} }, async () => ({ scenarios: [] }));
 
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
@@ -429,6 +430,38 @@ async function part1Registrar(luajit: string): Promise<void> {
   await assert.rejects(reg.get('poe1').run((session) => session.loadBuild(POE1_XML)));
   assert.equal(reg.get('poe1').hasBuild(), false, 'the lost build is not reported as loaded');
   assert.match(textOf(await call('get_stats')), /^No build loaded in the PoE1 engine/);
+  // Calls sent together: one that waits behind a load sees the build that load leaves, not the one before it.
+  poe1Bridge.loadBuildXML = async (xml: string) => {
+    await sleep(80);
+    return loadXML.call(poe1Bridge, xml);
+  };
+  let loading = reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  let reading = call('diagnose_build');
+  await loading;
+  assert.notEqual((await reading as ToolResult).isError, true, `a read sent with the first load waits for it: ${textOf(await reading)}`);
+  poe1Bridge.loadBuildXML = async () => {
+    await sleep(80);
+    poe1Bridge.lostError = 'Path of Building rejected it (the engine now has no build loaded; load a build before continuing)';
+    throw new Error(poe1Bridge.lostError);
+  };
+  loading = reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  reading = call('diagnose_build');
+  await assert.rejects(loading);
+  assert.match(textOf(await reading), /^No build loaded in the PoE1 engine/, 'a read queued behind a load that loses the build');
+  // The load starts only once the read is under way: checked again when each of its operations gets its turn.
+  poe1Bridge.loadBuildXML = loadXML;
+  await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  await reg.get('poe1').run(async (session) => {
+    const between = session.requireBuild(async () => {
+      poe1Bridge.loadBuildXML = async () => {
+        poe1Bridge.lostError = 'the engine now has no build loaded';
+        throw new Error(poe1Bridge.lostError);
+      };
+      await assert.rejects(session.loadBuild(POE1_XML));
+      return session.exportXML();
+    });
+    await assert.rejects(between, /^NoBuildLoadedError|No build loaded/);
+  });
   // A failed load that kept the build changes nothing.
   poe1Bridge.loadBuildXML = loadXML;
   await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));

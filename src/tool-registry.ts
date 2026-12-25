@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { BuildSession } from './build-session.js';
+import { NoBuildLoadedError, type BuildSession } from './build-session.js';
 import type { EngineManager } from './engine-manager.js';
 import type { EngineRegistry } from './engine-registry.js';
 import { Game, GAME_INFO, otherGame, TOOL_GAME_TAGS, ToolGames, toolSupports } from './game.js';
@@ -436,9 +436,16 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
     // Tools registered by tests under names of their own are not held to it.
     const comparesLoaded = name === 'compare_builds' && (args as { against?: unknown }).against === undefined;
     const needsBuild = name in TOOL_GAMES && (!WORKS_WITHOUT_BUILD.has(name) || comparesLoaded);
-    const result = await engine.run((session) => {
-      if (needsBuild && !session.hasBuild()) throw noBuildError(name, game, engines);
-      return handler(args, session, { game, engine });
+    const result = await engine.run(async (session) => {
+      const run = () => handler(args, session, { game, engine });
+      if (!needsBuild) return run();
+      try {
+        return await session.requireBuild(run);
+      } catch (error) {
+        if (!(error instanceof NoBuildLoadedError)) throw error;
+        await new Promise((resolve) => setImmediate(resolve)); // a load that just failed is recorded first
+        throw noBuildError(name, game, engines);
+      }
     });
     if (SETS_ACTIVE_ON_SUCCESS.has(name)) engines.setActive(game);
     return REPLY_CARRIES_GAME.has(name) || changes(name) ? withGame(result, game) : result;

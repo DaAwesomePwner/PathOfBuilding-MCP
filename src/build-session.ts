@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { WeaponSet } from './poe2-tree.js';
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
@@ -339,6 +340,14 @@ export interface StatDelta {
 
 export type StatDiff = Record<string, StatDelta>;
 
+/** An operation needs a build and none is loaded at its turn (see BuildSession.requireBuild). */
+export class NoBuildLoadedError extends UserError {
+  constructor() {
+    super('No build loaded — call load_build or new_build first');
+    this.name = 'NoBuildLoadedError';
+  }
+}
+
 export class AsyncMutex {
   private queue: Array<() => void> = [];
   private locked = false;
@@ -380,6 +389,8 @@ export function computeDiff(before: Stats, after: Stats): StatDiff {
 export class BuildSession {
   private readonly bridge: LuaBridge;
   private readonly mutex = new AsyncMutex();
+  /** Set inside `requireBuild`: each operation is refused when no build is loaded at its turn. */
+  private readonly buildRequired = new AsyncLocalStorage<true>();
   private readonly snapshots = new Map<string, { stats: Stats; timestamp: number }>();
   private readonly undoStack: UndoEntry[] = [];
   private readonly maxUndo: number;
@@ -414,6 +425,7 @@ export class BuildSession {
     try {
       await this.bridge.start();
       this.handleRespawnUnlocked();
+      if (this.buildRequired.getStore() && !this.buildInfo) throw new NoBuildLoadedError();
       this.bridge.setRespawnHeld(true);
       try {
         return await fn();
@@ -423,6 +435,18 @@ export class BuildSession {
     } finally {
       release();
     }
+  }
+
+  /**
+   * Run `fn`, which works on the loaded build. It waits for operations already
+   * queued (a load sent together with it) before looking for the build, and
+   * each of its own operations looks again at its turn, since a load that ran
+   * in between may have lost it. Without one: NoBuildLoadedError.
+   */
+  async requireBuild<T>(fn: () => Promise<T>): Promise<T> {
+    (await this.mutex.acquire())();
+    if (!this.buildInfo) throw new NoBuildLoadedError();
+    return this.buildRequired.run(true, fn);
   }
 
   /** load_build / reset_build replace the whole build, so they skip the restart notice. */
