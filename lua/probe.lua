@@ -48,7 +48,9 @@
 --     jewel socket holding a jewel, a multiple-choice option, or a node that
 --     grants a skill (the skill's socket group exists only after a full recalc);
 --   * an item in a passive-tree jewel socket (cluster graphs / conquered
---     nodes are rebuilt by the spec), an item granting a skill or replacing
+--     nodes are rebuilt by the spec; `itemMode` "plain", which
+--     suggest_upgrades sends, excepts jewels the tree does not react to), an
+--     item granting a skill or replacing
 --     one that does, or a change that may empty an off-hand or abyssal
 --     socket whose item grants one;
 --   * every variant while the party tab's "export buffs" option is on (see
@@ -358,6 +360,38 @@ return function(ctx)
 		return out
 	end
 
+	-- How a `probe` command relaxes the item fallbacks (suggest_upgrades only):
+	--   "plain": a swap of plain jewels in an allocated passive-tree socket
+	--     goes through the calculator, which reads a socket's jewel from its
+	--     slot as a full recalculation does. Plain (plainJewel): nothing the
+	--     passive tree reacts to, so the tree is the same with either jewel.
+	--     So does (PoE2) a non-unique weapon or off-hand for one on the same
+	--     base, neither granting a skill: PoB's weapon set check of the skill
+	--     groups looks at weapon types only, so it finds nothing to change;
+	--   "weigh": every item change goes through the calculator, and an item
+	--     entry may be { slot, affixes } (a benchmark item crafted from mod
+	--     ids, itemData.benchmarkItem). Granted skills and the tree then stay
+	--     those of the committed build, so the numbers only compare mods on
+	--     one item with each other; they are never reported as a change.
+	--     `rough` variants compare with each other only.
+	local itemMode = nil
+	local function plainJewel(item)
+		if item == nil then return true end
+		if item.type ~= "Jewel" or item.jewelRadiusIndex or item.clusterJewel or hasGrantedSkills(item) then return false end
+		for key, value in pairs(item.jewelData or { }) do
+			if key ~= "limitDisabled" and not (type(value) == "table" and next(value) == nil) then return false end
+		end
+		for _, mod in ipairs(item.modList or { }) do
+			if mod.name == "GrantedPassive" or mod.name == "ExtraSkill" then return false end
+		end
+		return true
+	end
+
+	local function sameWeapon(current, item)
+		local function common(i) return i and i.rarity ~= "UNIQUE" and i.rarity ~= "RELIC" and not hasGrantedSkills(i) end
+		return common(current) and common(item) and current.baseName == item.baseName
+	end
+
 	-- Parse every item and check what can be checked against the committed
 	-- build (user errors before any change); an item whose fit depends on
 	-- another item of the same variant is checked again when it is applied.
@@ -369,7 +403,8 @@ return function(ctx)
 		local parsed, bySlot, reason = { }, { }, nil
 		for i, entry in ipairs(list) do
 			local unequip = type(entry) == "table" and entry.unequip == true and entry.itemText == nil
-			if type(entry) ~= "table" or type(entry.slot) ~= "string" or not (unequip or type(entry.itemText) == "string") then
+			local crafted = itemMode == "weigh" and type(entry) == "table" and (type(entry.affixes) == "table" or type(entry.base) == "string")
+			if type(entry) ~= "table" or type(entry.slot) ~= "string" or not (unequip or crafted or type(entry.itemText) == "string") then
 				userError("items[" .. i .. "] must be { slot, itemText } or { slot, unequip = true }")
 			end
 			-- Unknown slots and (for an item) slots PoB hides on this tree are
@@ -377,12 +412,20 @@ return function(ctx)
 			local slot = ctx.usableSlot(entry.slot, not unequip)
 			if bySlot[entry.slot] then userError("Slot " .. entry.slot .. " is listed twice") end
 			local item = nil
-			if not unequip then item = ctx.parseItemText(entry.itemText, entry.slot) end
+			if crafted then
+				item = ctx.gameCompat.itemData.benchmarkItem(entry)
+			elseif not unequip then
+				item = ctx.parseItemText(entry.itemText, entry.slot)
+			end
 			bySlot[entry.slot] = true
 			parsed[i] = { slot = slot, item = item, itemText = entry.itemText, unequip = unequip }
 			local current = tab.items[slot.selItemId or 0]
-			if slot.nodeId then
-				reason = reason or (entry.slot .. " is a passive tree jewel socket")
+			if itemMode == "weigh" then
+				-- Compared with other mods on the same item only (see itemMode).
+			elseif slot.nodeId then
+				if not (itemMode == "plain" and build.spec.allocNodes[slot.nodeId] and plainJewel(current) and plainJewel(item)) then
+					reason = reason or (entry.slot .. " is a passive tree jewel socket")
+				end
 			elseif hasGrantedSkills(item) or hasGrantedSkills(current) then
 				reason = reason or ("the item for " .. entry.slot .. " or the item it replaces grants a skill")
 			else
@@ -1014,7 +1057,10 @@ return function(ctx)
 		end
 		if byValue then
 			local jewels = { }
-			for nodeId, itemId in pairs(build.spec.jewels) do jewels[#jewels + 1] = nodeId .. "=" .. tostring(itemId) end
+			-- An empty socket has no entry or 0 (PoB adds the zeros when it first updates the sockets).
+			for nodeId, itemId in pairs(build.spec.jewels) do
+				if itemId ~= 0 then jewels[#jewels + 1] = nodeId .. "=" .. tostring(itemId) end
+			end
 			table.sort(jewels)
 			add("jewels", table.concat(jewels, ","))
 		end
@@ -1152,7 +1198,8 @@ return function(ctx)
 			-- Full fallback snapshots items AND skills (including set1/2/3).
 			-- Keep this separate from itemReason: reconciliation alone cannot
 			-- add/remove groups and does not invalidate a mainSkill index.
-			if ctx.gameCompat.weaponProbeReason then reason = reason or ctx.gameCompat.weaponProbeReason(p.slot) end
+			local calculated = itemMode == "weigh" or (itemMode == "plain" and sameWeapon(build.itemsTab.items[p.slot.selItemId or 0], p.item))
+			if ctx.gameCompat.weaponProbeReason and not calculated then reason = reason or ctx.gameCompat.weaponProbeReason(p.slot) end
 			if p.slot.nodeId then socketItems = socketItems + 1 end
 		end
 		local mayAllocate = #addList + #masteries > 0
@@ -1277,6 +1324,7 @@ return function(ctx)
 			nodeSet = nodeSet, adding = adding, fallbackReason = reason, treeOnly = treeOnly, modLines = modLines,
 			masteries = masteries, swap = swap, mainSkill = mainSkill, flasks = flasks,
 			treeOpts = treeOpts, switches = switches, calcAdd = calcAdd,
+			rough = itemMode == "weigh" and variant.rough == true,
 		}
 	end
 
@@ -1382,6 +1430,9 @@ return function(ctx)
 				end
 				override.addNodes, override.removeNodes = add, remove
 			end
+			-- PoB-PoE2 sets up the skills of the weapon set not in use as well,
+			-- at almost the cost of the rest; choosing mods does without.
+			if checked.rough then override.skipWeaponSetContexts = true end
 			wipeCalculatorCache()
 			capturedEnv, capturedInit = nil, nil
 			local output = calcFunc(override, useFullDPS)
@@ -1417,6 +1468,16 @@ return function(ctx)
 	end
 
 	function M.probe(cmd)
+		if cmd.itemMode == nil then return M.runCommand(cmd) end
+		if cmd.itemMode ~= "plain" and cmd.itemMode ~= "weigh" then userError("itemMode must be plain or weigh") end
+		itemMode = cmd.itemMode
+		local ok, res = pcall(M.runCommand, cmd)
+		itemMode = nil
+		if not ok then error(res, 0) end
+		return res
+	end
+
+	function M.runCommand(cmd)
 		flushPendingRecalc()
 		if cmd.candidates ~= nil then return M.listCandidates(cmd) end
 		-- `fingerprint`: the committed state by value (see fingerprint), which
@@ -1713,17 +1774,19 @@ return function(ctx)
 	end
 
 	-- Items of a checked variant equipped (or slots emptied) for real, as
-	-- the bridge's equipItem / unequipItem commands do.
-	local function commitItems(parsed)
-		for _, p in ipairs(parsed) do
+	-- the bridge's equipItem / unequipItem commands do. `once`: the caller's
+	-- recalculation is the last item's (one is what those commands do too).
+	local function commitItems(parsed, once)
+		for i, p in ipairs(parsed) do
+			local defer = once and i == #parsed and not p.slot.nodeId
 			if p.unequip then
 				-- As the bridge's unequipItem command does.
 				p.slot:SetSelItemId(0)
 				build.buildFlag = true
 				build.itemsTab:PopulateSlots()
-				runCallback("OnFrame")
+				if not defer then runCallback("OnFrame") end
 			else
-				ctx.equipItemInSlot(p.slot.slotName, p.itemText)
+				ctx.equipItemInSlot(p.slot.slotName, p.itemText, defer)
 			end
 		end
 	end
@@ -1756,7 +1819,7 @@ return function(ctx)
 			local item = not slot.nodeId and not own[slot] and tab.items[slot.selItemId or 0]
 			if item then held[#held + 1] = { slot = slot, name = tostring(item.title or item.name) } end
 		end
-		commitItems(checked.items)
+		commitItems(checked.items, cmd.once == true)
 		commitFlasks(checked.flasks)
 		local function ids(list)
 			local out = { }

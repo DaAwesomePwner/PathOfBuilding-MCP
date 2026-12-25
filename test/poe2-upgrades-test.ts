@@ -17,6 +17,11 @@
 //      from PoB-PoE2's trade query generator; a build over the charm limit
 //      refused up front. The build never changes.
 //   3. End to end over MCP with game: 'poe2'.
+//   4. suggest_upgrades' gains: slots ordered by what a benchmark item adds;
+//      its text gives evaluate_changes and compare_items the same numbers (a
+//      bow, a unique's slot, a gear jewel socket, empty slots with a chosen
+//      base); runes and charm slots kept; one failing slot, the bounds; on
+//      Release.xml (no gear) a staff, which takes full recalculations.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -24,7 +29,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BuildSession, type UpgradeSuggestion } from '../src/build-session.js';
-import { LuaBridge } from '../src/lua-bridge.js';
+import { evaluateChanges, roundStat } from '../src/evaluate-changes.js';
+import { EngineCommandError, LuaBridge } from '../src/lua-bridge.js';
 import { computeStatWeights, DEFAULT_STAT_WEIGHT_MODS, POE2_DEFAULT_STAT_WEIGHT_MODS } from '../src/stat-weights.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
@@ -139,7 +145,7 @@ async function test2SuggestUpgrades(bridge: LuaBridge): Promise<void> {
   assert(charm1.kind === 'charm' && charm1.active === true && charm1.empty === false, `Charm 1: ${JSON.stringify(charm1)}`);
   assert(/Path of Exile 2 charm mods .* pass slot to run the search anyway/.test(charm1.modsError ?? ''), `Charm 1 mods: ${charm1.modsError}`);
   const charm2 = row(rows, 'Charm 2');
-  assert(charm2.kind === 'charm' && charm2.priority === 100 && /^Empty charm slot: .*equip a charm first/.test(charm2.modsError ?? ''),
+  assert(charm2.kind === 'charm' && charm2.priority === null && /gain not estimated/.test(charm2.note ?? '') && /^Empty charm slot: .*equip a charm first/.test(charm2.modsError ?? ''),
     `Charm 2 (one free charm slot): ${JSON.stringify(charm2)}`);
   const charm3 = row(rows, 'Charm 3');
   assert(charm3.priority === null && /^no free charm slot: the build has 2 charm slots/.test(charm3.note ?? ''), `Charm 3: ${JSON.stringify(charm3)}`);
@@ -257,8 +263,171 @@ async function test3Mcp(): Promise<void> {
   log('  ok');
 }
 
+const GAIN_STATS = ['CombinedDPS', 'TotalEHP', 'MissingFireResist', 'MissingColdResist', 'MissingLightningResist', ...['Str', 'Dex', 'Int'].flatMap((a) => [a, `Req${a}`])];
+
+/** The rules every ranking follows: by gain, priority from it, slots without room or without an estimate behind the others. */
+function checkRanking(label: string, rows: UpgradeSuggestion[]): void {
+  const ranked = rows.filter((r) => r.priority !== null);
+  assert(ranked.length > 0 && rows.slice(0, ranked.length).every((r) => r.priority !== null), `${label}: ranked slots first`);
+  ranked.forEach((r, i) => {
+    const score = r.gain!.score;
+    assert(i === 0 || ranked[i - 1].gain!.score >= score, `${label}: ${r.slot} not in the order of the gains`);
+    assert(r.priority === (score > 0 ? Math.min(100, Math.max(1, Math.round(score))) : 0), `${label}: ${r.slot} priority ${r.priority} for ${score}`);
+    assert(r.dpsContribution !== null && r.ehpContribution !== null, `${label}: ${r.slot} keeps its contributions`);
+    const { mods, sameModsAs, itemText } = r.benchmark!;
+    assert(itemText === undefined, `${label}: ${r.slot} has a text only when asked for`);
+    const jewel = r.kind !== 'gear';
+    const count = (type: string): number => (mods ?? []).filter((m) => m.type === type).length;
+    assert(sameModsAs !== undefined ? mods === undefined && ranked.findIndex((o) => o.slot === sameModsAs) < i
+      : count('Prefix') + count('Suffix') > 0 && Math.max(count('Prefix'), count('Suffix')) <= (jewel ? 2 : 3), `${label}: ${r.slot} mods ${JSON.stringify(r.benchmark)}`);
+    for (const m of mods ?? []) {
+      const [tier, of] = m.tier.split('/').map(Number);
+      assert(tier >= Math.min(3, of), `${label}: ${r.slot} ${m.mod}: tier ${m.tier} is better than the rule allows`);
+    }
+  });
+  for (const r of rows.filter((s) => s.priority === null)) {
+    assert(r.gain === undefined && r.benchmark === undefined && /gain not estimated/.test(r.note ?? ''), `${label}: ${r.slot} without a number says so: ${r.note}`);
+  }
+}
+
+/**
+ * One slot asked for: the gain the whole call gave (there plain jewels and weapons go through the calculator, here the
+ * ordinary way), and a text that evaluate_changes, compare_items and the warnings' stats confirm.
+ */
+async function checkBenchmark(session: BuildSession, slot: string, listed?: UpgradeSuggestion): Promise<UpgradeSuggestion> {
+  const [row] = await session.suggestUpgrades(slot, { modSlots: 0 });
+  const { gain, benchmark } = row;
+  assert(gain && benchmark?.itemText && benchmark.mods, `${slot}: no benchmark: ${row.note}`);
+  if (listed) {
+    const numbers = (r: UpgradeSuggestion): string => JSON.stringify([r.gain, r.dpsContribution, r.ehpContribution].map((v) => v ?? null));
+    assert(JSON.stringify(listed.gain) === JSON.stringify(gain) && close(listed.dpsContribution, row.dpsContribution) && close(listed.ehpContribution, row.ehpContribution),
+      `${slot}: alone ${numbers(row)}, in the whole call ${numbers(listed)}`);
+  }
+  const variants = [{ items: [{ slot, itemText: benchmark.itemText }] }];
+  const { base, results } = await evaluateChanges(session, { variants, stats: GAIN_STATS });
+  const { delta } = results[0];
+  assert(delta && delta.CombinedDPS === gain.dps && delta.TotalEHP === gain.ehp, `${slot}: evaluate_changes ${JSON.stringify(results[0])}, gain ${JSON.stringify(gain)}`);
+  const [candidate] = (await session.compareItems(slot, [benchmark.itemText])).candidates;
+  assert(candidate.error === null && roundStat(candidate.diff?.CombinedDPS?.delta ?? 0) === gain.dps && roundStat(candidate.diff?.TotalEHP?.delta ?? 0) === gain.ehp,
+    `${slot}: compare_items ${candidate.error} ${JSON.stringify([candidate.diff?.CombinedDPS, candidate.diff?.TotalEHP])}, gain ${JSON.stringify(gain)}`);
+  for (const [moved, percent] of [[candidate.diff.CombinedDPS, gain.dpsPct], [candidate.diff.TotalEHP, gain.ehpPct]] as const) {
+    if (moved) assert(Math.abs((percent ?? 0) - (100 * Number(moved.delta)) / Number(moved.before)) < 0.006, `${slot}: ${JSON.stringify(moved)} is not ${percent}%`);
+  }
+  // The warnings name exactly what the build has now and loses.
+  const stat = (key: string, after: boolean): number => Number(base[key] ?? 0) + (after ? Number(delta[key] ?? 0) : 0);
+  const warnings = (benchmark.warnings ?? []).join('; ');
+  for (const element of ['Fire', 'Cold', 'Lightning']) {
+    const lost = stat(`Missing${element}Resist`, false) === 0 && stat(`Missing${element}Resist`, true) > 0;
+    assert(lost === warnings.includes(`${element} resistance would fall`), `${slot}: ${element} cap lost: ${lost}; ${warnings}`);
+  }
+  for (const attr of ['Str', 'Dex', 'Int']) {
+    const short = (after: boolean): number => stat(`Req${attr}`, after) - stat(attr, after);
+    if (short(true) > 0 && short(false) <= 0) assert(new RegExp(`attribute requirement not met: ${attr}`).test(warnings), `${slot}: ${attr} short by ${short(true)}; ${warnings}`);
+  }
+  // A mod's own worth: the same item as plain text without the mod's line.
+  const plain = benchmark.itemText.split('\n').filter((l) => !/^(Crafted: |Prefix: |Suffix: )/.test(l));
+  const lineOf = (mod: string): number => plain.findIndex((l) => /\{(prefix|suffix)\}/.test(l) && l.replace(/\{[^}]*\}/g, '') === mod);
+  const own = benchmark.mods.find((m) => lineOf(m.mod) >= 0 && ((m.dpsPct ?? 0) > 0.5 || (m.ehpPct ?? 0) > 0.5));
+  if (own) {
+    const less = await session.probe({ stats: GAIN_STATS, variants: [plain, plain.filter((_, i) => i !== lineOf(own.mod))].map((l) => ({ items: [{ slot, itemText: l.join('\n') }] })) });
+    for (const [key, worth] of [['CombinedDPS', own.dpsPct ?? 0], ['TotalEHP', own.ehpPct ?? 0]] as const) {
+      const lost = (100 * (Number(less.results[0].stats[key]) - Number(less.results[1].stats[key]))) / Number(less.base[key]);
+      assert(Math.abs(lost - worth) < 0.02, `${slot}: ${own.mod} is worth ${worth}% ${key}, without its line ${lost}%`);
+    }
+  }
+  return row;
+}
+
+/** Failures and bounds of the gain estimates: they cost slots their gain, not the call its answer. */
+async function checkFailures(session: BuildSession, bridge: LuaBridge, slot: string): Promise<void> {
+  const realSend = bridge.send.bind(bridge);
+  const failing = async (message: string): Promise<UpgradeSuggestion[]> => {
+    (bridge as unknown as { send: typeof bridge.send }).send = (<T>(command: object, timeout?: number): Promise<T> => {
+      const c = command as { cmd?: string; slot?: string };
+      return c.cmd === 'benchmarkText' && c.slot === slot ? Promise.reject(new EngineCommandError(message)) : realSend<T>(command, timeout);
+    }) as typeof bridge.send;
+    try {
+      return await session.suggestUpgrades(undefined, { modSlots: 0 });
+    } finally {
+      (bridge as unknown as { send: typeof bridge.send }).send = realSend;
+    }
+  };
+  const rows = await failing('simulated benchmark failure');
+  checkRanking('one failing slot', rows);
+  const failed = rows.filter((r) => /simulated benchmark failure/.test(r.note ?? ''));
+  assert(failed.length === 1 && failed[0].slot === slot && failed[0].priority === null && failed[0].dpsContribution !== null, `only ${slot} loses its gain: ${JSON.stringify(failed)}`);
+  let error: unknown;
+  await failing('simulated; call reset_build').catch((e: unknown) => { error = e; });
+  assert(error instanceof EngineCommandError, `a failure naming reset_build fails the call: ${String(error)}`);
+  // Out of time after a few looks at the clock: every slot is still listed, the ones left out say why.
+  let looks = 0;
+  const late = await session.suggestUpgrades(undefined, { modSlots: 0, limits: { timeBudgetMs: 3, clock: () => looks++ } });
+  assert(late.length === rows.length && late.some((r) => /gain not estimated: the 0\.003 s time budget ran out; pass slot/.test(r.note ?? '')), 'time budget noted');
+  assert(late.every((r) => (r.priority === null) === (r.gain === undefined)), 'no number for the slots left out');
+}
+
+/** Allocate the first passive-tree jewel socket with a path. */
+async function allocateSocket(session: BuildSession): Promise<string> {
+  for (const { slot } of (await session.getValidSlots()).filter((s) => s.kind === 'treeJewel')) {
+    try {
+      await session.allocateNodes([Number(slot.slice('Jewel '.length))]);
+      return slot;
+    } catch (e) {
+      if (!(e instanceof UserError)) throw e;
+    }
+  }
+  throw new Error('no jewel socket can be allocated');
+}
+
+async function test4Gains(bridge: LuaBridge): Promise<void> {
+  log('Test 4: suggest_upgrades ranks by the gain of a benchmark item');
+  const session = await primedSession(bridge);
+  const journal = bridge.committedCount();
+  const { suggestions: rows, benchmark } = await unchanged('gains', session, bridge, () => session.suggestUpgradesReport(undefined, { modSlots: 0 }));
+  assert(/third-best tier that item level \d+/.test(benchmark), `the rule: ${benchmark}`);
+  checkRanking('Core', rows);
+  assert(rows.filter((r) => r.kind === 'gear').every((r) => r.gain), 'every gear slot has a gain');
+  const slots = ['Weapon 1', 'Weapon 2', 'Body Armour', 'Body Armour Jewel Socket 1', 'Belt', 'Amulet', 'Gloves'];
+  const alone = await unchanged('one slot', session, bridge, async () => {
+    const out = new Map<string, UpgradeSuggestion>();
+    for (const slot of slots) out.set(slot, await checkBenchmark(session, slot, row(rows, slot)));
+    return out;
+  });
+  const bow = alone.get('Weapon 1')!.benchmark!;
+  assert(bow.base === 'Recurve Bow' && !bow.baseChosen && bow.mods!.some((m) => /increased Physical Damage/.test(m.mod) && (m.dpsPct ?? 0) > 0),
+    `local mods weighed on the bow: ${JSON.stringify(bow.mods)}`);
+  assert((bow.itemText!.match(/^Rune: Storm Rune$/gm) ?? []).length === 2 && /^Quality: 10$/m.test(bow.itemText!), 'runes and quality kept');
+  assert(/Has 2 Charm Slots/.test(alone.get('Belt')!.benchmark!.itemText!), 'charm slots kept');
+  assert(alone.get('Amulet')!.benchmark!.baseChosen === true && row(rows, 'Ring 2').benchmark!.sameModsAs === 'Ring 1', 'empty slots: a chosen base; two rings listed once');
+  // An empty socket asked for: a gain, still not ranked.
+  const empty = await unchanged('empty socket', session, bridge, () => checkBenchmark(session, 'Body Armour Jewel Socket 2'));
+  assert(empty.empty && empty.priority === null && empty.benchmark!.baseChosen === true, `empty socket: ${JSON.stringify(empty)}`);
+  await unchanged('failures', session, bridge, () => checkFailures(session, bridge, 'Belt'));
+  assert(bridge.committedCount() === journal, 'nothing journaled');
+  // A jewel on the passive tree: the calculator's numbers over all slots are those of the full recalculations alone.
+  const treeSocket = await allocateSocket(session);
+  await session.swapItemWithDiff(treeSocket, ['Rarity: RARE', 'Test Spark', 'Emerald', '10% increased Attack Speed', '10% increased Projectile Damage'].join('\n'));
+  const withJewel = row(await session.suggestUpgrades(undefined, { modSlots: 0 }), treeSocket);
+  assert(withJewel.kind === 'treeJewel' && (withJewel.dpsContribution ?? 0) > 0, `tree jewel: ${JSON.stringify(withJewel)}`);
+  await unchanged('tree jewel', session, bridge, () => checkBenchmark(session, treeSocket, withJewel));
+
+  // No gear at all: the first full recalculation on a build loaded without jewels restores exactly too.
+  await session.loadBuild(readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8'));
+  const bare = await session.suggestUpgrades(undefined, { modSlots: 0 });
+  checkRanking('Release', bare);
+  const weapon = row(bare, 'Weapon 1');
+  assert(/(Staff|Wand)$/.test(weapon.benchmark?.base ?? '') && weapon.gain!.dpsPct! > 0, `a caster's empty weapon slot: ${JSON.stringify(weapon)}`);
+  await unchanged('staff', session, bridge, () => checkBenchmark(session, 'Weapon 1', weapon));
+  const capped = await unchanged('no full recalculations', session, bridge, () => session.suggestUpgrades(undefined, { modSlots: 0, limits: { maxFallbacks: 0 } }));
+  checkRanking('no full recalculations', capped);
+  assert(/gain not estimated: at most 0 benchmarks that need a full recalculation/.test(row(capped, 'Weapon 1').note ?? ''), `Weapon 1: ${JSON.stringify(row(capped, 'Weapon 1'))}`);
+  const wands = await session.readItemData<{ results: Array<{ type?: string }> }>({ cmd: 'itemSearch', slot: 'Weapon 1', query: 'wand', kind: 'base' });
+  assert(wands.results.some((r) => r.type === 'Wand'), 'wands are bases for Weapon 1');
+  log('  ok');
+}
+
 async function main(): Promise<void> {
-  for (const test of [test1StatWeights, test2SuggestUpgrades]) {
+  const run = async (test: (bridge: LuaBridge) => Promise<void>): Promise<void> => {
     const bridge = new LuaBridge(env.paths, 120_000, { game: 'poe2' });
     await bridge.start();
     try {
@@ -266,8 +435,14 @@ async function main(): Promise<void> {
     } finally {
       await bridge.shutdown();
     }
-  }
+  };
+  // Each test has its own engine; the gains, the longest, run beside the others.
+  const gains = run(test4Gains);
+  gains.catch(() => {});
+  await run(test1StatWeights);
+  await run(test2SuggestUpgrades);
   await test3Mcp();
+  await gains;
   log('All PoE2 stat_weights / suggest_upgrades tests passed');
 }
 

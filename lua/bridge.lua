@@ -1661,7 +1661,8 @@ local function removeUnusedItem(tab, id)
 	end
 end
 
-local function equipItemInSlot(slotName, itemRaw)
+-- `defer`: the caller recalculates (lua/probe.lua).
+local function equipItemInSlot(slotName, itemRaw, defer)
 	local tab = build.itemsTab
 	local slot = slotChecks.usableSlot(slotName, true)
 	local newItem = parseItemText(itemRaw, slotName)
@@ -1684,7 +1685,7 @@ local function equipItemInSlot(slotName, itemRaw)
 		runCallback("OnFrame")
 		error("Path of Building did not keep the item in " .. slotName .. " (slot validation changed?)")
 	end
-	runCallback("OnFrame")
+	if not defer then runCallback("OnFrame") end
 	return newItem
 end
 
@@ -2899,7 +2900,7 @@ end
 
 -- set_config undo and the full snapshot restore (restoreConfig). `token`:
 -- the restore a probe fallback or apply_changes remembered tables for.
-function ConfigTables.restoreInput(input, token)
+function ConfigTables.restoreInput(input, token, defer)
 	if not (build.configTab and build.configTab.input) then
 		error("Config tab not available")
 	end
@@ -2931,7 +2932,9 @@ function ConfigTables.restoreInput(input, token)
 		build.configTab:BuildModList()
 	end
 	build.buildFlag = true
-	runCallback("OnFrame")
+	-- `defer`: a full restore goes on with the items and skills, whose own
+	-- recalculation covers this one.
+	if not defer then runCallback("OnFrame") end
 end
 
 -- PoB's save of the build (Build:SaveDB, which only composes the text). The
@@ -6644,7 +6647,7 @@ local DISPATCH = {
 		handler = function(_cmd) return { refusal = gameCompat.whatIfBlock() } end,
 	},
 	restoreConfig = {
-		handler = function(cmd) ConfigTables.restoreInput(cmd.input or { }, cmd.token) return { } end,
+		handler = function(cmd) ConfigTables.restoreInput(cmd.input or { }, cmd.token, cmd.defer == true) return { } end,
 		mutating = true,
 	},
 
@@ -8114,9 +8117,11 @@ do
 
 	-- Prefixes and suffixes that can roll on `item` with its base tags, with
 	-- tiers: within one family (type, group, stats) the highest-level mod is
-	-- tier 1. Item level is not applied here.
+	-- tier 1. Item level is not applied here. Also returns the families, each a
+	-- list of mod ids, best tier first.
 	function itemData.rollable(item)
-		if item.rollableCache then return item.rollableCache.ok, item.rollableCache.tiers end
+		local cached = item.rollableCache
+		if cached then return cached.ok, cached.tiers, cached.families end
 		local ok = itemData.rollableWith(item, itemData.baseTags(item))
 		local families = { }
 		for modId in pairs(ok) do
@@ -8134,8 +8139,8 @@ do
 			end)
 			for i, id in ipairs(ids) do tiers[id] = { tier = i, of = #ids } end
 		end
-		item.rollableCache = { ok = ok, tiers = tiers }
-		return ok, tiers
+		item.rollableCache = { ok = ok, tiers = tiers, families = families }
+		return ok, tiers, families
 	end
 
 	function itemData.compareMods(item, a, b)
@@ -8907,6 +8912,222 @@ do
 		return result
 	end }
 
+	-- ------------------------------------------------------------------
+	-- Upgrade benchmarks (suggest_upgrades, src/upgrade-potential.ts): what a
+	-- realistic new rare on a slot's base would do. `benchmarkSlots` makes a
+	-- blank rare per slot and lists the mods it can roll, one realistic tier
+	-- each; the probe crafts them on the blank (benchmarkItem, an item entry
+	-- with `affixes`); `benchmarkText` gives the finished item's text.
+	-- Nothing is added to the build.
+	-- ------------------------------------------------------------------
+
+	itemData.BENCHMARK_TIER = 3
+	itemData.BENCHMARK_BASES = 48
+	itemData.benchmarks = { }
+
+	-- What a new item on the base keeps of the equipped one: quality (and
+	-- catalyst), sockets and the anoint (PoE1: enchantments).
+	-- lua/poe2/itemdata.lua adds runes and charm slots.
+	function itemData.benchmarkKeep(item, equipped)
+		if item.quality ~= nil and equipped.quality ~= nil then item.quality = equipped.quality end
+		item.catalyst, item.catalystQuality = equipped.catalyst, equipped.catalystQuality
+		if equipped.sockets then item.sockets = copyTable(equipped.sockets) end
+		if item.base.type == "Jewel" then return end
+		if itemData.anointable(equipped) then
+			local copy = construct("Item", equipped:BuildRaw())
+			for _, a in ipairs(itemData.anointLines(copy, itemData.anointNodes())) do
+				if not a.inactive then
+					item.enchantModLines[1] = { line = copy.enchantModLines[a.index].line, [itemData.ANOINT_FLAG] = true, modTags = { } }
+					return
+				end
+			end
+		end
+		if itemData.ENCHANTS_ARE_ANOINTS then
+			for _, ml in ipairs(equipped.enchantModLines or { }) do item.enchantModLines[#item.enchantModLines + 1] = copyTable(ml) end
+		end
+	end
+
+	-- A rare without affixes on `base`: base implicits at the middle roll.
+	function itemData.benchmarkBlank(baseName, base, equipped, itemLevel)
+		local item = itemData.newItem(baseName, base, "RARE", "Upgrade Benchmark")
+		itemData.setRoll(item.implicitModLines, itemData.ROLLS.avg)
+		item.itemLevel = itemLevel
+		item:BuildAndParseRaw()
+		if equipped then
+			itemData.benchmarkKeep(item, equipped)
+			item:BuildAndParseRaw()
+		end
+		return item
+	end
+
+	-- The mods `item` can roll, one tier per family (itemData.rollable): the
+	-- third-best tier its item level and the character's level allow, or the
+	-- lowest of fewer.
+	function itemData.benchmarkMods(item)
+		if not (item.crafted and item.affixes) then return { } end
+		local _, tiers, families = itemData.rollable(item)
+		local out = { }
+		for _, ids in pairs(families) do
+			local allowed = { }
+			for _, id in ipairs(ids) do
+				local level = item.affixes[id].level or 0
+				if level <= item.itemLevel and math.floor(level * 0.8) <= build.characterLevel then allowed[#allowed + 1] = id end
+			end
+			local id = allowed[math.min(itemData.BENCHMARK_TIER, #allowed)]
+			if id then
+				local mod = item.affixes[id]
+				out[#out + 1] = { id = id, type = mod.type, group = mod.group, tier = tiers[id].tier, tiers = tiers[id].of,
+					text = itemData.clip(itemLib.applyRange(table.concat(mod, "\n"), itemData.ROLLS.avg)) }
+			end
+		end
+		table.sort(out, function(a, b) return itemData.compareMods(item, a.id, b.id) end)
+		return out
+	end
+
+	-- Bases a new item for an empty slot could have: those the character can
+	-- wear, the highest level one of each type (jewellery, quivers and jewels:
+	-- of each implicit). src/upgrade-potential.ts measures which suits the build.
+	function itemData.benchmarkBases(slot, itemLevel)
+		local tab, output = build.itemsTab, build.calcsTab.mainOutput
+		local typed = (slot.nodeId or slot.parentSlot) and function(base) return base.type == "Jewel" end
+			or itemData.slotFilter(slot.slotName)
+		local best = { }
+		for name, base in pairs(itemData.bases()) do
+			local req = base.req or { }
+			local level = req.level or 0
+			if not base.hidden and typed(base) and level <= build.characterLevel and not itemData.maxRarity(base)
+				and (req.str or 0) <= (output.Str or 0) and (req.dex or 0) <= (output.Dex or 0) and (req.int or 0) <= (output.Int or 0)
+				and not (base.type == "Jewel" and (base.subType == "Cluster" or base.subType == "Timeless" or base.subType == "Radius")) then
+				local key = base.type .. "|" .. tostring(base.subType)
+				if not (base.weapon or base.armour) then key = key .. "|" .. itemData.template(itemData.lower(base.implicit)) end
+				local b = best[key]
+				if not b or level > b.level or (level == b.level and name < b.name) then best[key] = { name = name, base = base, level = level } end
+			end
+		end
+		local list = { }
+		for _, b in pairs(best) do list[#list + 1] = b end
+		table.sort(list, function(a, b) if a.level ~= b.level then return a.level > b.level end return a.name < b.name end)
+		local out = { }
+		for _, b in ipairs(list) do
+			local item = itemData.benchmarkBlank(b.name, b.base, nil, itemLevel)
+			if #out < itemData.BENCHMARK_BASES and tab:IsItemValidForSlot(item, slot.slotName) and #itemData.benchmarkMods(item) > 0 then
+				out[#out + 1] = { name = b.name, item = item }
+			end
+		end
+		return out
+	end
+
+	function itemData.benchmarkSlot(entry, itemLevel)
+		local slot = itemData.searchSlot(entry.slot)
+		local equipped = build.itemsTab.items[slot.selItemId or 0]
+		if equipped and equipped.clusterJewel then
+			return { none = "a cluster jewel's passives exist only after a full recalculation, so its mods cannot be weighed" }
+		end
+		local item = nil
+		if equipped then
+			item = itemData.benchmarkBlank(equipped.baseName, equipped.base, equipped, itemLevel)
+			-- A base only uniques have (Timeless Jewel) rolls nothing: another base, as for an empty slot.
+			if #itemData.benchmarkMods(item) == 0 then item, equipped = nil, nil end
+		end
+		local chosen = nil
+		if not item then
+			local known = itemData.benchmarks[entry.slot]
+			local bases = entry.base and known and known.bases or itemData.benchmarkBases(slot, itemLevel)
+			if #bases == 0 then return { none = "no base this character can wear in the slot rolls prefixes or suffixes" } end
+			for _, b in ipairs(bases) do
+				if b.name == (entry.base or bases[1].name) then item, chosen = b.item, true end
+			end
+			if not item then userError("Unknown benchmark base " .. tostring(entry.base)) end
+			if not entry.base and #bases > 1 then
+				itemData.benchmarks[entry.slot] = { bases = bases }
+				local names = { }
+				for i, b in ipairs(bases) do names[i] = b.name end
+				return { bases = names }
+			end
+		end
+		local mods = itemData.benchmarkMods(item)
+		local prefixLimit, suffixLimit = itemData.limits(item)
+		itemData.benchmarks[entry.slot] = { item = item, equipped = equipped }
+		return { base = item.baseName, chosen = chosen, prefixLimit = prefixLimit, suffixLimit = suffixLimit, mods = mods }
+	end
+
+	-- The blank of a slot with the given affixes, for the probe (one object
+	-- per slot, crafted anew each time). `group`: past the item's limits, to
+	-- test many mods at once. `base`: that base of an empty slot with one mod
+	-- of every family it can roll, to compare what the bases offer the build.
+	function itemData.benchmarkItem(entry)
+		local plan = itemData.benchmarks[entry.slot]
+		local item = plan and plan.item
+		for _, b in ipairs(entry.base and plan and plan.bases or { }) do
+			if b.name == entry.base then item = b.item end
+		end
+		if not item then error("no benchmark item for " .. tostring(entry.slot), 0) end
+		local ids = entry.affixes
+		local group = entry.group == true or entry.base ~= nil
+		if entry.base then
+			ids = { }
+			for i, mod in ipairs(itemData.benchmarkMods(item)) do ids[i] = mod.id end
+		end
+		local lists = { Prefix = { }, Suffix = { } }
+		for i, id in ipairs(ids) do
+			local mod = item.affixes[id]
+			if not mod then error("unknown benchmark mod " .. tostring(id), 0) end
+			if not group then
+				-- With the tags the other mods add, as the crafting dropdowns check it.
+				local tags = itemData.baseTags(item)
+				for j, other in ipairs(ids) do
+					if j ~= i then for _, tag in ipairs(item.affixes[other].tags or { }) do tags[tag] = true end end
+				end
+				if not itemData.canRoll(item, mod, tags) then userError(id .. " cannot roll together with the other mods") end
+			end
+			local list = lists[mod.type]
+			list[#list + 1] = { modId = id, range = itemData.ROLLS.avg }
+		end
+		if group then
+			-- PoB's Craft and parser keep to the limits: a plain rare with the mods' lines.
+			item = itemData.benchmarkBlank(item.baseName, item.base, plan.equipped, item.itemLevel)
+			for _, id in ipairs(ids) do
+				for _, line in ipairs(item.affixes[id]) do
+					item.explicitModLines[#item.explicitModLines + 1] = { line = itemLib.applyRange(line, itemData.ROLLS.avg), modTags = { } }
+				end
+			end
+			item.crafted = false
+			item:BuildAndParseRaw()
+			return item
+		end
+		local limits = { }
+		limits.Prefix, limits.Suffix = itemData.limits(item)
+		for kind, list in pairs(lists) do
+			list.limit = item[kind == "Prefix" and "prefixes" or "suffixes"].limit
+			for i = #list + 1, limits[kind] do list[i] = { modId = "None" } end
+		end
+		item.prefixes, item.suffixes = lists.Prefix, lists.Suffix
+		item:Craft()
+		return item
+	end
+
+	DISPATCH.benchmarkSlots = { handler = function(cmd)
+		local itemLevel = math.min(82, build.characterLevel + 2)
+		local out = { }
+		for i, entry in ipairs(cmd.slots or { }) do
+			local ok, res = pcall(itemData.benchmarkSlot, entry, itemLevel)
+			if not ok then
+				local text = tostring(res)
+				res = { none = text:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX and text:sub(#USER_ERROR_PREFIX + 1)
+					or "Path of Building could not build the benchmark item: " .. stripColorCodes(text) }
+			end
+			res.slot = entry.slot
+			out[i] = res
+		end
+		return { slots = out, itemLevel = itemLevel }
+	end }
+
+	DISPATCH.benchmarkText = { handler = function(cmd)
+		local item = itemData.benchmarkItem({ slot = cmd.slot, affixes = cmd.affixes })
+		local req = item.requirements or { }
+		return { text = itemData.textResult(item).text, req = { Str = req.strMod, Dex = req.dexMod, Int = req.intMod } }
+	end }
+
 	-- Looked up per call, so lua/poe2/itemdata.lua's replacements apply.
 	for name, field in pairs({
 		itemSearch = "searchCommand",
@@ -9316,7 +9537,7 @@ local function dispatch(cmd)
 		if expectBuild and build and build.spec then gameCompat.afterCommand() end
 		if not ran then error(b, 0) end
 		if TEST_CHANGE_COMMANDS[cmd.cmd] then testChangeDone = true end
-		if entry.mutating then
+		if entry.mutating and not cmd.defer then
 			b.stats = getStats()
 		end
 		return b

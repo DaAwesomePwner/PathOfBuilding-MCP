@@ -31,7 +31,7 @@ const SMALL_CHUNK = 5;
 
 const KEY_STATS = ['CombinedDPS', 'TotalEHP', 'Life', 'EnergyShield', 'FireResist', 'ColdResist', 'LightningResist', 'ChaosResist'];
 const ATTRIBUTES = ['Str', 'Dex', 'Int', 'Omni'] as const;
-const ATTRIBUTE_STATS = ATTRIBUTES.flatMap((a) => [a, `Req${a}`]);
+export const ATTRIBUTE_STATS = ATTRIBUTES.flatMap((a) => [a, `Req${a}`]);
 /** Path of Building's Full DPS roll-up runs only when one of these is asked for. */
 const FULL_DPS_STATS = ['FullDPS', 'FullDotDPS'];
 
@@ -280,7 +280,7 @@ async function measure(
 }
 
 /** Attributes the build falls short of with the item on, unless it already did by as much without it and the item is not to blame. */
-function unmetAttributes(base: Stats, after: Stats, req: Candidate['req']): string[] {
+export function unmetAttributes(base: Stats, after: Stats, req: Candidate['req']): string[] {
   const out: string[] = [];
   for (const attr of ATTRIBUTES) {
     const [have, need, had, needed] = [after[attr], after[`Req${attr}`], base[attr], base[`Req${attr}`]];

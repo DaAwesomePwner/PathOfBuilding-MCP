@@ -66,8 +66,12 @@ interface UpgradeResp {
     modsError?: string;
     error?: string;
     currentItemName: string | null;
+    gain?: { score: number };
+    benchmark?: { base: string; mods?: Array<{ mod: string }>; sameModsAs?: string; itemText?: string };
   }>;
   modsNote?: string;
+  benchmark: string;
+  suggestedModsFrom?: string;
 }
 
 /** diagnose_build judges crit and hit chance only by the damage that depends on them. */
@@ -265,12 +269,17 @@ async function main(): Promise<void> {
     assert(approxEq(afterSug.CombinedDPS, baseline.CombinedDPS), `DPS restored after suggest_upgrades (b=${baseline.CombinedDPS}, a=${afterSug.CombinedDPS})`);
     log(`PASS: ${sugAll.suggestions.length} slots ranked, state restored`);
 
+    assert(/^gain = .*third-best tier.*middle roll/.test(sugAll.benchmark) && /trade search weights.*not the benchmark/.test(sugAll.suggestedModsFrom ?? ''),
+      `the reply says what a gain is and where suggestedMods come from: ${sugAll.benchmark} / ${sugAll.suggestedModsFrom}`);
+    assert(sugRanked.every((s) => s.gain && s.benchmark && s.benchmark.itemText === undefined), 'ranked rows carry their gain and benchmark');
+
     // Test 5: suggest_upgrades (single slot)
     log('Test 5: suggest_upgrades (single slot Body Armour)');
     const sugSingle = JSON.parse(extractText(await call(client, 'suggest_upgrades', { slot: 'Body Armour' }))) as UpgradeResp;
     assert(sugSingle.suggestions.length === 1, `expected 1, got ${sugSingle.suggestions.length}`);
     assert(sugSingle.suggestions[0].slot === 'Body Armour', 'slot match');
     assert((sugSingle.suggestions[0].suggestedMods?.length ?? 0) > 0 && sugSingle.modsNote === undefined, 'the given slot gets suggested mods');
+    assert(/^Rarity: RARE\n/.test(sugSingle.suggestions[0].benchmark?.itemText ?? ''), 'the given slot gets its benchmark text');
     log(`  Body Armour DPS contribution: ${sugSingle.suggestions[0].dpsContribution}`);
     log('PASS: single-slot suggest works');
 
