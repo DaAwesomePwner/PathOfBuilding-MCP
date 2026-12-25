@@ -1612,7 +1612,8 @@ do
 		if not copied then
 			local all = table.concat(kept, "\n")
 			for i = 3, #rawLines do
-				local line = rawLines[i]:gsub("%b{}", ""):gsub("^%s+", ""):gsub("%s+$", "")
+				-- As ParseRaw reads it: without `{tags}` and markers such as " (crafted)".
+				local line = rawLines[i]:gsub("%b{}", ""):gsub(" %(%l+%)", ""):gsub("^%s+", ""):gsub("%s+$", "")
 				if line:find("%d") and not line:find(":", 1, true) and not line:find("^Requires ") and not all:find(line, 1, true) then
 					local ok, mods, extra = pcall(function() return modLib.parseMod(itemLib.applyRange(line, 1)) end)
 					if ok and (not mods or extra) then out[#out + 1] = line end

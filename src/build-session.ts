@@ -544,7 +544,15 @@ export class BuildSession {
    */
   private async replaceBuildUnlocked(xml: string): Promise<{ info: BuildInfo; newBuild?: NewBuildExpected }> {
     // `newBuild`: a new_build request's expected result (the bridge adds it to the load's info).
-    const { newBuild, ...info } = (await this.bridge.loadBuildXML(xml)) as BuildInfo & { newBuild?: NewBuildExpected };
+    const loaded = await this.bridge.loadBuildXML(xml).catch((error: unknown) => {
+      if (error instanceof Error && this.bridge.getRecoveryState().lostError === error.message) {
+        // This refusal lost the open build (see LuaBridge.loadBuildXML). Nothing is loaded any more: the undo entries belong to the lost build. reset_build still has its XML.
+        this.buildInfo = null;
+        this.undoStack.length = 0;
+      }
+      throw error;
+    });
+    const { newBuild, ...info } = loaded as BuildInfo & { newBuild?: NewBuildExpected };
     this.originalXML = xml;
     this.buildInfo = cachedBuildInfo(info);
     this.configMetaCache = null;

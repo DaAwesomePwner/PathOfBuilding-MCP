@@ -239,7 +239,7 @@ export const WORKS_WITHOUT_BUILD: ReadonlySet<string> = new Set([
   'new_build',
   'reset_build',
   'undo_last_change',
-  'compare_builds',
+  'compare_builds', // with `against`; without it the loaded build is one side (runEngine)
   'add_sample_builds',
   'search_items',
   'get_item_text',
@@ -295,6 +295,7 @@ export function noBuildError(name: string, game: Game, engines: EngineRegistry):
       ? `A ${GAME_INFO[other].short} build is loaded: pass game: '${other}' to use it.`
       : `Load one with load_build, or start a blank one with new_build${game === 'poe2' ? " (game: 'poe2')" : ''}.`,
   );
+  if (name === 'compare_builds') parts.push('To compare two other builds, pass `against`.');
   return new UserError(parts.join(' '));
 }
 
@@ -433,7 +434,8 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
     if (explicit !== undefined && changes(name)) engines.setActive(game);
     const engine = engines.get(game);
     // Tools registered by tests under names of their own are not held to it.
-    const needsBuild = name in TOOL_GAMES && !WORKS_WITHOUT_BUILD.has(name);
+    const comparesLoaded = name === 'compare_builds' && (args as { against?: unknown }).against === undefined;
+    const needsBuild = name in TOOL_GAMES && (!WORKS_WITHOUT_BUILD.has(name) || comparesLoaded);
     const result = await engine.run((session) => {
       if (needsBuild && !session.hasBuild()) throw noBuildError(name, game, engines);
       return handler(args, session, { game, engine });

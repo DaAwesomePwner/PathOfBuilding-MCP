@@ -367,6 +367,24 @@ async function test5Rejected(): Promise<void> {
   await expectRestart('after the crash', session.getStats(), /build was restored/);
   assert((await session.getBuildInfo()).treeVersion === '3_13', 'the accepted build (3_13) is back');
   assertSame('restored accepted build', await state(session), accepted);
+  // The engine could not put the replaced build back either: nothing is loaded, and neither a restart nor an
+  // engine swap passes the blank character off as the build.
+  const LOST = 'the engine now has no build loaded';
+  assert(readFileSync(new URL('../lua/bridge.lua', import.meta.url), 'utf8').includes(LOST), "the bridge's wording for a lost build");
+  const send = bridge.send;
+  bridge.send = async () => {
+    bridge.send = send;
+    throw new Error(`rejected (${LOST}; load a build before continuing)`);
+  };
+  await rejection(session.loadBuild(badXml));
+  assert(!session.hasBuild() && session.undoStackDepth() === 0, 'a lost build is not reported as loaded');
+  const carried = await session.exportForEngineSwap();
+  assert(carried.xml === bridge.getRecoveryXML() && carried.note, `an engine swap carries the accepted XML with a note: ${carried.note}`);
+  await crash(bridge);
+  await expectRestart('after losing the build', session.getStats(), /./);
+  assert(!session.hasBuild(), 'a restart does not bring the lost build back silently');
+  await session.resetBuild();
+  assert(session.hasBuild(), 'reset_build loads the original build again');
   log('PASS 5');
 }
 
