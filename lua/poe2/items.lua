@@ -204,8 +204,7 @@ return function(ctx)
 		return { limit = tab.activeItemSet.charmLimit, slots = slots }
 	end
 
-	-- `defer`: the rest of a full restore recalculates (restoreConfig).
-	local function restoreCharms(state, defer)
+	local function restoreCharms(state)
 		local tab = build.itemsTab
 		local changed = false
 		for _, s in ipairs(state.slots or { }) do
@@ -227,7 +226,7 @@ return function(ctx)
 		if changed then
 			tab:PopulateSlots()
 			build.buildFlag = true
-			if not defer then runCallback("OnFrame") end
+			runCallback("OnFrame")
 		end
 		tab.activeItemSet.charmLimit = state.limit
 	end
@@ -294,7 +293,7 @@ return function(ctx)
 				if type(state) ~= "table" then return handler(cmd) end
 				held = true
 				local body = handler(cmd)
-				restoreCharms(state, cmd.defer)
+				restoreCharms(state)
 				emptied = { }
 				held = false
 				return body

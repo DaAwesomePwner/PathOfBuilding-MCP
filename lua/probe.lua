@@ -1388,9 +1388,30 @@ return function(ctx)
 		end
 	end
 
+	-- PoB-PoE2's CalcSetup sets the level of an item's granted skill on the live
+	-- gem, in calculator passes too: the highest one the attributes of that pass
+	-- allow. Returns the undo (PoB 1 has no `sourceLevel`: nothing to undo).
+	local GRANTED_LEVEL_FIELDS = { "level", "reqLevel", "reqStr", "reqDex", "reqInt" }
+	local function keepGrantedLevels()
+		local kept = { }
+		for _, group in ipairs(build.skillsTab.socketGroupList) do
+			local gem = group.gemList[1]
+			if gem and gem.sourceLevel then
+				local values = { }
+				for _, field in ipairs(GRANTED_LEVEL_FIELDS) do values[field] = gem[field] end
+				kept[#kept + 1] = { gem = gem, values = values }
+			end
+		end
+		return function()
+			for _, k in ipairs(kept) do
+				for _, field in ipairs(GRANTED_LEVEL_FIELDS) do k.gem[field] = k.values[field] end
+			end
+		end
+	end
+
 	-- One variant through the calculator: data changes, calcFunc, undo.
 	local function runFast(checked, calcFunc, keys, useFullDPS, nullFullDPS, rollUpHere)
-		local undos = { }
+		local undos = { keepGrantedLevels() }
 		local ok, res = pcall(function()
 			if checked.config then undos[#undos + 1] = applyConfig(checked.config) end
 			if #checked.modLines > 0 then undos[#undos + 1] = applyModLines(checked.modLines) end
@@ -1774,19 +1795,17 @@ return function(ctx)
 	end
 
 	-- Items of a checked variant equipped (or slots emptied) for real, as
-	-- the bridge's equipItem / unequipItem commands do. `once`: the caller's
-	-- recalculation is the last item's (one is what those commands do too).
-	local function commitItems(parsed, once)
-		for i, p in ipairs(parsed) do
-			local defer = once and i == #parsed and not p.slot.nodeId
+	-- the bridge's equipItem / unequipItem commands do.
+	local function commitItems(parsed)
+		for _, p in ipairs(parsed) do
 			if p.unequip then
 				-- As the bridge's unequipItem command does.
 				p.slot:SetSelItemId(0)
 				build.buildFlag = true
 				build.itemsTab:PopulateSlots()
-				if not defer then runCallback("OnFrame") end
+				runCallback("OnFrame")
 			else
-				ctx.equipItemInSlot(p.slot.slotName, p.itemText, defer)
+				ctx.equipItemInSlot(p.slot.slotName, p.itemText)
 			end
 		end
 	end
@@ -1819,7 +1838,7 @@ return function(ctx)
 			local item = not slot.nodeId and not own[slot] and tab.items[slot.selItemId or 0]
 			if item then held[#held + 1] = { slot = slot, name = tostring(item.title or item.name) } end
 		end
-		commitItems(checked.items, cmd.once == true)
+		commitItems(checked.items)
 		commitFlasks(checked.flasks)
 		local function ids(list)
 			local out = { }

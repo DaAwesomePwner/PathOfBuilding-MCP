@@ -382,6 +382,30 @@ async function allocateSocket(session: BuildSession): Promise<string> {
   throw new Error('no jewel socket can be allocated');
 }
 
+// Each grants a skill and is an explosion source.
+const EXPLOSION = ['Implicits: 0', 'Grants Skill: Level 5 Contagion', 'Enemies you kill have a 10% chance to explode, dealing a tenth of their maximum Life as Chaos Damage'];
+const EXPLOSION_ITEMS: Array<[string, string]> = [
+  ['Body Armour', ['Rarity: RARE', 'Test Blast', 'Garment', ...EXPLOSION].join('\n')],
+  ['Charm 2', ['Rarity: MAGIC', 'Ruby Charm', ...EXPLOSION].join('\n')],
+];
+
+async function checkExplosion(session: BuildSession, bridge: LuaBridge): Promise<void> {
+  for (const [slot, text] of EXPLOSION_ITEMS) {
+    await session.swapItemWithDiff(slot, text);
+    const groups = (await session.listSkillGroups()).map((g) => g.source ?? '');
+    assert(groups.includes('Explode') && groups.some((g) => g.startsWith('Item:')), `${slot}: the item's groups: ${groups.join(', ')}`);
+    // The build's Intelligence holds the skill at a lower level; a what-if with more must not raise the build's own.
+    await unchanged(`granted skill level, ${slot}`, session, bridge, () => session.probe({ stats: ['Life'], variants: [{ config: { customMods: '+100 to Intelligence' } }] }));
+    await unchanged(`explosion source in ${slot}`, session, bridge, () => session.suggestUpgrades(undefined, { modSlots: 0 }));
+    // PoB empties the charm slots here (no item changes): the undo brings the source back before the skills.
+    await unchanged(`charm limit undone, ${slot}`, session, bridge, async () => {
+      await session.applyChanges({ config: { customMods: 'Cannot use Charms' } });
+      await session.undoLastChange();
+    });
+    await session.undoLastChange();
+  }
+}
+
 async function test4Gains(bridge: LuaBridge): Promise<void> {
   log('Test 4: suggest_upgrades ranks by the gain of a benchmark item');
   const session = await primedSession(bridge);
@@ -408,6 +432,7 @@ async function test4Gains(bridge: LuaBridge): Promise<void> {
   assert(empty.empty && empty.priority === null && empty.benchmark!.baseChosen === true, `empty socket: ${JSON.stringify(empty)}`);
   await unchanged('failures', session, bridge, () => checkFailures(session, bridge, 'Belt'));
   assert(bridge.committedCount() === journal, 'nothing journaled');
+  await checkExplosion(session, bridge);
   // Rune and jewel sockets on one item.
   await session.swapItemWithDiff('Body Armour', MIXED_SOCKETS);
   const mixed = (await checkBenchmark(session, 'Body Armour')).benchmark!.itemText!;

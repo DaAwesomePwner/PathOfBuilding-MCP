@@ -741,8 +741,8 @@ export class BuildSession {
   }
 
   /** Restore without judging the result (callers check `exact`). */
-  private async restoreItemsStateUnlocked(state: ItemsState, defer = false): Promise<ItemsRestoreReport> {
-    return this.bridge.send<{ ok: true } & ItemsRestoreReport>({ cmd: 'restoreItemsState', state, ...(defer ? { defer } : {}) });
+  private async restoreItemsStateUnlocked(state: ItemsState): Promise<ItemsRestoreReport> {
+    return this.bridge.send<{ ok: true } & ItemsRestoreReport>({ cmd: 'restoreItemsState', state });
   }
 
   private assertItemsExact(report: ItemsRestoreReport): void {
@@ -764,7 +764,6 @@ export class BuildSession {
     items: ItemsState,
     between?: () => Promise<void>,
     after?: () => Promise<void>,
-    deferItems = false,
   ): Promise<void> {
     // A snapshot whose item ids no longer name its items (taken before the
     // engine was restarted or the build was reloaded) is refused before the
@@ -776,7 +775,7 @@ export class BuildSession {
     let treeReport = await this.verifyTreeUnlocked(tree);
     if (!treeReport.exact) treeReport = await this.restoreTreeStateUnlocked(tree);
     if (between) await between();
-    const itemsReport = await this.restoreItemsStateUnlocked(items, deferItems);
+    const itemsReport = await this.restoreItemsStateUnlocked(items);
     if (treeReport.exact) treeReport = await this.verifyTreeUnlocked(tree);
     if (!treeReport.exact) treeReport = await this.restoreTreeStateUnlocked(tree);
     if (after) await after();
@@ -901,13 +900,12 @@ export class BuildSession {
     return this.withLock(() => this.restoreConfigUnlocked(snapshot));
   }
 
-  private async restoreConfigUnlocked(snapshot: ConfigSnapshot, defer = false): Promise<void> {
+  private async restoreConfigUnlocked(snapshot: ConfigSnapshot): Promise<void> {
     await this.bridge.send({
       cmd: 'restoreConfig',
       input: snapshot.input,
       ...(snapshot.charmSlots !== undefined ? { charmSlots: snapshot.charmSlots } : {}),
       ...(snapshot.token !== undefined ? { token: snapshot.token } : {}),
-      ...(defer ? { defer } : {}),
     });
   }
 
@@ -940,8 +938,7 @@ export class BuildSession {
     return this.withLock(() => this.restoreAllUnlocked(snapshot));
   }
 
-  /** `once` (suggest_upgrades' what-ifs): one recalculation for items and skills together; the probe checks the result by value. */
-  private async restoreAllUnlocked(snapshot: FullSnapshot, once = false): Promise<void> {
+  private async restoreAllUnlocked(snapshot: FullSnapshot): Promise<void> {
     // Order matters: restore tree first (cheap, atomic; it also puts socketed
     // jewels back, which PoB keeps on the spec and which the tree state alone
     // owns), then config, then items: every slot re-selects its snapshot item
@@ -954,10 +951,8 @@ export class BuildSession {
     await this.restoreTreeAndItemsUnlocked(
       snapshot.tree,
       snapshot.items,
-      // The skills restore always recalculates, so the config needs none of its own.
-      () => this.restoreConfigUnlocked(snapshot.config, true),
+      () => this.restoreConfigUnlocked(snapshot.config),
       () => this.restoreSkillsUnlocked(snapshot.skills),
-      once,
     );
   }
 
@@ -1014,12 +1009,7 @@ export class BuildSession {
         send: (command) => {
           const { cmd, variants } = command as { cmd?: string; variants?: unknown };
           if (cmd === 'probe' && variants !== undefined && itemMode !== undefined) return this.bridge.send({ ...command, itemMode });
-          if (cmd !== 'probeCommit') return this.bridge.send(command);
-          return this.bridge.send({
-            ...command,
-            ...(fallbackToken !== undefined ? { configToken: fallbackToken } : {}),
-            ...(itemMode !== undefined ? { once: true } : {}),
-          });
+          return this.bridge.send(cmd === 'probeCommit' && fallbackToken !== undefined ? { ...command, configToken: fallbackToken } : command);
         },
         validateConfig: (options) => this.validateConfigOptionsUnlocked(options),
         snapshot: async () => {
@@ -1028,7 +1018,7 @@ export class BuildSession {
           snapshot.config.token = fallbackToken;
           return snapshot;
         },
-        restore: (snapshot) => this.restoreAllUnlocked(snapshot as FullSnapshot, itemMode !== undefined),
+        restore: (snapshot) => this.restoreAllUnlocked(snapshot as FullSnapshot),
         snapshotTree: () => {
           fallbackToken = undefined;
           return this.snapshotTreeUnlocked();

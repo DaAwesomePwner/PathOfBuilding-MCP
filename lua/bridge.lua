@@ -1661,8 +1661,7 @@ local function removeUnusedItem(tab, id)
 	end
 end
 
--- `defer`: the caller recalculates (lua/probe.lua).
-local function equipItemInSlot(slotName, itemRaw, defer)
+local function equipItemInSlot(slotName, itemRaw)
 	local tab = build.itemsTab
 	local slot = slotChecks.usableSlot(slotName, true)
 	local newItem = parseItemText(itemRaw, slotName)
@@ -1685,7 +1684,7 @@ local function equipItemInSlot(slotName, itemRaw, defer)
 		runCallback("OnFrame")
 		error("Path of Building did not keep the item in " .. slotName .. " (slot validation changed?)")
 	end
-	if not defer then runCallback("OnFrame") end
+	runCallback("OnFrame")
 	return newItem
 end
 
@@ -1878,10 +1877,9 @@ end
 -- captured item id (by id, so nothing is re-added), items added since the
 -- capture (probe items, the item a swap added) are deleted, and the item
 -- order is the captured one. Snapshot items are never deleted, so ids held
--- by older snapshots (tree states, undo entries) stay valid. `defer`: the
--- caller restores the skills next, which recalculates. Returns
+-- by older snapshots (tree states, undo entries) stay valid. Returns
 -- { exact, mismatches?, removedItemIds? }.
-local function restoreItemsState(state, defer)
+local function restoreItemsState(state)
 	if type(state) ~= "table" or type(state.slots) ~= "table" or type(state.itemOrder) ~= "table" then
 		error("restoreItemsState: malformed item state")
 	end
@@ -1980,7 +1978,7 @@ local function restoreItemsState(state, defer)
 	if changed or #removed > 0 then
 		tab:PopulateSlots()
 		build.buildFlag = true
-		if not defer then runCallback("OnFrame") end
+		runCallback("OnFrame")
 	end
 	for _, slot in ipairs(tab.orderedSlots) do
 		if not slot.nodeId then
@@ -2901,7 +2899,7 @@ end
 
 -- set_config undo and the full snapshot restore (restoreConfig). `token`:
 -- the restore a probe fallback or apply_changes remembered tables for.
-function ConfigTables.restoreInput(input, token, defer)
+function ConfigTables.restoreInput(input, token)
 	if not (build.configTab and build.configTab.input) then
 		error("Config tab not available")
 	end
@@ -2933,9 +2931,7 @@ function ConfigTables.restoreInput(input, token, defer)
 		build.configTab:BuildModList()
 	end
 	build.buildFlag = true
-	-- `defer`: a full restore goes on with the items and skills, whose own
-	-- recalculation covers this one.
-	if not defer then runCallback("OnFrame") end
+	runCallback("OnFrame")
 end
 
 -- PoB's save of the build (Build:SaveDB, which only composes the text). The
@@ -6648,7 +6644,7 @@ local DISPATCH = {
 		handler = function(_cmd) return { refusal = gameCompat.whatIfBlock() } end,
 	},
 	restoreConfig = {
-		handler = function(cmd) ConfigTables.restoreInput(cmd.input or { }, cmd.token, cmd.defer == true) return { } end,
+		handler = function(cmd) ConfigTables.restoreInput(cmd.input or { }, cmd.token) return { } end,
 		mutating = true,
 	},
 
@@ -6863,7 +6859,7 @@ local DISPATCH = {
 		handler = function(_cmd) return { state = captureItemsState() } end,
 	},
 	restoreItemsState = {
-		handler = function(cmd) return restoreItemsState(cmd.state, cmd.defer == true) end,
+		handler = function(cmd) return restoreItemsState(cmd.state) end,
 	},
 	checkItemsState = {
 		-- Raises when the captured ids no longer name the captured items.
@@ -9543,7 +9539,7 @@ local function dispatch(cmd)
 		if expectBuild and build and build.spec then gameCompat.afterCommand() end
 		if not ran then error(b, 0) end
 		if TEST_CHANGE_COMMANDS[cmd.cmd] then testChangeDone = true end
-		if entry.mutating and not cmd.defer then
+		if entry.mutating then
 			b.stats = getStats()
 		end
 		return b

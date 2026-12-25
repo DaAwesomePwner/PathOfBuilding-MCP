@@ -315,6 +315,20 @@ async function checkSockets(session: BuildSession): Promise<void> {
   await session.undoLastChange();
 }
 
+const SPOREGUARD = "Rarity: UNIQUE\nSporeguard\nSaint's Hauberk\nImplicits: 0\nTrigger Level 10 Contaminate when you Kill an Enemy\nEnemies on Fungal Ground you Kill Explode, dealing 10% of their Life as Chaos Damage";
+
+/** An item that grants a skill and is an explosion source: its full recalculations put both back (skills restore relinks the source). */
+async function checkExplosion(session: BuildSession): Promise<void> {
+  await session.swapItemWithDiff('Body Armour', SPOREGUARD);
+  const groups = (await session.listSkillGroups()).map((g) => g.source ?? '');
+  assert(groups.includes('Explode') && groups.some((g) => /Sporeguard/.test(g)), `Sporeguard's groups: ${groups.join(', ')}`);
+  const xml = await session.exportBuild('xml');
+  const row = (await session.suggestUpgrades(undefined, { modSlots: 0 })).find((r) => r.slot === 'Body Armour')!;
+  assert(row.gain, `Sporeguard has a gain: ${JSON.stringify(row)}`);
+  assert((await session.exportBuild('xml')) === xml, 'Sporeguard: the build changed');
+  await session.undoLastChange();
+}
+
 async function test10Gains(bridge: LuaBridge, fixtureXml: string): Promise<void> {
   log('Test 10: suggest_upgrades ranks by the gain of a benchmark item');
   const session = new BuildSession(bridge);
@@ -344,6 +358,7 @@ async function test10Gains(bridge: LuaBridge, fixtureXml: string): Promise<void>
   await session.undoLastChange();
   await checkSameBase(session);
   await checkSockets(session);
+  await checkExplosion(session);
   await checkFailures(session, bridge, 'Gloves');
   // Out of time once the mods of the gear are gathered: the gear still gets its gains, the jewels say why they have none.
   let looks = 0;
