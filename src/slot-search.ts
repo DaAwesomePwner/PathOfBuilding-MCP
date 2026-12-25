@@ -430,9 +430,9 @@ export function registerSlotSearch(tools: ToolRegistrar): void {
     'find_best_for_slot',
     {
       description:
-        'Rank every unique for a slot, or every anoint (kind "anoint") for the item in it, by what it does for the build. Applies nothing. ' +
-        'Rows: `unmet` attributes, `empties` (slots the item clears), `variant` of `variants`; anoints give the recipe, equipped.anoint.worth the present one\'s gain. ' +
-        '`leftOut`: what was not measured, by reason. `use`: how to get a row\'s item text.',
+        'Rank every unique for a slot, or every anoint (kind "anoint") for the item in it, by what it does for the build. The build is not changed. To find which slot to upgrade first use suggest_upgrades. ' +
+        'Rows: `unmet` attributes, `empties` (slots the item clears), `variant` of `variants`; anoints give the recipe, and equipped.anoint.worth is the gain of the present one. ' +
+        '`leftOut`: what was not measured, by reason. `use`: how to get the item text of a row.',
       inputSchema: {
         slot: z.string().min(1).describe('As list_valid_slots names it.'),
         kind: z.enum(['unique', 'anoint']).optional().describe('Default "unique".'),
@@ -440,11 +440,11 @@ export function registerSlotSearch(tools: ToolRegistrar): void {
         objective: z
           .object({ weights: weightsSchema, mode: z.enum(['relative', 'absolute']).optional() })
           .optional()
-          .describe('Instead of rankBy; as evaluate_changes.'),
+          .describe('Weighted score instead of `rankBy`, as in evaluate_changes.'),
         limit: z.number().int().min(1).max(MAX_SLOT_LIMIT).optional().describe(`Rows (default ${DEFAULT_SLOT_LIMIT}).`),
-        query: z.string().trim().max(100).optional().describe('Text in the name, type or mods.'),
+        query: z.string().trim().max(100).optional().describe('Only items with this text in the name, type or mods.'),
         roll: z.enum(ROLLS).optional().describe('Default "avg".'),
-        includeHigherLevel: z.boolean().optional().describe('Above the character level too.'),
+        includeHigherLevel: z.boolean().optional().describe('Also items above the character level (default false).'),
         position: z.number().int().min(1).max(4).optional().describe('Which anoint to replace, if several.'),
         includeText: z.number().int().min(0).max(MAX_SLOT_LIMIT).optional().describe('Item text for the first N rows.'),
       },

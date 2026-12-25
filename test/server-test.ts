@@ -11,6 +11,10 @@ import { setupTestEnv } from './_skip.js';
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
 
+/** Most characters of JSON all listed tools / one tool may take. */
+const MAX_DEFINITIONS = 100_000;
+const MAX_DEFINITION = 8_000;
+
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
 }
@@ -219,6 +223,21 @@ async function main(): Promise<void> {
     for (const n of [...BUILD_CHANGING_TOOLS, ...NOT_BUILD_CHANGING]) assert(names.includes(n), `${n} is classified but not registered`);
     for (const n of ['add_sample_builds', 'snapshot_and_compare']) assert(!BUILD_CHANGING_TOOLS.has(n), `${n} does not change the build`);
     log(`PASS: ${BUILD_CHANGING_TOOLS.size} build-changing tools`);
+
+    log('Test 8d: size of the tool definitions (every client loads all of them into the model context)');
+    const definitionSizes = tools.tools.map((t) => ({ name: t.name, size: JSON.stringify(t).length })).sort((a, b) => b.size - a.size);
+    const definitionTotal = definitionSizes.reduce((sum, t) => sum + t.size, 0);
+    const largest = definitionSizes.slice(0, 5).map((t) => `${t.name} ${t.size}`).join(', ');
+    const shorten = 'Shorten descriptions instead of raising the limit: keep what the tool does, when to use it rather than its neighbour, whether it changes the build, ' +
+      'value formats, defaults, one-game arguments and results that are easy to misread; move the rest to the tool catalog in README.md / GETTING_STARTED.md.';
+    assert(definitionTotal <= MAX_DEFINITIONS, `the tool definitions take ${definitionTotal} characters (at most ${MAX_DEFINITIONS}; largest: ${largest}). ${shorten}`);
+    assert(definitionSizes[0].size <= MAX_DEFINITION, `${definitionSizes[0].name}: its definition takes ${definitionSizes[0].size} characters (at most ${MAX_DEFINITION}). ${shorten}`);
+    const committed = 'Changes the build; undo_last_change reverts it.';
+    for (const t of tools.tools) {
+      const undoable = BUILD_CHANGING_TOOLS.has(t.name) && !['load_build', 'new_build', 'reset_build', 'undo_last_change'].includes(t.name);
+      assert(t.description!.includes(committed) === undoable, `${t.name}: its description must ${undoable ? '' : 'not '}say "${committed}"`);
+    }
+    log(`PASS: ${definitionTotal} characters in all; largest: ${largest}`);
 
     log('Test 9: compact JSON output');
     const statsText = extractText(await client.callTool({ name: 'get_stats', arguments: {} }));

@@ -651,7 +651,7 @@ export async function removeSampleBuilds(store: SampleStore, args: RemoveSampleB
 // Registration
 // ---------------------------------------------------------------------------
 
-const sampleName = z.string().min(1).max(80).describe("Sample name: 1-60 letters, digits, spaces and - _ . ' ( ) +.");
+const sampleName = z.string().min(1).max(80).describe("1-60 letters, digits, spaces and - _ . ' ( ) +.");
 
 /**
  * `engines`: the lookup of the server's per-game engines (`(g) => engines.get(g)`),
@@ -665,21 +665,16 @@ export function registerCommunitySamples(tools: ToolRegistrar, engines: SampleEn
     'add_sample_builds',
     {
       description:
-        'Add community builds to a named sample saved on disk (created if missing), for comparing the loaded build with what the community plays. ' +
-        'Each build is anything load_build accepts (build code, pobb.in / pastebin link, raw XML; poe.ninja links are refused: copy the build code from its "Path of Building" button). ' +
-        'A sample holds builds of ONE game, PoE1 or PoE2 (a build\'s game comes from its XML): the explicit `game` argument, else the existing sample\'s game, else the first build\'s; ' +
-        'a build of the other game is listed under `failed` and never saved. The builds are read in a short-lived engine of the sample\'s game, whatever game the loaded build is. ' +
-        "The builds are read with Path of Building's own engine in a short-lived second engine started for this call; the loaded build and its undo history are never changed. " +
-        'A build already in the sample is listed under `duplicates`, one Path of Building refuses (or that does not download) under `failed` with the reason; the others are still added. ' +
-        `At most ${MAX_ADD_BUILDS} builds per call and ${MAX_SAMPLE_BUILDS} per sample. ` +
-        'Returns { sample, game, count, added: [{ id, label, class, ascendancy, mainSkill, level }], duplicates, failed: [{ index, label, error }] }.',
+        'Save community builds in a named sample on disk (created if missing), for community_gap_report. The loaded build is not changed. ' +
+        'poe.ninja links are refused: copy the build code with its "Path of Building" button. A sample holds builds of one game: `game`, else the sample\'s, else that of the first build. ' +
+        `Builds that cannot be read are listed in \`failed\`, ones already there in \`duplicates\`; the others are added. At most ${MAX_SAMPLE_BUILDS} builds per sample.`,
       inputSchema: {
         sample: sampleName,
         builds: z
           .array(
             z.object({
-              source: z.string().min(1).describe('Build code (base64), pobb.in URL, pastebin URL, or raw XML (as load_build takes).'),
-              label: z.string().max(MAX_SAMPLE_LABEL).optional().describe('Short note, e.g. "poe.ninja #3 RF Chieftain".'),
+              source: z.string().min(1).describe('As load_build takes it: build code, pobb.in or pastebin URL, or XML.'),
+              label: z.string().max(MAX_SAMPLE_LABEL).optional().describe('Short note, e.g. "RF Chieftain #3".'),
             }),
           )
           .min(1)
@@ -695,14 +690,12 @@ export function registerCommunitySamples(tools: ToolRegistrar, engines: SampleEn
     'list_samples',
     {
       description:
-        'List saved community build samples. No arguments: every sample with its game (poe1 / poe2), size and most common ascendancies / main skills; `game` lists only the samples of that game. ' +
-        '`sample`: its builds { id, label, class, ascendancy, mainSkill, level, addedAt, stale } (stale = read with another Path of Building version; the next gap report reads it again). ' +
-        '`sample` + `build` (id): that build and its items by slot { slot, name, base, rarity }; with `slot` also that item\'s full text (`item.itemText`, the PoB "Copy item" text swap_item and apply_changes take). Read-only.',
+        'List the saved community samples. With `sample`: its builds (`stale`: read with another Path of Building version). With `build` too: the items of that build by slot. With `slot` too: the text of that item, for compare_items, swap_item or apply_changes.',
       inputSchema: {
-        game: z.enum(['poe1', 'poe2']).optional().describe("Only the samples of this game (with `sample`: refuses a sample of the other game)."),
+        game: z.enum(['poe1', 'poe2']).optional().describe('Only samples of this game.'),
         sample: sampleName.optional(),
-        build: z.string().min(1).max(40).optional().describe('Build id (from list_samples `sample`).'),
-        slot: z.string().min(1).max(80).optional().describe('Item slot of that build (e.g. "Body Armour", "Ring 1", "Tree jewel 26725").'),
+        build: z.string().min(1).max(40).optional().describe('Build id, from the list of builds.'),
+        slot: z.string().min(1).max(80).optional().describe('E.g. "Ring 1", "Tree jewel 26725".'),
       },
     },
     async (args) => listSamples(engines, store, args),
@@ -712,12 +705,11 @@ export function registerCommunitySamples(tools: ToolRegistrar, engines: SampleEn
     'remove_sample_builds',
     {
       description:
-        'Remove builds from a saved community sample by id (`ids`; an unknown id is refused and nothing is removed), or delete the whole sample (`deleteSample: true`). ' +
-        'Works on a sample of either game and reports its `game`. Never touches the loaded build.',
+        'Remove builds from a saved community sample by id, or the whole sample with `deleteSample: true`. It cannot be undone. The loaded build is not changed.',
       inputSchema: {
         sample: sampleName,
-        ids: z.array(z.string().min(1).max(40)).min(1).max(MAX_REMOVE_IDS).optional().describe('Build ids to remove (from list_samples).'),
-        deleteSample: z.boolean().optional().describe('true removes the whole sample file.'),
+        ids: z.array(z.string().min(1).max(40)).min(1).max(MAX_REMOVE_IDS).optional().describe('From list_samples.'),
+        deleteSample: z.boolean().optional(),
       },
     },
     async (args) => removeSampleBuilds(store, args),

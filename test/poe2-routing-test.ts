@@ -397,7 +397,7 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.deepEqual(gameProp?.enum, ['poe1', 'poe2'], 'engine tools get an optional game argument');
   assert.match(
     (gameProp as { description?: string }).description ?? '',
-    /default: the active game \(set by load_build \/ new_build \/ reset_build, and by build-changing calls given an explicit game\), else PoE1/,
+    /^Default: the active game \(last loaded or changed\), else PoE1\.$/,
   );
   assert.ok(!(listed.get('test_poe1_edit')!.inputSchema.required ?? []).includes('game'));
   assert.equal((listed.get('list_scenarios')!.inputSchema.properties as Record<string, unknown> | undefined)?.game, undefined, 'plain tools do not');
