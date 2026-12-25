@@ -286,10 +286,16 @@ return function(ctx)
 	-- Slots
 	-- ------------------------------------------------------------------
 
+	-- Every kind of shield: PoB-PoE2 0.28 split the type "Shield" into Targe,
+	-- Crest Shield, Tower Shield and Buckler; the base tag is on all of them.
+	local function isShield(base)
+		return base.type == "Shield" or (base.tags ~= nil and base.tags.shield == true)
+	end
+
 	function itemData.primarySlot(base)
 		local t = base.type
 		if base.weapon or t == "Wand" or t == "Sceptre" or t == "Staff" then return "Weapon 1" end
-		if t == "Quiver" or t == "Shield" or t == "Focus" then return "Weapon 2" end
+		if t == "Quiver" or t == "Focus" or isShield(base) then return "Weapon 2" end
 		if t == "Ring" then return "Ring 1" end
 		if t == "Flask" then return base.subType == "Mana" and "Flask 2" or "Flask 1" end
 		if t == "Charm" then return "Charm 1" end
@@ -314,10 +320,11 @@ return function(ctx)
 		if s:match("^charm %d+$") then return function(b) return b.type == "Charm" end end
 		if s:match("^arm %d+$") or s == "arm" then return function(b) return b.subType == "Transcendent Arm" end end
 		if s:match("^leg %d+$") or s == "leg" then return function(b) return b.subType == "Transcendent Leg" end end
+		if s == "shield" then return isShield end
 		if s == "weapon 2" then
 			return function(b)
 				local info = data.weaponTypeInfo and data.weaponTypeInfo[b.type]
-				return b.type == "Shield" or b.type == "Quiver" or b.type == "Focus" or (b.weapon ~= nil and info ~= nil and info.oneHand == true)
+				return isShield(b) or b.type == "Quiver" or b.type == "Focus" or (b.weapon ~= nil and info ~= nil and info.oneHand == true)
 			end
 		end
 		return slotFilter(third and s or slot)

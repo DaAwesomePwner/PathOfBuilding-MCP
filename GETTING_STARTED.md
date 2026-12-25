@@ -396,7 +396,7 @@ allocate_nodes({ game: "poe1", nodes: ["Coordination"] })   // the active game i
 undo_last_change({})                                    // undoes that PoE1 allocation
 ```
 
-A tool or argument the call's game does not have is refused with the game to pass, e.g. `set_attribute_nodes is PoE2 only; the active build is PoE1 — pass game: 'poe2' …`. The server is tested against PoB-PoE2 v0.27.0.
+A tool or argument the call's game does not have is refused with the game to pass, e.g. `set_attribute_nodes is PoE2 only; the active build is PoE1 — pass game: 'poe2' …`. The server is tested against PoB-PoE2 v0.28.0.
 
 ## Important behavior to know
 
