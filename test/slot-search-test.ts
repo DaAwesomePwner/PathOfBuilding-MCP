@@ -243,6 +243,29 @@ async function testUniques(): Promise<void> {
   log('PASS');
 }
 
+/** Replace the anoint at `position` of the equipped amulet twice: each time the one there, the others keep their places. */
+async function replaceTwice(label: string, anoints: string[], position: number, names: [string, string]): Promise<void> {
+  const depth = session.undoStackDepth();
+  const order = [...anoints];
+  for (const name of names) {
+    const next = (await getItemText(session, { slot: 'Amulet', position, anoint: name })) as { text: string; replaces?: string };
+    assert(next.replaces === order[position - 1], `${label}: position ${position} replaces ${next.replaces}, not ${order[position - 1]}`);
+    order[position - 1] = name;
+    const found = [...next.text.matchAll(/Allocates (.+)/g)].map((m) => m[1]);
+    assert(JSON.stringify(found) === JSON.stringify(order), `${label}: ${JSON.stringify(found)} != ${JSON.stringify(order)}`);
+    await session.swapItemWithDiff('Amulet', next.text);
+  }
+  while (session.undoStackDepth() > depth) await session.undoLastChange();
+}
+
+/** The equipped amulet with its anoint at `position` given again: only the anoint lines' tags may change, no number. */
+async function sameNumbers(label: string, position: number, anoint: string): Promise<string> {
+  const { text } = (await getItemText(session, { slot: 'Amulet', position, anoint })) as { text: string };
+  const { baseline, candidates } = await session.compareItems('Amulet', [text, text]);
+  assert(JSON.stringify(candidates[0].stats) === JSON.stringify(baseline.stats), `${label}: the numbers change with the text:\n${text}`);
+  return text;
+}
+
 async function testAnoints(): Promise<void> {
   log('Test 3: anoints');
   const opts: SlotSearchOptions = { slot: 'Amulet', kind: 'anoint', limit: 15, includeText: 15 };
@@ -281,6 +304,36 @@ async function testAnoints(): Promise<void> {
   assert((rows.equipped!.anoint as { name: string }).name === 'Divine Judgement' && rows.use.includes('position: 2') && rows.notes?.some((n) => /holds 4 anoints/.test(n)), JSON.stringify([rows.equipped, rows.use, rows.notes]));
   assert(left(rows, /already granted by an item/)!.names.includes('Tranquility'), 'the item\'s other anoints are left out');
   while (session.undoStackDepth() > 0) await session.undoLastChange();
+
+  // Positions survive the round trip, whether the anoints were tagged or not.
+  const tagged = (body: string, ...lines: string[]): string =>
+    body.replace(/^Implicits: (\d+)$/m, (_, n) => [`Implicits: ${Number(n) + lines.length}`, ...lines.map((l) => `{crafted}${l}`)].join('\n'));
+  const two = ['Tranquility', 'Divine Judgement'];
+  const mixes: Array<[string, string]> = [
+    ['two untagged', `${text}\nAllocates Tranquility\nAllocates Divine Judgement`],
+    ['one tagged, one untagged', `${tagged(text, 'Allocates Tranquility')}\nAllocates Divine Judgement`],
+    ['an enchantment, one tagged, one untagged', `${tagged(text, '+10 to maximum Life', 'Allocates Tranquility')}\nAllocates Divine Judgement`],
+  ];
+  for (const [label, mix] of mixes) {
+    await session.swapItemWithDiff('Amulet', mix);
+    for (const position of [2, 1]) {
+      await replaceTwice(label, two, position, ['Heart of Ice', 'Prodigal Perfection']);
+      const again = await sameNumbers(label, position, two[position - 1]);
+      assert(again.match(/\{crafted\}Allocates /g)?.length === 2 && again.includes('+10 to maximum Life') === mix.includes('+10 to maximum Life'), `${label}: every anoint tagged, the rest kept:\n${again}`);
+    }
+    // The next free position, also when a later one is asked for.
+    const third = (await getItemText(session, { slot: 'Amulet', position: 4, anoint: 'Heart of Ice' })) as { text: string; replaces?: string };
+    assert(third.replaces === undefined && /Allocates Tranquility[^]*Allocates Divine Judgement[^]*Allocates Heart of Ice/.test(third.text), `${label}: a third anoint:\n${third.text}`);
+    await session.undoLastChange();
+  }
+  const free = await (async () => { await session.swapItemWithDiff('Amulet', mixes[0][1]); return search({ ...opts, position: 4, limit: 1 }); })();
+  assert(free.use.includes('position: 3') && free.equipped!.anoint === null, `the position that is filled is named: ${free.use}`);
+  await session.undoLastChange();
+  // Full, one of the four an ordinary enchantment: that one goes, no anoint.
+  await session.swapItemWithDiff('Amulet', tagged(text, '+10 to maximum Life', ...two.map((n) => `Allocates ${n}`), 'Allocates Heart of Ice'));
+  const fourth = (await getItemText(session, { slot: 'Amulet', position: 4, anoint: 'Prodigal Perfection' })) as { text: string; replaces?: string };
+  assert(fourth.replaces === '+10 to maximum Life' && !fourth.text.includes('+10 to maximum Life') && fourth.text.match(/Allocates /g)?.length === 4, `the enchantment is replaced: ${JSON.stringify(fourth)}`);
+  await session.undoLastChange();
 
   // An anoint written as a plain mod line (item text made by hand or a tool) counts in PoB too: it is replaced, not kept.
   const untagged = (name: string, rarity = 'RARE', title = 'Oiled Charm', base = 'Onyx Amulet'): string =>

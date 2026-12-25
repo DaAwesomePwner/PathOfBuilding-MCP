@@ -8742,22 +8742,27 @@ do
 		return not known
 	end
 
-	-- The item's anoints, each with the list and index of its line: enchant
-	-- lines, then those written as plain mod lines (item text made by hand or a
-	-- tool), which PoB counts just the same.
+	-- The item's anoints in order, each with the index of its enchant line.
+	-- Those written as plain mod lines (item text made by hand or a tool), which
+	-- PoB counts just the same, become enchant lines after the others first, so
+	-- an anoint keeps its position in the text made here.
 	function itemData.anointLines(item, nodes)
-		local anoints = { }
-		for i, ml in ipairs(item.enchantModLines) do
-			local name = itemData.anointOf(item, ml.line)
-			if name then anoints[#anoints + 1] = { lines = item.enchantModLines, index = i, name = name } end
-		end
+		local enchants = item.enchantModLines
 		for _, lines in ipairs({ item.implicitModLines, item.explicitModLines }) do
-			for i, ml in ipairs(lines) do
-				local name = itemData.anointOf(item, ml.line)
-				if name and nodes[name:lower()] and not itemData.ownUniqueLine(item, ml) then
-					anoints[#anoints + 1] = { lines = lines, index = i, name = name }
+			local i = 1
+			while lines[i] do
+				local name = itemData.anointOf(item, lines[i].line)
+				if name and nodes[name:lower()] and not itemData.ownUniqueLine(item, lines[i]) then
+					enchants[#enchants + 1] = { line = table.remove(lines, i).line, [itemData.ANOINT_FLAG] = true }
+				else
+					i = i + 1
 				end
 			end
+		end
+		local anoints = { }
+		for i, ml in ipairs(enchants) do
+			local name = itemData.anointOf(item, ml.line)
+			if name then anoints[#anoints + 1] = { index = i, name = name } end
 		end
 		return anoints
 	end
@@ -8783,22 +8788,26 @@ do
 		local lines = item.enchantModLines
 		local nodes = itemData.anointNodes()
 		local anoints = itemData.anointLines(item, nodes)
+		-- No gaps: an anoint past the last one is the next.
+		position = math.min(position, #anoints + 1)
 		local present = anoints[position]
-		local at = present and present.lines == lines and present.index or #lines + 1
 		local plan = { item = equipped, label = label, nodes = nodes, present = present and present.name, position = position, max = max, others = { } }
 		for i, a in ipairs(anoints) do
 			if i ~= position then plan.others[a.name:lower()] = true end
 		end
-		if not present and itemData.ENCHANTS_ARE_ANOINTS and #lines >= max then
-			-- PoE1: an anoint takes the place of another enchantment.
-			at = math.min(position, #lines)
-			plan.replaces = itemData.clip(lines[at].line)
-		end
 		if present then
-			table.remove(present.lines, present.index)
-		elseif at <= #lines then
-			table.remove(lines, at)
+			table.remove(lines, present.index)
+		elseif itemData.ENCHANTS_ARE_ANOINTS and #lines >= max then
+			-- PoE1: an anoint takes the place of another enchantment.
+			for i, ml in ipairs(lines) do
+				if not itemData.anointOf(item, ml.line) then
+					plan.replaces = itemData.clip(ml.line)
+					table.remove(lines, i)
+					break
+				end
+			end
 		end
+		local at = present and present.index or #lines + 1
 		plan.without = item:BuildRaw()
 		local MARK = "\1anoint\1"
 		table.insert(lines, at, { line = MARK, [itemData.ANOINT_FLAG] = true })

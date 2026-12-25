@@ -180,6 +180,29 @@ async function testUniques(): Promise<void> {
   log('PASS');
 }
 
+/** Replace the anoint at `position` of the equipped amulet twice: each time the one there, the others keep their places. */
+async function replaceTwice(label: string, anoints: string[], position: number, names: [string, string]): Promise<void> {
+  const depth = session.undoStackDepth();
+  const order = [...anoints];
+  for (const name of names) {
+    const next = (await getItemText(session, { slot: 'Amulet', position, anoint: name })) as { text: string; replaces?: string };
+    assert(next.replaces === order[position - 1], `${label}: position ${position} replaces ${next.replaces}, not ${order[position - 1]}`);
+    order[position - 1] = name;
+    const found = [...next.text.matchAll(/Allocates (.+)/g)].map((m) => m[1]);
+    assert(JSON.stringify(found) === JSON.stringify(order), `${label}: ${JSON.stringify(found)} != ${JSON.stringify(order)}`);
+    await session.swapItemWithDiff('Amulet', next.text);
+  }
+  while (session.undoStackDepth() > depth) await session.undoLastChange();
+}
+
+/** The equipped amulet with its anoint at `position` given again: only the anoint lines' tags may change, no number. */
+async function sameNumbers(label: string, position: number, anoint: string): Promise<string> {
+  const { text } = (await getItemText(session, { slot: 'Amulet', position, anoint })) as { text: string };
+  const { baseline, candidates } = await session.compareItems('Amulet', [text, text]);
+  assert(JSON.stringify(candidates[0].stats) === JSON.stringify(baseline.stats), `${label}: the numbers change with the text:\n${text}`);
+  return text;
+}
+
 async function testAnoints(): Promise<void> {
   log('Test 2: anoints');
   await expectUserError('empty slot', () => session.findBestForSlot({ slot: 'Amulet', kind: 'anoint' }), /Amulet is empty/);
@@ -220,6 +243,28 @@ async function testAnoints(): Promise<void> {
   await session.swapItemWithDiff('Amulet', plainText('UNIQUE', 'Unheard-of Choker'));
   const own = await search({ ...opts, limit: 3, includeText: 3 });
   assert(own.equipped!.anoint === null && own.results.every((r) => r.itemText!.includes(`Allocates ${best.name}`)), `a unique's own line stays: ${JSON.stringify(own.equipped)}`);
+
+  // Positions count anoints only (a corruption enchantment is none) and survive the round trip, tagged or not.
+  const [one, two] = first.results.slice(1).map((r) => r.name);
+  const names = first.results.slice(3, 5).map((r) => r.name) as [string, string];
+  const body = ['Can have 1 additional Instilled Modifier', '+20 to maximum Life'];
+  const amulet = (implicits: string[], lines: string[]): string =>
+    ['Rarity: RARE', 'Oiled Choker', 'Crimson Amulet', `Implicits: ${implicits.length}`, ...implicits, ...lines, ...body, 'Corrupted'].join('\n');
+  const corruption = '{enchant}+10% to Cold Resistance';
+  const mixes: Array<[string, string]> = [
+    ['two untagged', amulet([corruption], [`Allocates ${one}`, `Allocates ${two}`])],
+    ['corruption first, one tagged', amulet([corruption, `{enchant}Allocates ${one}`], [`Allocates ${two}`])],
+    ['corruption last, one tagged', amulet([`{enchant}Allocates ${one}`, corruption], [`Allocates ${two}`])],
+  ];
+  for (const [label, mix] of mixes) {
+    await session.swapItemWithDiff('Amulet', mix);
+    for (const position of [2, 1]) {
+      await replaceTwice(label, [one, two], position, names);
+      const again = await sameNumbers(label, position, [one, two][position - 1]);
+      assert(again.match(/\{enchant\}Allocates /g)?.length === 2 && again.includes(corruption), `${label}: every anoint tagged, the corruption kept:\n${again}`);
+    }
+    await session.undoLastChange();
+  }
 
   // Corrupted, mirrored and sanctified items take no new anoint in the game: ranked all the same, but said first.
   for (const [line, word] of [['Sanctified', 'sanctified'], ['Mirrored', 'mirrored'], ['Corrupted', 'corrupted'], ['Twice Corrupted', 'twice corrupted']]) {
