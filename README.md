@@ -11,7 +11,7 @@ The server runs PoB's real Lua calculation engine in headless mode, one engine p
 1. **Path of Building** installed locally, for the game(s) you play (a git clone of the PoB repo also works):
    - **Path of Exile 1:** Path of Building Community, from <https://pathofbuilding.community/>. The Windows installer places it at `%APPDATA%\Path of Building Community\`.
    - **Path of Exile 2:** Path of Building Community (PoE2), from <https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2>. The Windows installer places it at `%APPDATA%\Path of Building Community (PoE2)\`. Tested against v0.28.0 for [Path of Exile 2 1.0](#path-of-exile-2).
-2. **Node.js >= 20**.
+2. **Node.js >= 20** (includes npm), and **Git** on your `PATH` (npm uses it to install this server).
 3. **LuaJIT (5.1 ABI)**, installed separately. PoB's GUI embeds `lua51.dll`; the Windows PoB installer does **not** ship a standalone `luajit.exe`, so install one:
    - Windows (scoop): `scoop install luajit`
    - Windows (winget): `winget install DEVCOM.LuaJIT`
@@ -20,20 +20,39 @@ The server runs PoB's real Lua calculation engine in headless mode, one engine p
 
 ## Quick start
 
-Run via npx (no install):
+### Install
+
+The server is not published on the npm registry. npm installs it from GitHub into a folder of its own and builds it there. Run this in PowerShell (Windows) or a terminal (macOS, Linux):
 
 ```bash
-npx -y pob-mcp-server
+npm install --prefix "$HOME/pob-mcp-server" --allow-git=root github:DaAwesomePwner/PathOfBuilding-MCP
 ```
 
-Then wire it into your MCP client. **Claude Desktop** — edit `claude_desktop_config.json` (the `env` block is optional, see below):
+The server to run is then `node_modules/pob-mcp-server/dist/server.js` inside that folder:
+
+- Windows: `C:\Users\you\pob-mcp-server\node_modules\pob-mcp-server\dist\server.js`
+- macOS: `/Users/you/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js`
+- Linux: `/home/you/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js`
+
+Notes:
+
+- `--allow-git=root` lets npm 12 and newer install from Git; npm 10 accepts it too.
+- A warning about `install-scripts` for `pob-mcp-server` (npm 11 and 12) can be ignored: the server is already built.
+- Keep the `--prefix` folder install. With `npm install -g` and a GitHub address, npm 10 and 11 report success but leave a broken install.
+- In `cmd.exe`, write `%USERPROFILE%` instead of `$HOME`. If PowerShell says `npm.ps1` cannot be loaded, type `npm.cmd` instead of `npm`.
+
+### Claude Desktop
+
+Open **Settings → Developer → Edit Config** (this opens `claude_desktop_config.json`), add the server, then quit Claude Desktop completely and start it again. Use the full path: the file does not expand `~` or `$HOME`. The `env` block is optional, see below.
+
+Windows (double every backslash):
 
 ```json
 {
   "mcpServers": {
     "pob": {
-      "command": "npx",
-      "args": ["-y", "pob-mcp-server"],
+      "command": "node",
+      "args": ["C:\\Users\\you\\pob-mcp-server\\node_modules\\pob-mcp-server\\dist\\server.js"],
       "env": {
         "POB_PATH": "C:\\Users\\you\\AppData\\Roaming\\Path of Building Community",
         "POB2_PATH": "C:\\Users\\you\\AppData\\Roaming\\Path of Building Community (PoE2)",
@@ -44,15 +63,40 @@ Then wire it into your MCP client. **Claude Desktop** — edit `claude_desktop_c
 }
 ```
 
-**Claude Code**:
+macOS and Linux (on Linux the home folder is `/home/you`):
+
+```json
+{
+  "mcpServers": {
+    "pob": {
+      "command": "node",
+      "args": ["/Users/you/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js"]
+    }
+  }
+}
+```
+
+If Claude Desktop cannot start `node` (common with Homebrew or nvm, because apps do not get your shell's `PATH`), put the full path that `which node` prints in `"command"`.
+
+### Claude Code
 
 ```bash
 # auto-detect PoB + LuaJIT (or configure later from the chat, see below)
-claude mcp add pob -- npx -y pob-mcp-server
-
-# or pin the paths; --env options go before the server name, the command after --
-claude mcp add --env POB_PATH="C:\Users\you\AppData\Roaming\Path of Building Community" --env LUAJIT_PATH="C:\Users\you\scoop\shims\luajit.exe" pob -- npx -y pob-mcp-server
+claude mcp add --scope user pob -- node "$HOME/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js"
 ```
+
+To pin the paths, use this instead. Keep `--scope user` (or another option) between the last `--env` and the server name, or the name is read as one more variable:
+
+```bash
+claude mcp add --env POB_PATH="C:\Users\you\AppData\Roaming\Path of Building Community" --env LUAJIT_PATH="C:\Users\you\scoop\shims\luajit.exe" --scope user pob -- node "$HOME/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js"
+```
+
+Check it with `claude mcp list`. In `cmd.exe`, write `%USERPROFILE%` instead of `$HOME`.
+
+### Update and remove
+
+- **Update:** run the install command again, then restart your MCP client.
+- **Remove:** run `claude mcp remove --scope user pob` (Claude Code) or delete the `"pob"` entry from `claude_desktop_config.json` (Claude Desktop), close the client, then delete the `pob-mcp-server` folder in your home folder. Saved paths and community samples stay in the [config directory](#configuration); delete that too if you no longer want them.
 
 `POB_PATH` (PoE1), `POB2_PATH` (PoE2) and `LUAJIT_PATH` (both games) are optional. If the server cannot find PoB or LuaJIT it **still starts**: every engine tool for that game returns an error telling the assistant to ask you for your PoB folder and call `configure_pob_path` (with `game: 'poe2'` for Path of Exile 2). Clients that support MCP elicitation show you a prompt for the folder directly, once per game. The chosen path is saved and reused on the next start.
 
@@ -194,7 +238,7 @@ The runner reports passed, skipped and failed scripts separately. A script that 
 Single test file:
 
 ```bash
-tsx test/bridge-test.ts
+npx tsx test/bridge-test.ts
 ```
 
 [GitHub Actions](./.github/workflows/ci.yml) builds and runs `npm run test:fast` on Ubuntu with Node 20 on every branch push, pull request and manual run. The build includes the TypeScript check. Feature branch pushes download neither PoB nor LuaJIT.
