@@ -128,16 +128,16 @@ async function test1Keys(): Promise<void> {
   // The descriptions say what the options do: they set conditions, no flask or charm is turned on or off.
   for (const [game, on] of [['poe1', 'Flasks'], ['poe2', 'Flasks and charms']] as const) {
     for (const { name, description, options } of BuildSession.listScenarios(game)) {
-      const own = description.replace(/ ?(Flasks|Charms|Flasks and charms) turned on in the build still count.*$/, '');
+      const own = description.replace(/ ?(Flasks|Charms|Flasks and charms) turned on in the build stay on and can still count.*$/, '');
       assert(!/uptime|(flask|charm)s? active/i.test(own), `${game} ${name} promises flasks: ${description}`);
       assert(options.conditionUsingFlask === undefined ? !/flask|charm/i.test(own) : /"using a flask"/.test(own) && /"using a charm"/.test(own), `${game} ${name}: ${description}`);
       for (const [key, word] of [['usePowerCharges', /power/i], ['useFrenzyCharges', /frenzy/i], ['useEnduranceCharges', /endurance/i], ['buffOnslaught', /onslaught/i], ['buffFortification', /fortif/i]] as const) {
         assert(options[key] === undefined || word.test(own), `${game} ${name} does not say what it does to ${key}: ${description}`);
       }
       // An option left unticked is not a condition that is off: PoB sets it itself for a flask or charm that is on.
-      assert(!/\boff\b|condition/i.test(own) && (options.conditionUsingCharm !== false || /still count, also for "using a (flask|charm)"/.test(description)), `${game} ${name} says a condition is off: ${description}`);
+      assert(!/\boff\b|condition/i.test(own) && (options.conditionUsingCharm !== false || /can still count, also for "using a (flask|charm)"/.test(description)), `${game} ${name} says a condition is off: ${description}`);
       if (name === 'no_buffs' || name === 'uber_boss') {
-        assert(description.includes(`${on} turned on in the build still count`) && /set_flask_active/.test(description) && /evaluate_changes `flasks`/.test(description), `${game} ${name}: ${description}`);
+        assert(description.includes(`${on} turned on in the build stay on and can still count`) && /set_flask_active/.test(description) && /evaluate_changes `flasks`/.test(description), `${game} ${name}: ${description}`);
       }
     }
   }

@@ -17,9 +17,9 @@ export interface ScenarioPreset {
   options: Record<string, unknown>;
 }
 
-/** What presets do not do: they set config options, the flask and charm slots stay as the build has them, and PoB itself meets the "using a ..." conditions for one that is on. */
+/** What presets do not do: they set config options, the flask and charm slots stay as the build has them, and PoB itself meets the "using a ..." conditions for most that are on. */
 export const stillCount = (what: string, conditions: string): string =>
-  `${what} turned on in the build still count, also for ${conditions}: turn them off with set_flask_active or evaluate_changes \`flasks\`.`;
+  `${what} turned on in the build stay on and can still count, also for ${conditions}: turn them off with set_flask_active or evaluate_changes \`flasks\`.`;
 const BOTH = stillCount('Flasks and charms', '"using a flask" and "using a charm"');
 const CHARMS = stillCount('Charms', '"using a charm"');
 

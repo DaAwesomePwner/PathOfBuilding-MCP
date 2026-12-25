@@ -101,7 +101,7 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 ### Configuration & scenarios (6)
 - `get_config` — every config var grouped into 8 sections (Combat, Enemy, Map, Skill Options, etc.) with type metadata.
 - `set_config` — permanently change config (with config-only undo).
-- `list_scenarios` — the built-in presets of both games (or of `game`): PoE1 `mapping`, `map_boss`, `pinnacle_boss`, `uber_boss`, `no_buffs`, `delirium`; PoE2 the same without `delirium`, plus `boss_debuffed`. They set config conditions only: flasks and charms turned on in the build still count (`set_flask_active`, or `flasks` in `evaluate_changes`, turns them off).
+- `list_scenarios` — the built-in presets of both games (or of `game`): PoE1 `mapping`, `map_boss`, `pinnacle_boss`, `uber_boss`, `no_buffs`, `delirium`; PoE2 the same without `delirium`, plus `boss_debuffed`. They set config options only: flasks and charms turned on in the build stay on and can still count (`set_flask_active`, or `flasks` in `evaluate_changes`, turns them off).
 - `simulate_scenario` — a preset's stats and diff, without changing the build.
 - `compare_scenarios` — DPS/EHP across 2-6 scenarios in one call; a scenario PoB refuses gets its own `error`.
 - `toggle_buffs` — friendly-named on/off for buffs (`onslaught`, `fortify`, etc.).
