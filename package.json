@@ -23,6 +23,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
     "dev": "tsx src/server.ts",
+    "prepare": "node -e \"if (process.env.npm_command === 'ci') process.exit(); try { require.resolve('typescript') } catch (e) { if ((process.env.npm_config_omit || '').includes('dev')) process.exit(); throw e } require('child_process').execSync('npm run build', { stdio: 'inherit' })\"",
     "prepublishOnly": "npm run build",
     "test:paths": "tsx test/paths-test.ts",
     "test:sample-store": "tsx test/sample-store-test.ts",
@@ -97,8 +98,8 @@
     "claude"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "zod": "^4.3.6"
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",

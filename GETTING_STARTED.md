@@ -131,17 +131,25 @@ Builds come only from what you give the server (a PoB code, XML, pobb.in or past
 This server requires:
 
 1. **Path of Building** for your game, installed locally: Path of Building Community for Path of Exile 1 (<https://pathofbuilding.community/>; Windows default `%APPDATA%\Path of Building Community\`), and/or Path of Building Community (PoE2) for Path of Exile 2 (<https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2>; Windows default `%APPDATA%\Path of Building Community (PoE2)\`).
-2. **Node.js 20+**.
+2. **Node.js 20+** (includes npm), and **Git** on your `PATH`.
 3. **LuaJIT (5.1 ABI)**, installed separately — the Windows PoB installer does **not** include `luajit.exe` (see [`README.md`](./README.md#prerequisites) for install commands).
 
-To run the server in your MCP client, add this to `claude_desktop_config.json` (Claude Desktop), or for Claude Code run `claude mcp add pob -- npx -y pob-mcp-server` (env vars go before the name: `claude mcp add --env POB_PATH=... pob -- npx -y pob-mcp-server`):
+### Install
+
+The server is not published on the npm registry; npm installs it from GitHub into a folder of its own and builds it there. Run this in PowerShell (Windows) or a terminal (macOS, Linux):
+
+```bash
+npm install --prefix "$HOME/pob-mcp-server" --allow-git=root github:DaAwesomePwner/PathOfBuilding-MCP
+```
+
+To run the server in your MCP client, add this to `claude_desktop_config.json` (Claude Desktop: **Settings → Developer → Edit Config**). Write the full path to `server.js`; on macOS it is `/Users/you/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js`, on Linux `/home/you/…`:
 
 ```json
 {
   "mcpServers": {
     "pob": {
-      "command": "npx",
-      "args": ["-y", "pob-mcp-server"],
+      "command": "node",
+      "args": ["C:\\Users\\you\\pob-mcp-server\\node_modules\\pob-mcp-server\\dist\\server.js"],
       "env": {
         "POB_PATH": "C:\\Users\\you\\AppData\\Roaming\\Path of Building Community"
       }
@@ -150,9 +158,19 @@ To run the server in your MCP client, add this to `claude_desktop_config.json` (
 }
 ```
 
+For Claude Code, run:
+
+```bash
+claude mcp add --scope user pob -- node "$HOME/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js"
+```
+
+(To set env vars, add each as `--env POB_PATH=...` **before** `--scope user`, not directly before the name `pob`.)
+
+**Update:** run the install command again and restart the client. **Remove:** `claude mcp remove --scope user pob` or delete the `"pob"` entry from the Desktop config, then delete the `pob-mcp-server` folder in your home folder. [`README.md`](./README.md#quick-start) covers `cmd.exe`, a `node` that Claude Desktop cannot find, and the other details.
+
 `POB_PATH` (and `POB2_PATH` for Path of Exile 2) is optional. Paths resolve per game as **env var → saved config → auto-detect** (standard install folder, the installer's registry entry, common LuaJIT locations, `PATH`). If nothing is found the server still starts: just tell Claude where PoB is installed and it calls `configure_pob_path`, which saves the path to `%APPDATA%\pob-mcp-server\config.json` (macOS `~/Library/Application Support/pob-mcp-server/`, Linux `~/.config/pob-mcp-server/`).
 
-Restart Claude Desktop. You should see `pob` appear in the MCP tools indicator and 63 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
+Quit Claude Desktop completely and start it again. You should see `pob` appear in the MCP tools indicator and 63 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
 
 ### Environment variables
 
@@ -424,7 +442,7 @@ A tool or argument the call's game does not have is refused with the game to pas
 | `Build code is too short to be a real PoB build` | You probably pasted only the URL prefix or a fragment. |
 | `Item text must start with a "Rarity: ..." line` | Use the PoB *Copy* button (right-click → Copy item) — gives the exact format. |
 | Stats look wrong after lots of mutations | Run `reset_build` to revert to the originally loaded state. |
-| MCP server doesn't appear in Claude | Check the JSON config syntax, the absolute paths, and that `dist/server.js` exists (`npm run build`). Then restart Claude Desktop. |
+| MCP server doesn't appear in Claude | Check the JSON config syntax, the absolute paths, and that `dist/server.js` exists (run the [install command](#install) again, or `npm run build` in a clone). Then restart Claude Desktop. |
 
 Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 
@@ -433,6 +451,6 @@ Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 - **Add a new tool**: extend `bridge.lua` with a new dispatch case → expose it in `BuildSession` (preferably routed through `withLock`) → register a Zod-validated entry in `server.ts` with `tools.engine(...)` (the handler receives the live `BuildSession`). Pattern is identical for all engine-backed tools.
 - **Add a scenario preset**: append to `SCENARIO_PRESETS` in `build-session.ts` — `simulate_scenario` and `list_scenarios` pick it up automatically.
 - **Tune performance**: set `POB_TIMING=1` and inspect the per-command histogram. `bridge.getStats` and `bridge.exportXML` dominate; everything else is sub-100ms typically.
-- **Pull upstream PoB updates**: `git fetch upstream && git merge upstream/dev`. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
+- **New PoB releases**: let Path of Building update itself, then call `reload_engine`. This repository holds no copy of PoB to merge. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
 
 That's the whole picture: 63 tools, three layers, deterministic state, and a real PoB engine behind every number.
