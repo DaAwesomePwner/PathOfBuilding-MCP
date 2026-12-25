@@ -1106,9 +1106,9 @@ local function getItemInSlot(slotName)
 		rarity = item.rarity,
 		name = item.name,
 		baseName = item.baseName,
-		implicits = gameCompat.describeModLines(item.implicitModLines),
-		explicits = gameCompat.describeModLines(item.explicitModLines),
-		enchants = gameCompat.describeModLines(item.enchantModLines),
+		implicits = gameCompat.describeModLines(item, item.implicitModLines),
+		explicits = gameCompat.describeModLines(item, item.explicitModLines),
+		enchants = gameCompat.describeModLines(item, item.enchantModLines),
 	}
 end
 
@@ -4156,20 +4156,26 @@ function gameCompat.rolledLine(modLine)
 	return line, (#ranges > 0 and line ~= modLine.line) and table.concat(ranges, ", ") or nil
 end
 
-function gameCompat.describeModLines(lines)
+-- The item's mod lines of its selected variants, as often as PoB counts each
+-- (Mageblood can select one twice), like PoB's item tooltip.
+function gameCompat.describeModLines(item, lines)
 	local out = { }
 	if not lines then return out end
 	for _, modLine in ipairs(lines) do
 		if modLine and modLine.line then
-			local line, range = gameCompat.rolledLine(modLine)
-			table.insert(out, {
-				line = line,
-				range = range,
-				crafted = modLine.crafted or false,
-				fractured = modLine.fractured or false,
-				enchant = modLine.enchant or false,
-				implicit = modLine.implicit or false,
-			})
+			local count = item.GetModLineVariantCount and item:GetModLineVariantCount(modLine)
+				or ((not item.CheckModLineVariant or item:CheckModLineVariant(modLine)) and 1 or 0)
+			for _ = 1, count do
+				local line, range = gameCompat.rolledLine(modLine)
+				table.insert(out, {
+					line = line,
+					range = range,
+					crafted = modLine.crafted or false,
+					fractured = modLine.fractured or false,
+					enchant = modLine.enchant or false,
+					implicit = modLine.implicit or false,
+				})
+			end
 		end
 	end
 	return out
@@ -4232,9 +4238,9 @@ local function listEquippedItems()
 						corrupted = item.corrupted or false,
 						shaper = item.shaper or false,
 						elder = item.elder or false,
-						implicits = gameCompat.describeModLines(item.implicitModLines),
-						explicits = gameCompat.describeModLines(item.explicitModLines),
-						enchants = gameCompat.describeModLines(item.enchantModLines),
+						implicits = gameCompat.describeModLines(item, item.implicitModLines),
+						explicits = gameCompat.describeModLines(item, item.explicitModLines),
+						enchants = gameCompat.describeModLines(item, item.enchantModLines),
 						raw = item.raw,
 					}
 					slotChecks.weaponRow(slot, row)
@@ -4361,6 +4367,30 @@ function gameCompat.mainSkillAttack()
 	local statSet = skill.activeEffect and skill.activeEffect.statSet
 	local flags = type(statSet) == "table" and statSet.skillFlags or skill.skillFlags
 	return (flags and flags.attack) == true
+end
+
+-- Share (0 to 1) of the main skill's bleed, poison and ignite DPS that crits
+-- raise, from CalcOffence's own chances and multipliers: a crit inflicts at
+-- least 1.5 times what another hit does (PoB's base crit multiplier for hits).
+-- True where only crits inflict ailments (Perfect Agony). PoE2: skills.lua.
+function gameCompat.critAilmentShare()
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local output = env and env.player and env.player.output
+	if not output then return 0 end
+	local raised, total = 0, 0
+	for _, ailment in ipairs({ "Bleed", "Poison", "Ignite" }) do
+		local dps = tonumber(output["Total" .. ailment .. "DPS"]) or tonumber(output[ailment .. "DPS"]) or 0
+		local crits = false
+		-- Attacks keep them per weapon.
+		for _, pass in pairs({ output, output.MainHand, output.OffHand }) do
+			local onHit = (tonumber(pass[ailment .. "ChanceOnHit"]) or 0) * (tonumber(pass[ailment .. "DotMulti"]) or 1)
+			local onCrit = (tonumber(pass[ailment .. "ChanceOnCrit"]) or 0) * (tonumber(pass["Crit" .. ailment .. "DotMulti"]) or 1)
+			crits = crits or (onCrit > 0 and onCrit >= 1.5 * onHit)
+		end
+		total = total + dps
+		if crits then raised = raised + dps end
+	end
+	return total > 0 and raised / total or 0
 end
 
 local function getSocketGroups()
@@ -6954,6 +6984,7 @@ local DISPATCH = {
 				stats = getStats(),
 				-- Whether the main skill is an attack to PoB (only attacks use accuracy).
 				mainSkillAttack = gameCompat.mainSkillAttack(),
+				critAilmentShare = gameCompat.critAilmentShare(),
 				items = listEquippedItems(),
 				groups = getSocketGroups(),
 				allocatedNodes = getAllocatedNodesDetailed(),

@@ -250,6 +250,16 @@ async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
   assert(Number(drainStats.CritChance) > 5 && Number(drainStats.TotalDot) > 0, `Essence Drain stats: ${JSON.stringify(drainStats)}`);
   assert(!/crit|hit chance|accuracy|Resolute Technique/i.test(drain), `damage over time skill: ${drain}`);
 
+  // Ailments gain from crits (PoB-PoE2 bases them on the hit, and does not model "only crits inflict") unless a mod says they never do.
+  const poisonMods = ['100% chance to Poison on Hit', '2000% increased Magnitude of Poison you inflict', '200% increased Critical Hit Chance', 'All Damage from Hits Contributes to Poison Magnitude'];
+  for (const [mod, wanted] of [['', true], ['Non-Critical Hits cannot inflict Ailments', true], ['Ailments never count as being from Critical Hits', false]] as const) {
+    await session.loadBuild(poe2FixtureXml(env, [...poisonMods, ...(mod ? [mod] : [])]));
+    const text = await offense();
+    const { base } = await session.probe({ stats: ['CritChance', 'TotalDPS', 'TotalDotDPS'], variants: [] });
+    assert(Number(base.TotalDotDPS) > 4 * Number(base.TotalDPS) && Number(base.CritChance) > 5, `poison stats: ${JSON.stringify(base)}`);
+    assert(/^Low critical hit chance/m.test(text) === wanted && /^Low hit chance \(87%\)/m.test(text), `poison, "${mod}": ${text}`);
+  }
+
   // Spirit reserved past the pool: critical, category resources, under every focus.
   await session.loadBuild(poe2FixtureXml(env, ['-80 to Spirit']));
   for (const focus of [undefined, 'defense', 'offense', 'qol', 'balance']) {

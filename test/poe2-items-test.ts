@@ -223,6 +223,18 @@ async function testItemTexts(bridge: LuaBridge): Promise<void> {
   assert(same.candidates[0].error === null && Object.keys(same.candidates[0].diff).length === 0, `rolled lines vs PoB: ${JSON.stringify(same.candidates[0].diff)}`);
   await session.undoLastChange();
 
+  // A unique lists the lines of its selected variants only (one or more variants, variant groups, base variants); get_item_text names them.
+  for (const [slot, unique] of [['Belt', 'Byrnabas'], ['Belt', 'Mageblood'], ['Body Armour', "Atziri's Splendour, Sacrificial Regalia"], ['Body Armour', 'Morior Invictus, Grand Regalia']]) {
+    const text = await session.readItemData<{ text: string; implicits?: string[]; mods?: string[] }>({ cmd: 'itemText', unique });
+    await session.swapItemWithDiff(slot, text.text);
+    const want = JSON.stringify([text.implicits ?? [], text.mods ?? []]);
+    for (const item of [(await session.getItemInSlot(slot))!, (await session.listEquippedItems()).find((i) => i.slot === slot)!]) {
+      const got = JSON.stringify([item.implicits!.map((m) => m.line), item.explicits!.map((m) => m.line)]);
+      assert(got === want, `${unique}: ${got} instead of ${want}`);
+    }
+    await session.undoLastChange();
+  }
+
   const bad = [`${RING}\n${'filler line\n'.repeat(MAX_ITEM_TEXT / 12)}`, '', 'no rarity line', 'Rarity: RARE\nLost Loop\nNo Such Base'];
   const errors = [/^Item text is too long/, /^Item text is empty$/, /must start with a "Rarity: /, /could not parse/i];
   const { results } = await session.probeNamed({ stats: STATS, variants: [...bad, RING].map((itemText) => ({ items: [{ slot: 'Ring 1', itemText }] })) });

@@ -167,6 +167,22 @@ async function main(): Promise<void> {
     await call(client, 'undo_last_change');
     log('PASS: rolled lines');
 
+    log('Test 2c: a unique lists the lines of its selected variants only');
+    // One variant, five selected ones (Has Alt Variant ...) and variant groups; get_item_text names the lines PoB counts.
+    for (const [slot, unique, variant] of [['Ring 1', 'Le Heup of All', 'Current'], ['Ring 1', 'Circle of Ambition'], ['Amulet', "Doedre's Tongue"]]) {
+      const text = JSON.parse(extractText(await call(client, 'get_item_text', { unique, ...(variant ? { variant } : {}) }))) as { text: string; implicits: string[]; mods: string[] };
+      await call(client, 'swap_item', { slot, itemText: text.text });
+      const inSlot = JSON.parse(extractText(await call(client, 'get_item_in_slot', { slot }))).item as { implicits: Array<{ line: string }>; explicits: Array<{ line: string }> };
+      const listed = JSON.parse(extractText(await call(client, 'list_equipped_items'))).items.find((i: { slot: string }) => i.slot === slot) as typeof inSlot;
+      const want = JSON.stringify([text.implicits, text.mods]);
+      for (const item of [inSlot, listed]) {
+        const got = JSON.stringify([item.implicits.map((m) => m.line), item.explicits.map((m) => m.line)]);
+        assert(got === want && (unique !== 'Le Heup of All' || item.explicits.length === 4), `${unique}: ${got} instead of ${want}`);
+      }
+      await call(client, 'undo_last_change');
+    }
+    log('PASS: variants');
+
     log('Test 3: get_item_in_slot (empty Weapon 1 Swap)');
     const emptyResp = JSON.parse(extractText(await call(client, 'get_item_in_slot', { slot: 'Weapon 1 Swap' }))) as {
       empty: boolean;
@@ -296,11 +312,12 @@ async function main(): Promise<void> {
     const tooLong = `${ALT_RING_RAW}\n${'filler line\n'.repeat(MAX_ITEM_TEXT / 12)}`;
     const noBase = 'Rarity: RARE\nLost Loop\nNo Such Base';
     const perCandidate = JSON.parse(extractText(await call(client, 'compare_items', { slot: 'Ring 1', items: [tooLong, '', noBase, ALT_RING_RAW] }))) as {
-      candidates: Array<{ error: string | null }>; bestForLife: number;
+      candidates: Array<{ error: string | null; userError?: boolean }>; bestForLife: number;
     };
     const wantErrors = [/^Item text is too long: \d+ characters \(at most 100000\)$/, /^Item text is empty$/, /could not parse/i];
     assert(wantErrors.every((re, i) => re.test(perCandidate.candidates[i].error ?? '')) && perCandidate.candidates[3].error === null && perCandidate.bestForLife === 3,
       `per candidate: ${JSON.stringify(perCandidate.candidates.map((c) => c.error))}`);
+    assert(JSON.stringify(perCandidate.candidates.map((c) => c.userError)) === '[true,true,true,null]', `userError as in evaluate_changes: ${JSON.stringify(perCandidate.candidates.map((c) => c.userError))}`);
     const ranked = JSON.parse(extractText(await call(client, 'evaluate_changes', {
       variants: [tooLong, '', noBase, 'no rarity line', ALT_RING_2, ALT_RING_RAW].map((itemText) => ({ items: [{ slot: 'Ring 1', itemText }] })),
       rankBy: 'Life',

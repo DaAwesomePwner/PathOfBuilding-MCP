@@ -32,20 +32,24 @@ const MIN_DEPENDENT_SHARE = 0.2;
  * Which hit checks concern the main skill, from PoB's own DPS parts: hits
  * (TotalDPS, impales, mirages), the skill's own damage over time (TotalDot,
  * which neither crit nor accuracy changes) and the rest of TotalDotDPS
- * (ailments its hits inflict). Ailments always need the hit to land; they
- * gain from crits only where `critScalesAilments`. Only attacks use accuracy
- * (AccuracyHitChance leaves out the enemy's block chance, which HitChance has).
+ * (ailments its hits inflict). Ailments always need the hit to land;
+ * `critAilmentShare` (0 to 1, from the bridge) of them gains from crits. Only
+ * attacks use accuracy (AccuracyHitChance leaves out the enemy's block chance,
+ * which HitChance has). `resolute`: Resolute Technique is an option, i.e. an
+ * attack whose damage is not mostly ailments its crits inflict.
  */
-export function hitChecksThatMatter(stats: Stats, attack: boolean, critScalesAilments: boolean): { crit: boolean; accuracy: boolean } {
+export function hitChecksThatMatter(stats: Stats, attack: boolean, critAilmentShare: number): { crit: boolean; accuracy: boolean; resolute: boolean } {
   const n = (key: string): number => Math.max(0, toNumber(stats[key] ?? 0));
   const hits = n('TotalDPS') + n('ImpaleDPS') + n('MirageDPS');
   const allDot = Math.max(n('TotalDotDPS'), n('TotalDot'));
   const ailments = allDot - n('TotalDot');
+  const critAilments = ailments * critAilmentShare;
   const total = hits + allDot;
   const enough = (part: number): boolean => total > 0 && part / total >= MIN_DEPENDENT_SHARE;
   return {
-    crit: enough(hits + (critScalesAilments ? ailments : 0)),
+    crit: enough(hits + critAilments),
     accuracy: attack && toNumber(stats.AccuracyHitChance ?? stats.HitChance ?? 100) < 95 && enough(hits + ailments),
+    resolute: attack && critAilments <= hits,
   };
 }
 
@@ -181,18 +185,17 @@ export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
   return out;
 }
 
-export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo, mainSkillAttack: boolean): DiagnosticCheck[] {
+export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo, mainSkillAttack: boolean, critAilmentShare: number): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  // PoB-PoE2 bases an ailment on the hit that inflicts it, critical damage bonus included.
-  const matters = hitChecksThatMatter(stats, mainSkillAttack, true);
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, critAilmentShare);
   if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
-      message: `Low critical hit chance (${crit.toFixed(1)}%)${mainSkillAttack ? ' without Resolute Technique' : ''}`,
-      suggestion: mainSkillAttack
+      message: `Low critical hit chance (${crit.toFixed(1)}%)${matters.resolute ? ' without Resolute Technique' : ''}`,
+      suggestion: matters.resolute
         ? 'Either invest in critical hits (50%+ effective) or take Resolute Technique.'
         : 'Either invest in critical hits (50%+ effective) or spend on other damage instead.',
     });
@@ -203,7 +206,7 @@ export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[]
       category: 'offense',
       severity: 'warning',
       message: `Low hit chance (${hit.toFixed(0)}%)`,
-      suggestion: 'Add accuracy on gear/tree or take Resolute Technique.',
+      suggestion: `Add accuracy on gear/tree${matters.resolute ? ' or take Resolute Technique' : ''}.`,
     });
   }
   for (const group of groups) {

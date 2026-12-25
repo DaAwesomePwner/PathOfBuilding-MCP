@@ -382,6 +382,7 @@ function summarizeComparison(result: ComparisonResult): unknown {
     candidates: result.candidates.map((c) => ({
       index: c.index,
       error: c.error,
+      ...(c.userError ? { userError: true } : {}),
       ...(c.ignoredMods ? { ignoredMods: c.ignoredMods } : {}),
       keyDeltas: c.error ? null : keyDeltas(c.diff),
       stats: c.stats,

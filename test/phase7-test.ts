@@ -75,10 +75,13 @@ async function checkOffenseAdvice(paths: ResolvedPaths, xml: string): Promise<vo
   // Shares: a hit skill, a damage over time skill, a poison build whose ailments crit scales or not.
   const hit = { TotalDPS: 100, CombinedDPS: 100, CritChance: 20, AccuracyHitChance: 80, HitChance: 80 };
   const dot = { ...hit, TotalDPS: 5, TotalDot: 95, TotalDotDPS: 95 };
-  const judge = (stats: Record<string, number>, attack: boolean, ailments: boolean) => JSON.stringify(hitChecksThatMatter(stats, attack, ailments));
-  assert(judge(hit, true, false) === '{"crit":true,"accuracy":true}', `attack: ${judge(hit, true, false)}`);
-  assert(judge(hit, false, false) === '{"crit":true,"accuracy":false}', `spell: ${judge(hit, false, false)}`);
-  assert(judge(dot, true, false) === '{"crit":false,"accuracy":false}', `damage over time: ${judge(dot, true, false)}`);
+  const poisoned = { ...hit, TotalDPS: 5, TotalDotDPS: 95 };
+  const judge = (stats: Record<string, number>, attack: boolean, critAilments: number) => JSON.stringify(hitChecksThatMatter(stats, attack, critAilments));
+  assert(judge(hit, true, 0) === '{"crit":true,"accuracy":true,"resolute":true}', `attack: ${judge(hit, true, 0)}`);
+  assert(judge(hit, false, 0) === '{"crit":true,"accuracy":false,"resolute":false}', `spell: ${judge(hit, false, 0)}`);
+  assert(judge(dot, true, 0) === '{"crit":false,"accuracy":false,"resolute":true}', `damage over time: ${judge(dot, true, 0)}`);
+  assert(judge(poisoned, true, 0) === '{"crit":false,"accuracy":true,"resolute":true}', `poison: ${judge(poisoned, true, 0)}`);
+  assert(judge(poisoned, true, 1) === '{"crit":true,"accuracy":true,"resolute":false}', `poison from crits: ${judge(poisoned, true, 1)}`);
 
   const bridge = new LuaBridge(paths, 60_000);
   try {
@@ -100,6 +103,24 @@ async function checkOffenseAdvice(paths: ResolvedPaths, xml: string): Promise<vo
     await session.equipItem('Weapon 1', 'Rarity: RARE\nTest Blade\nRusted Sword\nImplicits: 0\nAdds 100 to 200 Physical Damage');
     const cleave = await advice('Cleave');
     assert(/Low crit chance/.test(cleave.text) && /Resolute Technique/.test(cleave.text) && /Low hit chance/.test(cleave.text), `attack: ${cleave.text} ${JSON.stringify(cleave.stats)}`);
+
+    // Poison, most of the DPS: crit matters where only crits poison (the current Perfect Agony), not where every hit poisons alike.
+    const poison = async (mods: string[]): Promise<{ stats: Record<string, unknown>; text: string }> => {
+      await session.newBuild({ className: 'Shadow', level: 90 });
+      await session.equipItem('Weapon 1', 'Rarity: RARE\nTest Claw\nTerror Claw\nImplicits: 0\nAdds 10 to 20 Physical Damage');
+      await session.createSocketGroup({ gems: [{ name: 'Viper Strike', level: 20, quality: 0 }] });
+      await session.setMainSkill(1);
+      await session.setConfigWithUndo({ customMods: ['100% chance to Poison on Hit', '1900% increased Damage with Poison', '+13% to Critical Strike Chance', '+100% to Critical Strike Multiplier', '+5000 to Accuracy Rating', '+500 to Dexterity', '+500 to Intelligence', ...mods].join('\n') });
+      const { base } = await session.probe({ stats: ['CritChance', 'TotalDPS', 'TotalDotDPS', 'TotalPoisonDPS'], variants: [] });
+      assert(Number(base.TotalPoisonDPS) > 4 * Number(base.TotalDPS) && Number(base.CritChance) > 5 && Number(base.CritChance) < 40, `poison stats: ${JSON.stringify(base)}`);
+      return { stats: base, text: (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n') };
+    };
+    const everyHit = await poison([]);
+    assert(!/crit/i.test(everyHit.text), `poison on every hit: ${everyHit.text}`);
+    for (const mods of [['Perfect Agony'], ['Non-Critical Strikes cannot inflict Ailments']]) {
+      const onlyCrits = await poison(mods);
+      assert(/^Low crit chance \(/m.test(onlyCrits.text) && !/Resolute Technique/.test(onlyCrits.text), `${mods}: ${onlyCrits.text} ${JSON.stringify(onlyCrits.stats)}`);
+    }
   } finally {
     await bridge.dispose();
   }

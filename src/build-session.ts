@@ -1479,7 +1479,7 @@ export class BuildSession {
         const r = probed.results[i];
         if (r.error !== undefined && !r.userError) throw new Error(`compare_items: candidate ${i}: ${r.error}`);
         const stats = r.error === undefined ? withoutNulls(r.stats) : null;
-        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null, ...(r.ignoredMods ? { ignoredMods: r.ignoredMods.map((line) => line.slice(slot.length + 2)) } : {}) };
+        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null, ...(r.userError ? { userError: true } : {}), ...(r.ignoredMods ? { ignoredMods: r.ignoredMods.map((line) => line.slice(slot.length + 2)) } : {}) };
       });
 
       const bestForKey = (key: string): number | null => {
@@ -3210,6 +3210,7 @@ export class BuildSession {
         disabledFixed?: FixedCampaignReward[];
         stats: Stats;
         mainSkillAttack: boolean;
+        critAilmentShare: number;
         items: EquippedItem[];
         groups: SkillGroupInfo[];
         allocatedNodes: TreeNodeInfo[];
@@ -3246,11 +3247,11 @@ export class BuildSession {
         // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
         checks.push(...runPoE2ResourceDiagnostics(diagStats));
         if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
-        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack));
+        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.critAilmentShare));
         if (want('qol')) checks.push(...runPoE2QoLDiagnostics(diagStats));
       } else {
         if (want('defense')) checks.push(...runDefenseDiagnostics(diagStats));
-        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack));
+        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.critAilmentShare));
         if (want('qol')) checks.push(...runQoLDiagnostics(snap.groups, snap.items));
       }
 
@@ -3836,6 +3837,8 @@ export interface ComparisonCandidate {
   stats: Stats | null;
   diff: StatDiff;
   error: string | null;
+  /** Present with an `error` the item text caused (every candidate error is one; anything else fails the call). */
+  userError?: boolean;
   /** Mod lines of the item Path of Building does not count. */
   ignoredMods?: string[];
 }
@@ -4671,7 +4674,7 @@ function computeUpgradePriority(dpsLoss: number, ehpLoss: number, baseline: Stat
 }
 
 /** PoB output keys the diagnostics read that the bridge's default stat list does not return. */
-const DIAGNOSTIC_EXTRA_STATS = ['SpellSuppressionChance', 'BonusCritDotMultiplier', ...HIT_CHECK_STATS] as const;
+const DIAGNOSTIC_EXTRA_STATS = ['SpellSuppressionChance', ...HIT_CHECK_STATS] as const;
 
 function pct(n: Stats[string]): number {
   return Math.round(toNumber(n));
@@ -4741,18 +4744,18 @@ function runOffenseDiagnostics(
   groups: SkillGroupInfo[],
   tree: PassiveTreeInfo,
   mainSkillAttack: boolean,
+  critAilmentShare: number,
 ): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  // PoE1 ailments gain from crits only with Perfect Agony (PoB's BonusCritDotMultiplier).
-  const matters = hitChecksThatMatter(stats, mainSkillAttack, toNumber(stats.BonusCritDotMultiplier ?? 0) > 0);
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, critAilmentShare);
   if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',
       severity: 'warning',
-      message: `Low crit chance (${crit.toFixed(1)}%)${mainSkillAttack ? ' without Resolute Technique' : ''}`,
-      suggestion: mainSkillAttack
+      message: `Low crit chance (${crit.toFixed(1)}%)${matters.resolute ? ' without Resolute Technique' : ''}`,
+      suggestion: matters.resolute
         ? 'Either invest in crit (50%+ effective) or take Resolute Technique.'
         : 'Either invest in crit (50%+ effective) or spend on other damage instead.',
     });
@@ -4763,7 +4766,7 @@ function runOffenseDiagnostics(
       category: 'offense',
       severity: 'warning',
       message: `Low hit chance (${hit.toFixed(0)}%)`,
-      suggestion: 'Add accuracy on gear/tree or take Resolute Technique.',
+      suggestion: `Add accuracy on gear/tree${matters.resolute ? ' or take Resolute Technique' : ''}.`,
     });
   }
   for (const group of groups) {
