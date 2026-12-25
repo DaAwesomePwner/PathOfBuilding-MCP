@@ -28,7 +28,8 @@
 //      the benchmark's text gives evaluate_changes and compare_items the same
 //      numbers (a unique's slot, jewels, a two-handed weapon among them);
 //      each mod's own worth; resistance and attribute warnings; equal jewels
-//      listed once; one failing slot, the time budget.
+//      listed once; a slot's result does not depend on the others; sockets
+//      kept, abyssal ones too; one failing slot, the time budget.
 import { mkdtempSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -277,6 +278,43 @@ async function checkFailures(session: BuildSession, bridge: LuaBridge, slot: str
 
 const TWO_HANDER = 'Rarity: RARE\nTest Pole\nEclipse Staff\nItem Level: 80\nImplicits: 1\n+20% Chance to Block Attack Damage while wielding a Staff\n+30 to Strength';
 
+const LIFE_RING = 'Rarity: RARE\nTest Life\nCoral Ring\nItem Level: 80\nImplicits: 1\n+25 to maximum Life\n+40 to maximum Life';
+const RESIST_RING = 'Rarity: RARE\nTest Resist\nCoral Ring\nItem Level: 80\nImplicits: 1\n+25 to maximum Life\n+48% to Fire Resistance\n+48% to Cold Resistance\n+48% to Lightning Resistance';
+const SOCKET_BOOTS = 'Rarity: UNIQUE\nTest Trail\nMurder Boots\nItem Level: 80\nSockets: B-G A A\nImplicits: 0\nHas 2 Abyssal Sockets\n+20 to maximum Life';
+
+/** Two rings on one base of which only the second holds the resistances up: a mod worth nothing in the first slot can be the best one in the second. */
+async function checkSameBase(session: BuildSession): Promise<void> {
+  await session.swapItemWithDiff('Ring 1', LIFE_RING);
+  await session.swapItemWithDiff('Ring 2', RESIST_RING);
+  const rows = await session.suggestUpgrades(undefined, { modSlots: 0 });
+  const resists = (r: UpgradeSuggestion) => r.benchmark!.mods!.filter((m) => /(Fire|Cold|Lightning|Elemental) Resistance/.test(m.mod)).length;
+  const alone = new Map<string, UpgradeSuggestion>();
+  for (const slot of ['Ring 1', 'Ring 2']) alone.set(slot, (await session.suggestUpgrades(slot, { modSlots: 0 }))[0]);
+  assert(resists(alone.get('Ring 2')!) > resists(alone.get('Ring 1')!), `the fixture rings differ in the resistances they need: ${JSON.stringify([...alone.values()].map((r) => r.benchmark!.mods))}`);
+  for (const [slot, one] of alone) {
+    const listed = rows.find((r) => r.slot === slot)!;
+    assert(JSON.stringify([listed.gain, listed.benchmark!.mods]) === JSON.stringify([one.gain, one.benchmark!.mods]),
+      `${slot} depends on the other slots of the call: ${JSON.stringify([listed.gain, listed.benchmark!.mods])} vs alone ${JSON.stringify([one.gain, one.benchmark!.mods])}`);
+  }
+  await session.undoLastChange();
+  await session.undoLastChange();
+}
+
+/** The benchmark keeps sockets, links and abyssal sockets, those a mod of the present item gives too, and so the jewels in them. */
+async function checkSockets(session: BuildSession): Promise<void> {
+  await session.swapItemWithDiff('Boots', SOCKET_BOOTS);
+  await session.swapItemWithDiff('Boots Abyssal Socket 1', ABYSS_EYE);
+  const boots = (await checkBenchmark(session, 'Boots')).benchmark!;
+  assert(/^Sockets: B-G A A$/m.test(boots.itemText!) && /^Has 2 Abyssal Sockets$/m.test(boots.itemText!), `sockets kept: ${boots.itemText}`);
+  await session.swapItemWithDiff('Boots', boots.itemText!);
+  assert((await session.listEquippedItems()).some((i) => i.slot === 'Boots Abyssal Socket 1'), 'the abyss jewel stays in its socket');
+  for (let i = 0; i < 3; i++) await session.undoLastChange();
+  await session.swapItemWithDiff('Belt', STYGIAN_VISE);
+  const vise = (await checkBenchmark(session, 'Belt')).benchmark!;
+  assert((vise.itemText!.match(/Abyssal Socket/g) ?? []).length === 1, `the base's own abyssal socket once: ${vise.itemText}`);
+  await session.undoLastChange();
+}
+
 async function test10Gains(bridge: LuaBridge, fixtureXml: string): Promise<void> {
   log('Test 10: suggest_upgrades ranks by the gain of a benchmark item');
   const session = new BuildSession(bridge);
@@ -304,7 +342,16 @@ async function test10Gains(bridge: LuaBridge, fixtureXml: string): Promise<void>
   const staff = await checkBenchmark(session, 'Weapon 1');
   assert(staff.benchmark!.base === 'Eclipse Staff', `two-handed: ${staff.benchmark!.base}`);
   await session.undoLastChange();
+  await checkSameBase(session);
+  await checkSockets(session);
   await checkFailures(session, bridge, 'Gloves');
+  // Out of time once the mods of the gear are gathered: the gear still gets its gains, the jewels say why they have none.
+  let looks = 0;
+  const gear = rows.filter((r) => r.kind === 'gear').length;
+  const late = await session.suggestUpgrades(undefined, { modSlots: 0, limits: { clock: () => looks++, timeBudgetMs: gear + 1 } });
+  checkRanking('gear in time', late);
+  assert(late.filter((r) => r.kind === 'gear').every((r) => JSON.stringify(r.gain) === JSON.stringify(of(r.slot).gain)), `gear survives: ${JSON.stringify(late.map((r) => [r.slot, r.note]))}`);
+  assert(late.some((r) => r.kind === 'treeJewel' && /time budget ran out/.test(r.note ?? '')), 'jewels left out say so');
   assert((await state()) === before, 'the build, undo stack or journal changed');
   log(`PASS: ${rows.filter((r) => r.gain).map((r) => `${r.slot} ${r.gain!.score}`).join(', ')}`);
 }

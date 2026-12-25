@@ -16,7 +16,10 @@ import { UserError } from './validation.js';
 
 /** Full recalculations (~0.3-1.2 s each: PoE2 weapons, items with a skill, radius jewels) per call for finished benchmarks. */
 export const MAX_BENCHMARK_FALLBACKS = 12;
-/** No further slot is started after this long; the others say so. */
+/**
+ * No further slot is started after this long; the others say so. The slots started by then are finished: picking and the
+ * calculator's measurements take less than the start did, and full recalculations (gear first) stop at twice the budget.
+ */
 export const BENCHMARK_BUDGET_MS = 20_000;
 /** Mods tried together where few can matter (jewels list up to 160); a group that changes something is halved until each is known. */
 const GROUP = 8;
@@ -137,6 +140,12 @@ interface Candidate {
   worth: number;
 }
 
+/** A slot with its base and the mods worth something there. */
+interface Ready {
+  plan: SlotPlan;
+  pool: Candidate[];
+}
+
 interface Picked {
   plan: SlotPlan;
   picked: PlannedMod[];
@@ -176,12 +185,13 @@ class Potential {
   private useFullDPS = false;
   private base: Stats = {};
   private itemLevel = 0;
-  /** By base, the mods worth something and the ones picked: another slot with that base starts from them. */
-  private readonly byBase = new Map<string, { pool: Candidate[]; picked?: PlannedMod[] }>();
   /** Slots being picked side by side, and what they wait for (see weigh). */
   private active = 1;
   private waiting: Array<{ variants: object[]; done: (weighed: Array<Weighed | undefined>) => void; failed: (error: unknown) => void }> = [];
-  /** Mod templates by whether they were worth anything in a slot weighed before. */
+  /**
+   * Mod templates by whether they did anything in a slot weighed before. It only decides which mods are tried together:
+   * every slot weighs all of its own, as a mod can do nothing in one ring's place and much in the other's.
+   */
   private readonly seen = new Map<string, boolean>();
 
   constructor(private readonly deps: PotentialDeps, private readonly limits: PotentialLimits) {
@@ -209,33 +219,23 @@ class Potential {
       this.stats = [FULL_DPS, ...SCORE_STATS];
     } else delete this.base[FULL_DPS];
 
-    // The mods of every base, one slot after the other: what did nothing in one is tried in one go in the next.
-    const ready: SlotPlan[] = [];
+    // The mods of every slot, one slot after the other: what did nothing in one is tried in one go in the next.
+    const ready: Ready[] = [];
     for (const listed of await this.plans(slots)) {
       if (this.late()) this.outOfTime([listed.slot]);
       else {
         await this.attempt([listed.slot], async () => {
           const plan = listed.bases ? await this.chooseBase(listed) : listed;
-          if (plan.none !== undefined || plan.base === undefined) {
-            this.note([plan.slot], plan.none ?? 'Path of Building offers no base for the slot');
-            return;
-          }
-          if (!this.byBase.has(plan.base)) this.byBase.set(plan.base, { pool: await this.candidates(plan) });
-          ready.push(plan);
+          if (plan.none !== undefined || plan.base === undefined) this.note([plan.slot], plan.none ?? 'Path of Building offers no base for the slot');
+          else ready.push({ plan, pool: await this.candidates(plan) });
         });
       }
     }
-    // Then the picks: all slots side by side, so their what-ifs share commands; a second slot with a base starts from the first one's.
+    // Then the picks: all slots side by side, so their what-ifs share commands.
     const picks: Picked[] = [];
-    const first = ready.filter((plan, i) => ready.findIndex((p) => p.base === plan.base) === i);
-    for (const wave of [first, ready.filter((plan) => !first.includes(plan))]) {
-      if (this.late()) this.outOfTime(wave.map((plan) => plan.slot));
-      else {
-        await this.together(wave.map((plan) => () => this.attempt([plan.slot], async () => {
-          picks.push(await this.pick(plan));
-        })));
-      }
-    }
+    await this.together(ready.map((r) => () => this.attempt([r.plan.slot], async () => {
+      picks.push(await this.pick(r));
+    })));
     const finished: Finished[] = [];
     for (const p of picks.sort((a, b) => slots.indexOf(a.plan.slot) - slots.indexOf(b.plan.slot))) {
       await this.attempt([p.plan.slot], async () => {
@@ -253,8 +253,8 @@ class Potential {
     for (const slot of slots) if (!this.out.has(slot)) this.out.set(slot, { note: `gain not estimated: ${why}` });
   }
 
-  private late(): boolean {
-    return this.clock() >= this.deadline;
+  private late(budgets = 1): boolean {
+    return this.clock() >= this.deadline + (budgets - 1) * this.budget;
   }
 
   private outOfTime(slots: string[]): void {
@@ -402,18 +402,17 @@ class Potential {
 
   /**
    * The best mods for the item's prefixes and suffixes together, and what each is worth on it. Starting from the ones
-   * worth most alone (or picked for another slot with that base), each pass weighs the item without each of its mods,
+   * worth most alone, each pass weighs the item without each of its mods,
    * then other mods in place of the weakest prefix and suffix, until none is better: a mod's worth changes with the
    * others on the item, usually it falls.
    */
-  private async pick(plan: SlotPlan): Promise<Picked> {
-    const { pool, picked: before } = this.byBase.get(plan.base!)!;
+  private async pick({ plan, pool }: Ready): Promise<Picked> {
     const clash = (a: PlannedMod, b: PlannedMod): boolean => a.id === b.id || (a.group !== undefined && a.group === b.group);
     const limit = { Prefix: plan.prefixLimit ?? 0, Suffix: plan.suffixLimit ?? 0 };
     const fits = (mods: PlannedMod[], m: PlannedMod): boolean =>
       mods.filter((o) => o.type === m.type).length < limit[m.type] && !mods.some((o) => clash(o, m));
     let picked: PlannedMod[] = [];
-    for (const m of before ?? pool.map((c) => c.mod)) if (fits(picked, m)) picked.push(m);
+    for (const { mod } of pool) if (fits(picked, mod)) picked.push(mod);
 
     const idsOf = (mods: PlannedMod[]): Crafted => ({ affixes: mods.map((m) => m.id) });
     const without = (mods: PlannedMod[], out: PlannedMod | undefined): PlannedMod[] => mods.filter((m) => m !== out);
@@ -443,10 +442,7 @@ class Potential {
         const over = tries[i].length < picked.length ? -EPSILON : EPSILON;
         if (w && now && w.score > now.score + over && w.score > (results[best]?.score ?? -Infinity)) best = i;
       });
-      if (best < 0) {
-        this.byBase.set(plan.base!, { pool, picked });
-        return { plan, picked, full, without: less };
-      }
+      if (best < 0) return { plan, picked, full, without: less };
       picked = tries[best];
     }
   }
@@ -491,7 +487,7 @@ class Potential {
     let used = 0;
     for (const f of finished.filter((_, i) => classes[i].fallback)) {
       if (used >= cap) this.note([f.plan.slot], `at most ${cap} benchmarks that need a full recalculation are measured per call; pass slot to estimate it`);
-      else if (this.late()) this.outOfTime([f.plan.slot]);
+      else if (this.late(2)) this.outOfTime([f.plan.slot]);
       else used += await run([f]);
     }
   }

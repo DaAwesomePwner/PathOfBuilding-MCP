@@ -20,7 +20,7 @@
 //   4. suggest_upgrades' gains: slots ordered by what a benchmark item adds;
 //      its text gives evaluate_changes and compare_items the same numbers (a
 //      bow, a unique's slot, a gear jewel socket, empty slots with a chosen
-//      base); runes and charm slots kept; one failing slot, the bounds; on
+//      base); runes, jewel sockets and charm slots kept; one failing slot, the bounds; on
 //      Release.xml (no gear) a staff, which takes full recalculations.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -47,6 +47,9 @@ const SAPPHIRE_CHARM = ['Rarity: MAGIC', 'Sapphire Charm'].join('\n');
 /** A belt with three charm slots, as PoB writes one (both the header and the implicit name them). */
 const THREE_SLOT_BELT = ['Rarity: RARE', 'Triple Cord', 'Rawhide Belt', 'Charm Slots: 3', 'Implicits: 2', '25% increased Life Recovery from Flasks',
   'Has 3 Charm Slots', '+40 to maximum Life', '+20% to Fire Resistance'].join('\n');
+
+/** Body armour with two rune and two jewel sockets. */
+const MIXED_SOCKETS = ['Rarity: RARE', 'Test Shell', 'Garment', 'Sockets: S S', 'Rune: Iron Rune', 'Rune: None', 'Sockets: J J', 'Implicits: 0', '+40 to maximum Life'].join('\n');
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -397,6 +400,7 @@ async function test4Gains(bridge: LuaBridge): Promise<void> {
   assert(bow.base === 'Recurve Bow' && !bow.baseChosen && bow.mods!.some((m) => /increased Physical Damage/.test(m.mod) && (m.dpsPct ?? 0) > 0),
     `local mods weighed on the bow: ${JSON.stringify(bow.mods)}`);
   assert((bow.itemText!.match(/^Rune: Storm Rune$/gm) ?? []).length === 2 && /^Quality: 10$/m.test(bow.itemText!), 'runes and quality kept');
+  assert(alone.get('Body Armour')!.benchmark!.itemText!.includes('Sockets: J J J J J J'), 'jewel sockets kept');
   assert(/Has 2 Charm Slots/.test(alone.get('Belt')!.benchmark!.itemText!), 'charm slots kept');
   assert(alone.get('Amulet')!.benchmark!.baseChosen === true && row(rows, 'Ring 2').benchmark!.sameModsAs === 'Ring 1', 'empty slots: a chosen base; two rings listed once');
   // An empty socket asked for: a gain, still not ranked.
@@ -404,6 +408,11 @@ async function test4Gains(bridge: LuaBridge): Promise<void> {
   assert(empty.empty && empty.priority === null && empty.benchmark!.baseChosen === true, `empty socket: ${JSON.stringify(empty)}`);
   await unchanged('failures', session, bridge, () => checkFailures(session, bridge, 'Belt'));
   assert(bridge.committedCount() === journal, 'nothing journaled');
+  // Rune and jewel sockets on one item.
+  await session.swapItemWithDiff('Body Armour', MIXED_SOCKETS);
+  const mixed = (await checkBenchmark(session, 'Body Armour')).benchmark!.itemText!;
+  assert(/^Sockets: S S$/m.test(mixed) && /^Sockets: J J$/m.test(mixed) && /^Rune: Iron Rune$/m.test(mixed), `rune and jewel sockets kept: ${mixed}`);
+  await session.undoLastChange();
   // A jewel on the passive tree: the calculator's numbers over all slots are those of the full recalculations alone.
   const treeSocket = await allocateSocket(session);
   await session.swapItemWithDiff(treeSocket, ['Rarity: RARE', 'Test Spark', 'Emerald', '10% increased Attack Speed', '10% increased Projectile Damage'].join('\n'));

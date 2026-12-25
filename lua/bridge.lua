@@ -1878,9 +1878,10 @@ end
 -- captured item id (by id, so nothing is re-added), items added since the
 -- capture (probe items, the item a swap added) are deleted, and the item
 -- order is the captured one. Snapshot items are never deleted, so ids held
--- by older snapshots (tree states, undo entries) stay valid. Returns
+-- by older snapshots (tree states, undo entries) stay valid. `defer`: the
+-- caller restores the skills next, which recalculates. Returns
 -- { exact, mismatches?, removedItemIds? }.
-local function restoreItemsState(state)
+local function restoreItemsState(state, defer)
 	if type(state) ~= "table" or type(state.slots) ~= "table" or type(state.itemOrder) ~= "table" then
 		error("restoreItemsState: malformed item state")
 	end
@@ -1979,7 +1980,7 @@ local function restoreItemsState(state)
 	if changed or #removed > 0 then
 		tab:PopulateSlots()
 		build.buildFlag = true
-		runCallback("OnFrame")
+		if not defer then runCallback("OnFrame") end
 	end
 	for _, slot in ipairs(tab.orderedSlots) do
 		if not slot.nodeId then
@@ -6862,7 +6863,7 @@ local DISPATCH = {
 		handler = function(_cmd) return { state = captureItemsState() } end,
 	},
 	restoreItemsState = {
-		handler = function(cmd) return restoreItemsState(cmd.state) end,
+		handler = function(cmd) return restoreItemsState(cmd.state, cmd.defer == true) end,
 	},
 	checkItemsState = {
 		-- Raises when the captured ids no longer name the captured items.
@@ -8927,11 +8928,16 @@ do
 
 	-- What a new item on the base keeps of the equipped one: quality (and
 	-- catalyst), sockets and the anoint (PoE1: enchantments).
-	-- lua/poe2/itemdata.lua adds runes and charm slots.
+	-- lua/poe2/itemdata.lua adds runes, jewel sockets and charm slots.
 	function itemData.benchmarkKeep(item, equipped)
 		if item.quality ~= nil and equipped.quality ~= nil then item.quality = equipped.quality end
 		item.catalyst, item.catalystQuality = equipped.catalyst, equipped.catalystQuality
 		if equipped.sockets then item.sockets = copyTable(equipped.sockets) end
+		-- Abyssal sockets are a mod line; the base (Stygian Vise) may give them already.
+		local abyssal = (equipped.abyssalSocketCount or 0) - (item.abyssalSocketCount or 0)
+		if abyssal > 0 then
+			item.implicitModLines[#item.implicitModLines + 1] = { line = "Has " .. abyssal .. " Abyssal Socket" .. (abyssal == 1 and "" or "s"), modTags = { } }
+		end
 		if item.base.type == "Jewel" then return end
 		if itemData.anointable(equipped) then
 			local copy = construct("Item", equipped:BuildRaw())
@@ -9021,7 +9027,7 @@ do
 		local slot = itemData.searchSlot(entry.slot)
 		local equipped = build.itemsTab.items[slot.selItemId or 0]
 		if equipped and equipped.clusterJewel then
-			return { none = "a cluster jewel's passives exist only after a full recalculation, so its mods cannot be weighed" }
+			return { none = "a cluster jewel is worth the passives it adds to the tree, which no benchmark item here stands for" }
 		end
 		local item = nil
 		if equipped then

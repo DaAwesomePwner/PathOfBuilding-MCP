@@ -125,7 +125,7 @@ PoB's updater replaces files in place. While `Update/manifest.xml` (or `Update/o
 
 ## `suggest_upgrades`: "gain not estimated", or a gain of 0 or less
 
-**"gain not estimated: ..."** in a row's `note`: the slot has no benchmark item to compare with, so it has no `gain`, its `priority` is null and it is listed after the ranked slots. Flasks, tinctures, charms, Transcendent Limbs, grafts, Viscera and cluster jewels never have one. Otherwise the note names the reason:
+**"gain not estimated: ..."** in a row's `note`: the slot has no benchmark item to compare with, so it has no `gain`, its `priority` is null and it is listed after the ranked slots. Flasks, tinctures, charms, Transcendent Limbs, grafts, Viscera and cluster jewels (their worth is the passives they add to the tree) never have one. Otherwise the note names the reason:
 - *an empty jewel or abyssal socket*, *"the 20 s time budget ran out"* or *"at most 12 benchmarks that need a full recalculation are measured per call"*: pass `slot` to estimate that slot alone.
 - a message of Path of Building: the benchmark could not be made or measured there; the other slots are not affected.
 

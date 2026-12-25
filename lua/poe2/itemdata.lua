@@ -214,7 +214,8 @@ return function(ctx)
 		expect.runeLines = #(item.runeModLines or { })
 	end
 
-	-- The benchmark item also keeps the runes and the number of charm slots
+	-- The benchmark item also keeps the runes, the jewel sockets (`sockets`
+	-- holds rune sockets only) and the number of charm slots
 	-- (fewer would switch charms off, which is not the item's own worth).
 	local benchmarkKeep = itemData.benchmarkKeep
 	function itemData.benchmarkKeep(item, equipped)
@@ -227,6 +228,7 @@ return function(ctx)
 				end
 			end
 		end
+		item.jewelSocketCount = equipped.jewelSocketCount
 		item.itemSocketCount = equipped.itemSocketCount
 		if (item.itemSocketCount or 0) > 0 then
 			item.runes = copyTable(equipped.runes or { })

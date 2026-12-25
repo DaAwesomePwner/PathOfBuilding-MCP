@@ -741,8 +741,8 @@ export class BuildSession {
   }
 
   /** Restore without judging the result (callers check `exact`). */
-  private async restoreItemsStateUnlocked(state: ItemsState): Promise<ItemsRestoreReport> {
-    return this.bridge.send<{ ok: true } & ItemsRestoreReport>({ cmd: 'restoreItemsState', state });
+  private async restoreItemsStateUnlocked(state: ItemsState, defer = false): Promise<ItemsRestoreReport> {
+    return this.bridge.send<{ ok: true } & ItemsRestoreReport>({ cmd: 'restoreItemsState', state, ...(defer ? { defer } : {}) });
   }
 
   private assertItemsExact(report: ItemsRestoreReport): void {
@@ -764,6 +764,7 @@ export class BuildSession {
     items: ItemsState,
     between?: () => Promise<void>,
     after?: () => Promise<void>,
+    deferItems = false,
   ): Promise<void> {
     // A snapshot whose item ids no longer name its items (taken before the
     // engine was restarted or the build was reloaded) is refused before the
@@ -775,7 +776,7 @@ export class BuildSession {
     let treeReport = await this.verifyTreeUnlocked(tree);
     if (!treeReport.exact) treeReport = await this.restoreTreeStateUnlocked(tree);
     if (between) await between();
-    const itemsReport = await this.restoreItemsStateUnlocked(items);
+    const itemsReport = await this.restoreItemsStateUnlocked(items, deferItems);
     if (treeReport.exact) treeReport = await this.verifyTreeUnlocked(tree);
     if (!treeReport.exact) treeReport = await this.restoreTreeStateUnlocked(tree);
     if (after) await after();
@@ -939,7 +940,8 @@ export class BuildSession {
     return this.withLock(() => this.restoreAllUnlocked(snapshot));
   }
 
-  private async restoreAllUnlocked(snapshot: FullSnapshot): Promise<void> {
+  /** `once` (suggest_upgrades' what-ifs): one recalculation for items and skills together; the probe checks the result by value. */
+  private async restoreAllUnlocked(snapshot: FullSnapshot, once = false): Promise<void> {
     // Order matters: restore tree first (cheap, atomic; it also puts socketed
     // jewels back, which PoB keeps on the spec and which the tree state alone
     // owns), then config, then items: every slot re-selects its snapshot item
@@ -955,6 +957,7 @@ export class BuildSession {
       // The skills restore always recalculates, so the config needs none of its own.
       () => this.restoreConfigUnlocked(snapshot.config, true),
       () => this.restoreSkillsUnlocked(snapshot.skills),
+      once,
     );
   }
 
@@ -1025,7 +1028,7 @@ export class BuildSession {
           snapshot.config.token = fallbackToken;
           return snapshot;
         },
-        restore: (snapshot) => this.restoreAllUnlocked(snapshot as FullSnapshot),
+        restore: (snapshot) => this.restoreAllUnlocked(snapshot as FullSnapshot, itemMode !== undefined),
         snapshotTree: () => {
           fallbackToken = undefined;
           return this.snapshotTreeUnlocked();
