@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { WeaponSet } from './poe2-tree.js';
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
@@ -339,6 +340,14 @@ export interface StatDelta {
 
 export type StatDiff = Record<string, StatDelta>;
 
+/** An operation needs a build and none is loaded at its turn (see BuildSession.requireBuild). */
+export class NoBuildLoadedError extends UserError {
+  constructor() {
+    super('No build loaded — call load_build or new_build first');
+    this.name = 'NoBuildLoadedError';
+  }
+}
+
 export class AsyncMutex {
   private queue: Array<() => void> = [];
   private locked = false;
@@ -380,6 +389,12 @@ export function computeDiff(before: Stats, after: Stats): StatDiff {
 export class BuildSession {
   private readonly bridge: LuaBridge;
   private readonly mutex = new AsyncMutex();
+  /**
+   * Set inside `requireBuild`: each operation is refused when no build is
+   * loaded at its turn. `turn` releases the mutex the call already holds,
+   * until its first operation takes it over (or it is given back).
+   */
+  private readonly buildRequired = new AsyncLocalStorage<{ turn: (() => void) | null }>();
   private readonly snapshots = new Map<string, { stats: Stats; timestamp: number }>();
   private readonly undoStack: UndoEntry[] = [];
   private readonly maxUndo: number;
@@ -410,10 +425,11 @@ export class BuildSession {
    * against a fresh engine.
    */
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const release = await this.mutex.acquire();
+    const release = await this.takeTurn();
     try {
       await this.bridge.start();
       this.handleRespawnUnlocked();
+      if (this.buildRequired.getStore() && !this.buildInfo) throw new NoBuildLoadedError();
       this.bridge.setRespawnHeld(true);
       try {
         return await fn();
@@ -425,9 +441,44 @@ export class BuildSession {
     }
   }
 
+  /**
+   * Run `fn`, which works on the loaded build. It waits for operations already
+   * queued (a load sent together with it) before looking for the build. Its
+   * turn passes to its first operation, so a load queued behind the call
+   * cannot get in between (an edit would land on the later build); when `fn`
+   * does other work first, the turn is given back, so it never holds up other
+   * calls. Each operation looks for the build again, since a load that ran in
+   * between may have lost it. Without one: NoBuildLoadedError.
+   */
+  async requireBuild<T>(fn: () => Promise<T>): Promise<T> {
+    const held: { turn: (() => void) | null } = { turn: await this.mutex.acquire() };
+    const giveBack = (): void => {
+      const release = held.turn;
+      held.turn = null;
+      release?.();
+    };
+    try {
+      if (!this.buildInfo) throw new NoBuildLoadedError();
+      const result = this.buildRequired.run(held, fn);
+      setImmediate(giveBack);
+      return await result;
+    } finally {
+      giveBack();
+    }
+  }
+
+  /** The turn `requireBuild` already holds for this call, else the next one in the queue. */
+  private async takeTurn(): Promise<() => void> {
+    const held = this.buildRequired.getStore();
+    const release = held?.turn;
+    if (!held || !release) return this.mutex.acquire();
+    held.turn = null;
+    return release;
+  }
+
   /** load_build / reset_build replace the whole build, so they skip the restart notice. */
   private async withLoadLock<T>(fn: () => Promise<T>): Promise<T> {
-    const release = await this.mutex.acquire();
+    const release = await this.takeTurn();
     try {
       return await fn();
     } finally {
@@ -544,7 +595,15 @@ export class BuildSession {
    */
   private async replaceBuildUnlocked(xml: string): Promise<{ info: BuildInfo; newBuild?: NewBuildExpected }> {
     // `newBuild`: a new_build request's expected result (the bridge adds it to the load's info).
-    const { newBuild, ...info } = (await this.bridge.loadBuildXML(xml)) as BuildInfo & { newBuild?: NewBuildExpected };
+    const loaded = await this.bridge.loadBuildXML(xml).catch((error: unknown) => {
+      if (error instanceof Error && this.bridge.getRecoveryState().lostError === error.message) {
+        // This refusal lost the open build (see LuaBridge.loadBuildXML). Nothing is loaded any more: the undo entries belong to the lost build. reset_build still has its XML.
+        this.buildInfo = null;
+        this.undoStack.length = 0;
+      }
+      throw error;
+    });
+    const { newBuild, ...info } = loaded as BuildInfo & { newBuild?: NewBuildExpected };
     this.originalXML = xml;
     this.buildInfo = cachedBuildInfo(info);
     this.configMetaCache = null;
@@ -1421,7 +1480,7 @@ export class BuildSession {
         const r = probed.results[i];
         if (r.error !== undefined && !r.userError) throw new Error(`compare_items: candidate ${i}: ${r.error}`);
         const stats = r.error === undefined ? withoutNulls(r.stats) : null;
-        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null };
+        return { index: i, itemText, stats, diff: stats ? computeDiff(baselineStats, stats) : {}, error: r.error ?? null, ...(r.ignoredMods ? { ignoredMods: r.ignoredMods.map((line) => line.slice(slot.length + 2)) } : {}) };
       });
 
       const bestForKey = (key: string): number | null => {
@@ -2009,6 +2068,7 @@ export class BuildSession {
         before,
         after,
         diff: computeDiff(before, after),
+        ...(Array.isArray(res.ignoredMods) ? { ignoredMods: res.ignoredMods } : {}),
         ...(typeof res.note === 'string' ? { note: res.note } : {}),
       };
     });
@@ -3753,6 +3813,8 @@ export interface StatDiffResult {
   diff: StatDiff;
   /** Calculation caveats, including inactive slots and main-skill weapon set overrides. */
   note?: string;
+  /** Mod lines of an equipped item Path of Building does not count (apply_changes: "<slot>: <line>"). */
+  ignoredMods?: string[];
 }
 
 export interface ConfigChangeResult extends StatDiffResult {
@@ -3766,6 +3828,8 @@ export interface ComparisonCandidate {
   stats: Stats | null;
   diff: StatDiff;
   error: string | null;
+  /** Mod lines of the item Path of Building does not count. */
+  ignoredMods?: string[];
 }
 
 export interface ComparisonResult {
@@ -3963,6 +4027,7 @@ interface RawApplyChanges {
   exactTree?: ExactTree;
   weaponSetChanged?: TreeNodeChange[];
   attributeChanged?: TreeNodeChange[];
+  ignoredMods?: string[];
   /** PoE2: more charms active than the build's charm slots after the change. */
   note?: string;
 }

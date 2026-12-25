@@ -405,6 +405,19 @@ return function(ctx)
 		return parsed, reason
 	end
 
+	-- The variant's item lines PoB does not count, as "<slot>: <line>" (nil
+	-- when there are none; see slotChecks.ignoredMods in the bridge).
+	local function ignoredMods(parsedItems)
+		local out = nil
+		for _, p in ipairs(parsedItems) do
+			for _, line in ipairs(p.item and ctx.ignoredMods(p.item) or { }) do
+				out = out or { }
+				out[#out + 1] = p.slot.slotName .. ": " .. line
+			end
+		end
+		return out
+	end
+
 	-- `flasks` [{ slot, active }]: flask slots to turn on or off (PoB's
 	-- activate check box). The slot must hold a flask or tincture once the
 	-- variant's items are in (PoB disables the box on an empty slot). Unless
@@ -1418,6 +1431,7 @@ return function(ctx)
 				else
 					results[i] = { fallback = false }
 				end
+				if ok then results[i].ignoredMods = ignoredMods(res.items) end
 			end
 			-- The base too, so a call whose variants all need the fallback
 			-- never builds a calculator just to read it.
@@ -1913,7 +1927,8 @@ return function(ctx)
 			masteries = masteryReport, mainSkill = mainSkillReport, levelChanged = levelChanged,
 			-- PoE2 (see lua/poe2/tree.lua's allocReport): what the crash replay sets exactly, and nodes allocated before that changed.
 			exactTree = treeReport and treeReport.exactTree, weaponSetChanged = treeReport and treeReport.weaponSetChanged,
-			attributeChanged = treeReport and treeReport.attributeChanged }
+			attributeChanged = treeReport and treeReport.attributeChanged,
+			ignoredMods = cmd.replay ~= true and ignoredMods(items) or nil }
 		ctx.gameCompat.holdSlots(false)
 		edit.applied(result, cmd.replay == true)
 		runCallback("OnFrame")

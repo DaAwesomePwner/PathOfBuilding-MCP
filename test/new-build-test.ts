@@ -199,6 +199,15 @@ async function test3RoundTripAndReset(session: BuildSession): Promise<void> {
 
 async function test4Level(bridge: LuaBridge, session: BuildSession): Promise<void> {
   log('Test 4: set_character_level: Life as PoB computes it, undo exact, crash replay');
+  // Sent together, as the tools run them: the level change applies to the build it was sent for, not to the later one.
+  await session.newBuild({ className: 'Duelist', level: 1 });
+  await Promise.all([
+    session.getStats(),
+    session.requireBuild(() => session.setCharacterLevel(90)),
+    session.newBuild({ className: 'Witch', level: 20 }),
+  ]);
+  const later = await session.getBuildInfo();
+  assert(later.class === 'Witch' && later.level === 20 && session.undoStackDepth() === 0, `a later new_build keeps its own level: ${JSON.stringify(later)}`);
   await session.newBuild({ className: 'Duelist', ascendancy: 'Slayer', level: 90 });
   const at90 = (await session.getStats()).Life;
   await session.newBuild({ className: 'Duelist', ascendancy: 'Slayer', level: 1 });

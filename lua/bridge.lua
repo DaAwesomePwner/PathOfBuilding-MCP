@@ -1564,6 +1564,73 @@ local function parseItemText(itemRaw, slotName)
 	return item
 end
 
+-- The mod lines of `item` (parsed from text) that Path of Building does not
+-- count, so a what-if never passes a misspelled or unsupported mod as "no
+-- difference" without saying so; nil when it counts them all. A line counts
+-- for nothing when
+--   - its parser left text over (`extra`: BuildModList skips the line), except
+--     a "Grants Skill:" line PoB took a skill from;
+--   - it allocates a passive this build's tree does not have (an anoint);
+--   - the item's text has it but no mod list does: in PoB's own format, PoB 1
+--     drops lines it cannot parse before the first one it can. Only a line
+--     with a number, no `:` (headers) and no parse is taken for one, and not
+--     in text copied from the game, which has other lines with numbers.
+do
+	local LISTS = { "enchantModLines", "scourgeModLines", "classRequirementModLines", "implicitModLines", "runeModLines",
+		"explicitModLines", "crucibleModLines", "buffModLines" }
+	local MAX_LINES, MAX_CHARS = 10, 200
+
+	local function passiveExists(name)
+		local spec = build.spec
+		if type(spec.ResolveGrantedPassiveNodes) == "function" then return #spec:ResolveGrantedPassiveNodes(name) > 0 end
+		local latest = build.latestTree
+		return (spec.tree.notableMap[name] or spec.tree.ascendancyMap[name] or (latest and latest.ascendancyMap[name])) ~= nil
+	end
+
+	function slotChecks.ignoredMods(item)
+		local out, kept = { }, { }
+		local grantsSkill = type(item.grantedSkills) == "table" and #item.grantedSkills > 0
+		for _, key in ipairs(LISTS) do
+			for _, ml in ipairs(item[key] or { }) do
+				local line = tostring(ml.line)
+				kept[#kept + 1] = line
+				if item:CheckModLineVariant(ml) then
+					if ml.extra then
+						if not (grantsSkill and line:lower():match("^grants skill:")) then out[#out + 1] = line end
+					else
+						for _, mod in ipairs(ml.modList or { }) do
+							if mod.name == "GrantedPassive" and type(mod.value) == "string" and not passiveExists(mod.value) then
+								out[#out + 1] = line .. " (this build's passive tree has no such passive)"
+							end
+						end
+					end
+				end
+			end
+		end
+		local rawLines, copied = item.rawLines or { }, false
+		for _, raw in ipairs(rawLines) do copied = copied or raw:match("^%-%-%-%-") ~= nil end
+		if not copied then
+			local all = table.concat(kept, "\n")
+			for i = 3, #rawLines do
+				-- As ParseRaw reads it: without `{tags}` and markers such as " (crafted)".
+				local line = rawLines[i]:gsub("%b{}", ""):gsub(" %(%l+%)", ""):gsub("^%s+", ""):gsub("%s+$", "")
+				if line:find("%d") and not line:find(":", 1, true) and not line:find("^Requires ") and not all:find(line, 1, true) then
+					local ok, mods, extra = pcall(function() return modLib.parseMod(itemLib.applyRange(line, 1)) end)
+					if ok and (not mods or extra) then out[#out + 1] = line end
+				end
+			end
+		end
+		if #out == 0 then return nil end
+		local more = #out - MAX_LINES
+		for i = #out, 1, -1 do
+			local line = stripColorCodes(out[i]):gsub("%s*\n%s*", " / ")
+			out[i] = i <= MAX_LINES and (#line > MAX_CHARS and line:sub(1, MAX_CHARS) .. "..." or line) or nil
+		end
+		if more > 0 then out[#out + 1] = "... " .. more .. " more" end
+		return out
+	end
+end
+
 -- Everything that stops `item` going into `slot`, checked before anything is
 -- changed. PoB's PopulateSlots would otherwise silently empty the slot.
 local function assertItemFitsSlot(tab, slot, item)
@@ -1614,6 +1681,7 @@ local function equipItemInSlot(slotName, itemRaw)
 		error("Path of Building did not keep the item in " .. slotName .. " (slot validation changed?)")
 	end
 	runCallback("OnFrame")
+	return newItem
 end
 
 -- Re-select an item the build already holds. Returns false (changing
@@ -6422,23 +6490,23 @@ local DISPATCH = {
 	},
 	equipItem = {
 		handler = function(cmd)
-			equipItemInSlot(cmd.slot, cmd.itemText or "")
+			local ignoredMods = slotChecks.ignoredMods(equipItemInSlot(cmd.slot, cmd.itemText or ""))
 			-- Allowed (PoB's build keeps a jewel in a socket that is later
 			-- deallocated; its UI only hides such sockets), but the jewel does
 			-- nothing there yet.
 			local slot = build.itemsTab.slots[cmd.slot]
 			local nodeId = slotChecks.unallocatedSocket(slot)
 			if nodeId then
-				return { note = gameCompat.commitNote("The jewel is equipped, but the socket is not allocated, so Path of "
+				return { ignoredMods = ignoredMods, note = gameCompat.commitNote("The jewel is equipped, but the socket is not allocated, so Path of "
 					.. "Building ignores it. " .. slotChecks.socketRemedy(nodeId)) }
 			end
 			-- Allowed too (PoB's UI equips into an inactive flask slot), but the
 			-- flask or tincture does nothing until the slot is activated.
 			if slotChecks.isFlaskSlot(slot) and not slot.active then
-				return { note = gameCompat.commitNote("The item is equipped, but " .. cmd.slot .. " is not active, so Path of "
+				return { ignoredMods = ignoredMods, note = gameCompat.commitNote("The item is equipped, but " .. cmd.slot .. " is not active, so Path of "
 					.. "Building does not apply it. set_flask_active turns the slot on") }
 			end
-			return { note = gameCompat.commitNote(slotChecks.weaponNote(slot)) }
+			return { ignoredMods = ignoredMods, note = gameCompat.commitNote(slotChecks.weaponNote(slot)) }
 		end,
 		mutating = true,
 	},
@@ -6707,6 +6775,17 @@ local DISPATCH = {
 		-- `warnings` (PoE2): Path of Building's skill warnings (lua/poe2/skills.lua).
 		handler = function(_cmd) return { groups = getSocketGroups(), warnings = gameCompat.skillWarnings() } end,
 	},
+	-- The active skills PoB makes from a socket group, as the index of the gem
+	-- each comes from: what `mainSkill.activeSkill` counts.
+	getGroupActiveSkills = {
+		handler = function(cmd)
+			local group = buildEdit.groupAt(cmd.group)
+			local indexOf, gems = { }, { }
+			for i, gem in ipairs(group.gemList or { }) do indexOf[gem] = i end
+			for i, entry in ipairs(buildEdit.activeEffects(group)) do gems[i] = indexOf[entry.gem] end
+			return { gems = gems }
+		end,
+	},
 	getGemByName = {
 		handler = function(cmd)
 			local gem, errMsg = getGemByNameImpl(cmd.name)
@@ -6933,6 +7012,7 @@ do
 		statKeys = statKeys,
 		copyValue = copyValue,
 		parseItemText = parseItemText,
+		ignoredMods = slotChecks.ignoredMods,
 		assertItemFitsSlot = assertItemFitsSlot,
 		usableSlot = slotChecks.usableSlot,
 		slotWeaponSet = slotChecks.slotWeaponSet,

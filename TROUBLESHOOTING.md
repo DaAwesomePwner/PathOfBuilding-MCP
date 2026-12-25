@@ -154,6 +154,14 @@ A call that was running when the engine stopped fails with *"The Path of Buildin
 - `Unsupported URL — only pastebin.com and pobb.in URLs are accepted` — pass the full pastebin/pobb URL or extract the raw code yourself
 - `Invalid XML — missing <PathOfBuilding> root element` — only paste the full PoB XML, not a fragment
 
+## "No build loaded in the PoE2 engine: `<tool>` has nothing to work on"
+
+The engine runs but holds no build, because nothing was loaded yet or because the last load failed (the message then repeats that error). Path of Building always has a blank level 1 character open; its numbers are never returned as if they were yours. Fix the load and call `load_build` again, or start with `new_build`. When the other game's engine holds a build, the message says to pass that `game`. Loading tools, `compare_builds`, sample tools and look-ups in Path of Building's own data (`search_items`, `list_item_mods`, `build_item`, `lookup_gem`, `search_trade_mods`, ...) work without a build.
+
+## `ignoredMods` in a reply
+
+`swap_item`, `compare_items`, `evaluate_changes` and `apply_changes` list under `ignoredMods` the item lines Path of Building does not count: misspelled mods, mods it does not support (their effect is missing from the numbers, whatever the item does in game), and an `Allocates <notable>` line naming a passive the build's tree does not have. The item is still evaluated with its other lines. Copy the exact wording from `get_item_text` or `list_item_mods` if you typed the line by hand. No `ignoredMods` means every line was read.
+
 ## "Item text must start with a `Rarity:` line"
 
 `swap_item`, `compare_items` and item variants in `evaluate_changes` require PoB item-paste format. Copy the item text from PoB itself (`Right click → Copy`) — the first line is always `Rarity: <Normal|Magic|Rare|Unique>`. The one exception is a Viscera (Wickerman) item copied from the game, whose first line is `Item Class: Viscera` and which has no `Rarity:` line; it is accepted as is.

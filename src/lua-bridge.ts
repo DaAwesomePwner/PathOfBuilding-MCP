@@ -138,6 +138,14 @@ export function bridgeWorkingDir(pobPath: string): string {
   return inspected.ok && inspected.info.layout === 'source' ? path.join(pobPath, 'src') : pobPath;
 }
 
+/**
+ * A failed load after which the engine holds no build at all: it could not put
+ * back the one that was open (the bridge's loadXML says so).
+ */
+function buildWasLost(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('the engine now has no build loaded');
+}
+
 export class LuaBridge {
   private process: ChildProcess | null = null;
   private readonly pobPath: string;
@@ -426,8 +434,12 @@ export class LuaBridge {
     try {
       result = await this.send<{ ok: true; info: BuildInfo }>({ cmd: 'loadXML', xml, name });
     } catch (error) {
-      if (this.restorePending && this.isRunning()) {
-        await this.restoreAfterRespawn().catch(() => undefined); // a crash here is counted; the next call retries
+      if (this.restorePending) {
+        // A blank respawn: the committed build was never in this process, so it is put back now.
+        if (this.isRunning()) await this.restoreAfterRespawn().catch(() => undefined); // a crash here is counted; the next call retries
+      } else if (this.recoveryBuild && buildWasLost(error)) {
+        // The engine holds no build now: a later restart must not bring back the one it lost, and says so.
+        this.recoveryError = (error as Error).message;
       }
       throw error;
     } finally {
