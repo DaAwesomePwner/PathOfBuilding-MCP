@@ -80,7 +80,7 @@ export interface UpgradeBenchmark {
   /** The base was chosen for the build: the slot is empty, or its item's base rolls no affixes. */
   baseChosen?: true;
   mods?: BenchmarkMod[];
-  /** Instead of mods: an earlier row whose benchmark has the same base and mods. */
+  /** Instead of mods: an earlier row whose benchmark has the same base and mods, with the same worths. */
   sameModsAs?: string;
   /** Other slots the benchmark empties (part of the gain). */
   empties?: string[];
@@ -552,12 +552,12 @@ class Potential {
   }
 }
 
-/** Rows in ranked order: a benchmark with the base and mods (with or without their worths) of an earlier row names that row instead of listing them again. */
+/** Rows in ranked order: a benchmark with the base and mods of an earlier row, each worth the same in both slots, names that row instead of listing them again. */
 export function foldSameMods(rows: Array<{ slot: string; benchmark?: UpgradeBenchmark }>): void {
   const first = new Map<string, string>();
   for (const { slot, benchmark } of rows) {
     if (!benchmark?.mods || benchmark.mods.length === 0) continue;
-    const key = [benchmark.base, benchmark.note ?? '', ...benchmark.mods.map((m) => m.mod).sort()].join('\n');
+    const key = [benchmark.base, benchmark.note ?? '', ...benchmark.mods.map((m) => JSON.stringify(m)).sort()].join('\n');
     const same = first.get(key);
     if (same === undefined) first.set(key, slot);
     else {
