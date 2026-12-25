@@ -52,7 +52,7 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 - `new_build` — `{ className?, ascendancy?, secondaryAscendancy?, level?, treeVersion? }`: start a blank build (PoB's New) instead of loading one. Replaces the loaded build like `load_build` (undo history cleared; `reset_build` returns to the blank build). Level defaults to 1 in manual mode; tree to PoB's latest.
 - `get_stats` — returns calculated stats grouped into categories (`offense`, `defense`, `sustain`, `charges`, `attributes`, `movement`, `resources`; each game has its own keys), or with `stats: ["CombinedDPS", "CritChance", ...]` exactly those PoB output keys (null for an unknown key).
 - `get_skill_breakdown` — active gem + supports + DPS for the main skill (or any group by index).
-- `list_equipped_items` — every equipped item with rarity, base, mods (implicit/explicit/enchant lists, each line with its `crafted` / `fractured` flag when set; PoE2: `disabled` for a line switched off in Path of Building, which does not count it), quality, item level, sockets. `includeItemText: true` adds each item's PoB text; `detail: "full"` returns every field.
+- `list_equipped_items` — every equipped item with rarity, base, mods (implicit/explicit/enchant lists, each line with its `crafted` / `fractured` flag when set; `disabled` for a line switched off in Path of Building, which does not count it), quality, item level, sockets. `includeItemText: true` adds each item's PoB text; `detail: "full"` returns every field.
 - `export_build` — `summary` (human-readable text), `xml` (raw PoB XML), or `code` (round-trippable base64 build code).
 
 ### Item manipulation (7)

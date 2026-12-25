@@ -4158,8 +4158,8 @@ function gameCompat.rolledLine(modLine)
 end
 
 -- The item's mod lines of its selected variants, as often as PoB counts each
--- (Mageblood can select one twice), like PoB's item tooltip. PoE2: a line
--- switched off in PoB, which it lists but does not count, is marked.
+-- (Mageblood can select one twice), like PoB's item tooltip. A line switched
+-- off in PoB, which it lists but does not count, is marked.
 function gameCompat.describeModLines(item, lines)
 	local out = { }
 	if not lines then return out end
@@ -4176,7 +4176,7 @@ function gameCompat.describeModLines(item, lines)
 					fractured = modLine.fractured or false,
 					enchant = modLine.enchant or false,
 					implicit = modLine.implicit or false,
-					disabled = GAME == "poe2" and modLine.disabled and true or nil,
+					disabled = modLine.disabled and true or nil,
 				})
 			end
 		end

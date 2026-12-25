@@ -3795,7 +3795,7 @@ export interface ItemModLine {
   fractured: boolean;
   enchant: boolean;
   implicit: boolean;
-  /** PoE2: switched off in Path of Building, which does not count the line. */
+  /** Switched off in Path of Building, which does not count the line. */
   disabled?: true;
 }
 
