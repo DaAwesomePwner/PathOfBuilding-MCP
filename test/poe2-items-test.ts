@@ -223,6 +223,15 @@ async function testItemTexts(bridge: LuaBridge): Promise<void> {
   assert(same.candidates[0].error === null && Object.keys(same.candidates[0].diff).length === 0, `rolled lines vs PoB: ${JSON.stringify(same.candidates[0].diff)}`);
   await session.undoLastChange();
 
+  // Lines switched off in Path of Building, which it does not count, are marked; the others have no such field.
+  await session.swapItemWithDiff('Ring 1', ['Rarity: RARE', 'Muted Loop', 'Ruby Ring', 'Implicits: 1', '{disabled}{range:0.5}+(20-30)% to Fire Resistance',
+    '{disabled}{range:0.2}+(30-50) to maximum Life', '{disabled}+11 to Dexterity', '+12 to Strength'].join('\n'));
+  for (const item of [(await session.getItemInSlot('Ring 1'))!, (await session.listEquippedItems()).find((i) => i.slot === 'Ring 1')!]) {
+    const marked = [...item.implicits!, ...item.explicits!].map((m) => ('disabled' in m ? [m.line, m.disabled] : [m.line]));
+    assert(JSON.stringify(marked) === '[["+25% to Fire Resistance",true],["+34 to maximum Life",true],["+11 to Dexterity",true],["+12 to Strength"]]', `switched off lines: ${JSON.stringify(marked)}`);
+  }
+  await session.undoLastChange();
+
   // A unique lists the lines of its selected variants only (one or more variants, variant groups, base variants); get_item_text names them.
   for (const [slot, unique] of [['Belt', 'Byrnabas'], ['Belt', 'Mageblood'], ['Body Armour', "Atziri's Splendour, Sacrificial Regalia"], ['Body Armour', 'Morior Invictus, Grand Regalia']]) {
     const text = await session.readItemData<{ text: string; implicits?: string[]; mods?: string[] }>({ cmd: 'itemText', unique });
@@ -874,6 +883,15 @@ async function test5Mcp(): Promise<void> {
     assert(JSON.stringify(typoSwap.ignoredMods) === '["+40 to maximum Lief"]', `swap_item ignoredMods: ${JSON.stringify(typoSwap).slice(0, 300)}`);
     await call('undo_last_change');
     assert(sw.ignoredMods === undefined, 'a clean item has no ignoredMods');
+
+    await call('swap_item', { slot: 'Ring 1', itemText: RING.replace(/^.*maximum Life$/m, '{disabled}$&') });
+    const muted = (await call('list_equipped_items')).items.find((i: any) => i.slot === 'Ring 1');
+    const mutedToo = (await call('get_item_in_slot', { slot: 'Ring 1' })).item;
+    for (const item of [muted, mutedToo]) {
+      const off = [...item.implicits, ...item.explicits].filter((m: any) => 'disabled' in m);
+      assert(off.length === 1 && off[0].disabled === true && /maximum Life/.test(off[0].line), `a switched off line over MCP: ${JSON.stringify(item)}`);
+    }
+    await call('undo_last_change');
 
     const on = await call('set_flask_active', { slot: 'Charm 2', active: true });
     assert(on.status === 'activated' && on.game === 'poe2' && on.itemType === 'Charm', `set_flask_active: ${JSON.stringify(on).slice(0, 300)}`);

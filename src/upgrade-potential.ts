@@ -32,6 +32,8 @@ const MAX_PASSES = 6;
 const GROWTH = 2;
 /** Smaller worths (in % of the build's DPS) are rounding. */
 const EPSILON = 1e-7;
+/** Why `benchmark.mods` come without their own worths (see `row`). */
+const NO_WORTHS = 'what each mod is worth is left out: the finished item measures differently from the estimate its mods were picked with';
 
 const FULL_DPS = 'FullDPS';
 /** What PoB's trade scores sum in place of Full DPS when no skill counts towards it (a minion's too). */
@@ -39,6 +41,8 @@ const MAIN_SKILL_DPS = ['TotalDPS', 'TotalDotDPS', 'CombinedDPS'].flatMap((s) =>
 const SCORE_STATS = ['TotalEHP', ...MAIN_SKILL_DPS];
 const RESISTS = ['Fire', 'Cold', 'Lightning'] as const;
 const RESERVED = ['Mana', 'Spirit'] as const;
+/** A benchmark mod's own worth, by the stat each percentage is of. */
+const WORTHS = { dpsPct: 'CombinedDPS', ehpPct: 'TotalEHP', fullDpsPct: FULL_DPS, minionDpsPct: 'Minion:CombinedDPS' } as const;
 const RESULT_STATS = [
   ...SCORE_STATS, ...ATTRIBUTE_STATS, ...RESISTS.map((r) => `Missing${r}Resist`), ...RESERVED.map((r) => `${r}Unreserved`),
 ];
@@ -64,7 +68,7 @@ export interface BenchmarkMod {
   type: 'Prefix' | 'Suffix';
   /** "3/8": tier 3 of 8, 1 the best. */
   tier: string;
-  /** Its own worth on the finished item: what the build loses without it, in % (zero ones left out). */
+  /** Its own worth on the finished item: what the build loses without it, in % (zero ones left out; all left out where the benchmark's `note` says so). */
   dpsPct?: number;
   ehpPct?: number;
   fullDpsPct?: number;
@@ -81,6 +85,8 @@ export interface UpgradeBenchmark {
   /** Other slots the benchmark empties (part of the gain). */
   empties?: string[];
   warnings?: string[];
+  /** Why the mods come without their own worths. */
+  note?: string;
   /** For compare_items / evaluate_changes: only when one slot is asked for. */
   itemText?: string;
 }
@@ -157,6 +163,8 @@ interface Picked {
 interface Finished {
   plan: SlotPlan;
   mods: BenchmarkMod[];
+  /** The build with these mods as they were weighed. */
+  weighed: Stats;
   text: string;
   req?: Partial<Record<string, number>>;
 }
@@ -453,11 +461,11 @@ class Potential {
       .sort((a, b) => b.own - a.own)
       .map(({ m, w }): BenchmarkMod => {
         const worth = (stat: string): number | undefined => (w ? pct(num(full.stats[stat]) - num(w.stats[stat]), num(this.base[stat])) || undefined : undefined);
-        const parts = Object.entries({ dpsPct: worth('CombinedDPS'), ehpPct: worth('TotalEHP'), fullDpsPct: worth(FULL_DPS), minionDpsPct: worth('Minion:CombinedDPS') });
+        const parts = Object.entries(WORTHS).map(([key, stat]) => [key, worth(stat)] as const);
         return { mod: m.text, type: m.type, tier: `${m.tier}/${m.tiers}`, ...Object.fromEntries(parts.filter(([, v]) => v !== undefined)) };
       });
     const { text, req } = await this.deps.send<{ text: string; req?: Finished['req'] }>({ cmd: 'benchmarkText', slot: plan.slot, affixes: picked.map((m) => m.id) });
-    return { plan, mods, text, req };
+    return { plan, mods, weighed: full.stats, text, req };
   }
 
   // ------------------------------------------------------------------
@@ -508,14 +516,21 @@ class Potential {
       ...(num(base['Minion:CombinedDPS']) > 0 ? part('minionDps', 'Minion:CombinedDPS') : {}),
     } as unknown as UpgradeGain;
     const warnings = this.warnings(base, after, f.req);
+    // Weighing keeps the committed build's granted skills and tree, so the mods' own worths hold only where the weighed item gives the measured numbers.
+    const differs = (stat: string): boolean => {
+      const [now, measured, weighed] = [base, after, f.weighed].map((stats) => num(stats[stat]));
+      return !!pct(measured - weighed, now > 0 ? now : Math.max(Math.abs(measured), Math.abs(weighed)));
+    };
+    const unsound = f.mods.length > 0 && Object.values(WORTHS).some(differs);
     return {
       gain,
       benchmark: {
         base: f.plan.base!,
         ...(f.plan.chosen ? { baseChosen: true as const } : {}),
-        mods: f.mods,
+        mods: unsound ? f.mods.map(({ mod, type, tier }): BenchmarkMod => ({ mod, type, tier })) : f.mods,
         ...(r.emptied && r.emptied.length > 0 ? { empties: r.emptied } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
+        ...(unsound ? { note: NO_WORTHS } : {}),
         ...(itemText ? { itemText: f.text } : {}),
       },
     };
@@ -537,12 +552,12 @@ class Potential {
   }
 }
 
-/** Rows in ranked order: a benchmark with the base and mods of an earlier row names that row instead of listing them again. */
+/** Rows in ranked order: a benchmark with the base and mods (with or without their worths) of an earlier row names that row instead of listing them again. */
 export function foldSameMods(rows: Array<{ slot: string; benchmark?: UpgradeBenchmark }>): void {
   const first = new Map<string, string>();
   for (const { slot, benchmark } of rows) {
     if (!benchmark?.mods || benchmark.mods.length === 0) continue;
-    const key = [benchmark.base, ...benchmark.mods.map((m) => m.mod).sort()].join('\n');
+    const key = [benchmark.base, benchmark.note ?? '', ...benchmark.mods.map((m) => m.mod).sort()].join('\n');
     const same = first.get(key);
     if (same === undefined) first.set(key, slot);
     else {

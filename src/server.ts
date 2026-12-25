@@ -287,7 +287,7 @@ tools.engine<{ skillIndex?: number }>(
 /** A mod line with only its true flags (`{ line, crafted: true }`), so `line` and flag checks keep working. */
 function compactMod(mod: ItemModLine): Partial<ItemModLine> & { line: string } {
   const out: Partial<ItemModLine> & { line: string } = { line: mod.line, ...(mod.range !== undefined ? { range: mod.range } : {}) };
-  for (const flag of ['crafted', 'fractured', 'enchant', 'implicit'] as const) {
+  for (const flag of ['crafted', 'fractured', 'enchant', 'implicit', 'disabled'] as const) {
     if (mod[flag]) out[flag] = true;
   }
   return out;

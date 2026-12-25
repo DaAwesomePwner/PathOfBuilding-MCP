@@ -79,7 +79,9 @@ export interface LeftOut {
 export interface SlotSearchRow {
   name: string;
   base?: string;
-  /** Anoints: the oils (PoE1) or emotions (PoE2), and what the notable does. */
+  /** Anoints: what a timeless jewel on the tree has made of the notable. */
+  becomes?: string;
+  /** Anoints: the oils (PoE1) or emotions (PoE2), and what the notable does (as `becomes`). */
   recipe?: string;
   stats?: string;
   /** Objective score, or the change of rankBy with its percentage of the base. */
@@ -125,6 +127,7 @@ interface Candidate {
   name: string;
   base?: string;
   itemText?: string;
+  becomes?: string;
   recipe?: string;
   stats?: string;
   levelReq?: number;
@@ -370,6 +373,7 @@ export async function findBestForSlot(deps: SlotSearchDeps, opts: SlotSearchOpti
     return {
       name: c.name,
       ...(c.base !== undefined ? { base: c.base } : {}),
+      ...(c.becomes !== undefined ? { becomes: c.becomes } : {}),
       ...(c.recipe !== undefined ? { recipe: c.recipe } : {}),
       ...(c.stats ? { stats: c.stats } : {}),
       ...change(r.stats, 1),

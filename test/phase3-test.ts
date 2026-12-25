@@ -165,6 +165,13 @@ async function main(): Promise<void> {
     const same = JSON.parse(extractText(await call(client, 'compare_items', { slot: 'Ring 1', items: [plain, plain] })));
     assert(same.candidates[0].error === null && Object.keys(same.candidates[0].diff).length === 0, `rolled lines vs PoB: ${JSON.stringify(same.candidates[0].diff)}`);
     await call(client, 'undo_last_change');
+    // A line switched off in Path of Building, which it does not count, is marked; the others have no such field.
+    await call(client, 'swap_item', { slot: 'Ring 1', itemText: ['Rarity: RARE', 'Muted Loop', 'Ruby Ring', 'Implicits: 0', '{disabled}+11 to Dexterity', '+12 to Strength'].join('\n') });
+    const muted = JSON.parse(extractText(await call(client, 'list_equipped_items'))).items.find((i: { slot: string }) => i.slot === 'Ring 1');
+    for (const item of [muted, JSON.parse(extractText(await call(client, 'get_item_in_slot', { slot: 'Ring 1' }))).item]) {
+      assert(JSON.stringify(item.explicits) === JSON.stringify([{ line: '+11 to Dexterity', disabled: true }, { line: '+12 to Strength' }]), `switched off line: ${JSON.stringify(item.explicits)}`);
+    }
+    await call(client, 'undo_last_change');
     log('PASS: rolled lines');
 
     log('Test 2c: a unique lists the lines of its selected variants only');

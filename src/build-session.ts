@@ -10,7 +10,7 @@ import {
   HIT_CHECK_STATS, POE2_DIAGNOSTIC_EXTRA_STATS, hitChecksThatMatter, type HitInflictedDPS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
   runPoE2CampaignDiagnostics, runPoE2WeaponDiagnostics,
 } from './poe2-diagnostics.js';
-import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
+import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, stillCount, type ScenarioPreset } from './poe2-presets.js';
 import {
   checkVariant,
   committedFingerprint,
@@ -3604,7 +3604,7 @@ export class BuildSession {
 
 const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
   mapping: {
-    description: 'Standard map-clear: full buffs, all charges, onslaught, flasks active.',
+    description: 'Map clear: no boss; ticks power, frenzy and endurance charges, Onslaught and Fortification.',
     options: {
       enemyIsBoss: 'None',
       usePowerCharges: true,
@@ -3615,7 +3615,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   map_boss: {
-    description: 'Map boss tier: charges and onslaught up, flasks active, hit damage tracked.',
+    description: 'Map boss: a standard boss; ticks power, frenzy and endurance charges, Onslaught and Fortification.',
     options: {
       enemyIsBoss: 'Boss',
       usePowerCharges: true,
@@ -3626,7 +3626,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   pinnacle_boss: {
-    description: 'Pinnacle / Sirus / Maven boss: limited flask uptime, frenzy harder to sustain.',
+    description: 'Guardian or pinnacle boss: ticks power and endurance charges and Fortification; unticks frenzy charges and Onslaught.',
     options: {
       enemyIsBoss: 'Pinnacle',
       usePowerCharges: true,
@@ -3637,7 +3637,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   uber_boss: {
-    description: 'Uber pinnacle boss: maximum incoming damage, no flask uptime, no onslaught.',
+    description: `Uber pinnacle boss: ticks power and endurance charges and Fortification; unticks frenzy charges and Onslaught. ${stillCount('Flasks', '"using a flask"')}`,
     options: {
       enemyIsBoss: 'Uber',
       usePowerCharges: true,
@@ -3648,7 +3648,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   no_buffs: {
-    description: "Worst-case buffs: no charges, no onslaught, no fortification. The enemy stays as the build has it.",
+    description: `Unticks power, frenzy and endurance charges, Onslaught and Fortification. The enemy stays as the build has it. ${stillCount('Flasks', '"using a flask"')}`,
     options: {
       usePowerCharges: false,
       useFrenzyCharges: false,
@@ -3658,7 +3658,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   delirium: {
-    description: 'Delirium / breach: dense trash, full charges and buffs.',
+    description: 'The same options as mapping (nothing of Delirium itself): no boss; ticks power, frenzy and endurance charges, Onslaught and Fortification.',
     options: {
       enemyIsBoss: 'None',
       usePowerCharges: true,
@@ -3795,6 +3795,8 @@ export interface ItemModLine {
   fractured: boolean;
   enchant: boolean;
   implicit: boolean;
+  /** Switched off in Path of Building, which does not count the line. */
+  disabled?: true;
 }
 
 export interface WeaponSetStatus {

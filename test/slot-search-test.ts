@@ -5,7 +5,7 @@
 //      that empties the off-hand, a skill-granting unique, flasks on and off, an allocated tree jewel socket),
 //      left out by level with names, every default variant a current one.
 //   3. Anoints: rows equal compare_items and swap_item, only the anoint line changes, the present anoint's worth,
-//      an item with several anoints, allocated notables left out.
+//      an item with several anoints, allocated notables left out; the stats and name of a notable a timeless jewel changed.
 //   4. Refusals before any work.
 //   After every search the export, undo depth, crash journal and probe fingerprint are unchanged.
 import { readFileSync } from 'node:fs';
@@ -387,6 +387,44 @@ async function testAnoints(): Promise<void> {
   log('PASS');
 }
 
+const timeless = (name: string, line: string, by: string): string =>
+  ['Rarity: UNIQUE', name, 'Timeless Jewel', 'Radius: Large', 'Implicits: 0', line, `Passives in radius are Conquered by the ${by}`, 'Historic'].join('\n');
+const GLORIOUS_VANITY = timeless('Glorious Vanity', 'Bathed in the blood of 1000 sacrificed in the name of Doryani', 'Vaal');
+const LETHAL_PRIDE = timeless('Lethal Pride', 'Commanded leadership over 12000 warriors under Kaom', 'Karui');
+
+async function testConquered(): Promise<void> {
+  log('Test 3b: anoints a timeless jewel changed');
+  const NAME = 'Shamanistic Fury';
+  type Listed = { name: string; stats: string; same?: string; becomes?: string };
+  const listed = async (): Promise<Listed[]> => (await bridge.send<{ candidates: Listed[] }>({ cmd: 'slotCandidates', slot: 'Amulet', kind: 'anoint' })).candidates;
+  const opts: SlotSearchOptions = { slot: 'Amulet', kind: 'anoint', query: NAME, includeText: 1 };
+  const own = (await search(opts)).results[0];
+  assert(own.name === NAME && /Totem/.test(own.stats!) && !('becomes' in own), `without the jewel: ${JSON.stringify(own)}`);
+  const before = await listed();
+  await session.swapItemWithDiff('Jewel 36634', GLORIOUS_VANITY);
+  const found = await search(opts);
+  const row = found.results[0];
+  // Named as the anoint gives it, with what it has become; the stats are the measured ones.
+  assert(row.name === NAME && row.becomes && row.becomes !== NAME && !/Totem/.test(row.stats!) && row.deltas.EnergyShield > 0 && /Energy Shield/.test(row.stats!), `conquered: ${JSON.stringify(row)}`);
+  assert(row.itemText!.includes(`Allocates ${NAME}`), `the anoint's own name in the text:\n${row.itemText}`);
+  await rowsMatch('conquered anoint', opts, found, 1);
+  // The query reads what the passive does now, not what it did.
+  const byStats = async (query: string): Promise<boolean> => (await search({ ...opts, query, limit: 50 })).results.some((r) => r.name === NAME);
+  assert((await byStats(row.stats!.split(' / ')[0])) && (await byStats(row.becomes)) && !(await byStats(own.stats!.split(' / ')[0])), 'query searches the conquered stats');
+  // Every other notable reads as before.
+  const after = new Map((await listed()).map((c) => [c.name, c]));
+  const changed = before.filter((c) => after.has(c.name) && (after.get(c.name)!.stats !== c.stats || after.get(c.name)!.becomes !== undefined));
+  assert(changed.length > 0 && changed.length < 40 && changed.every((c) => after.get(c.name)!.same === undefined), `only conquered notables change: ${changed.length}`);
+  await session.undoLastChange();
+  // A jewel that adds a stat to the notable: the name stays, the added stat follows the notable's own.
+  await session.swapItemWithDiff('Jewel 36634', LETHAL_PRIDE);
+  const added = (await search(opts)).results[0];
+  assert(added.name === NAME && !('becomes' in added) && added.stats!.startsWith(`${own.stats} / `) && !/\/\s*\//.test(added.stats!), `added to: ${JSON.stringify(added)}`);
+  await session.undoLastChange();
+  assert(JSON.stringify(await listed()) === JSON.stringify(before), 'as before without the jewel');
+  log('PASS');
+}
+
 async function testRefusals(): Promise<void> {
   log('Test 4: refusals');
   const before = await state();
@@ -419,6 +457,7 @@ async function main(): Promise<void> {
     await session.loadBuild(readFileSync(fixturePath, 'utf8'));
     await testUniques();
     await testAnoints();
+    await testConquered();
     await testRefusals();
   } finally {
     await bridge.shutdown();
