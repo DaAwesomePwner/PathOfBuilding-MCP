@@ -23,7 +23,7 @@ export function registerTradeTools(tools: ToolRegistrar): void {
       description:
         "Make a pathofexile.com trade link for a slot, sorted by how much each listing's mods are worth to this build (Path of Building measures every mod on the build). " +
         'No site is contacted: give the URL to the user. The build is not changed. ' +
-        'The reply lists the weights; adjust them with weightAdjustments, requiredMods or minWeightedSum and call again. The weighted sum only orders listings: check a found item with compare_items. ' +
+        'The reply lists the weights; adjust them with weightAdjustments, requiredMods or minWeightedSum and call again. The weighted sum is an estimate: check a found item with compare_items. ' +
         'An inactive flask slot is weighed as if active. Grafts, tinctures and PoE2 charms are searched by the base type of the item in the slot, so the slot must hold one. ' +
         'Wickerman slots (Head, Body, Arm, Leg) give no link: `candidates` ranks the Viscera parts on the build. ' +
         'PoE2: flask and charm searches usually need weightAdjustments, as Path of Building weighs few of their mods; belt searches do not weigh charm slots.',
@@ -53,8 +53,8 @@ export function registerTradeTools(tools: ToolRegistrar): void {
         query: z.string().trim().min(1).max(100).describe('Text in the mod, e.g. "fire resistance".'),
         limit: z.number().int().min(1).max(100).optional().describe('Default 25.'),
         jewelType: z.enum(JEWEL_TYPES).optional().describe('Jewel sockets: as in generate_trade_search.'),
-        flaskType: z.enum(FLASK_TYPES).optional().describe('[PoE1 only] Only needed to list tincture mods ("tincture"); all other kinds list the same flask mods.'),
-        unique: z.enum(UNIQUES).optional().describe("List the mods this unique can have, instead of a slot's."),
+        flaskType: z.enum(FLASK_TYPES).optional().describe('[PoE1 only] Flask slots: "tincture" lists tincture mods (the default when one is equipped), every other kind the same flask mods.'),
+        unique: z.enum(UNIQUES).optional().describe("List the mods this unique can have, instead of a slot's (which game has which: see generate_trade_search)."),
       },
     },
     async ({ slot, query, limit, jewelType, flaskType, unique }, session, { game }) => {

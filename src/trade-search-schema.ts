@@ -92,6 +92,9 @@ export const POE2_CURRENCIES: readonly string[] = ['exalted-equivalent', 'exalte
 const CURRENCIES = ['chaos-equivalent', 'chaos', 'divine', 'alch', 'alt', 'chrome', 'exalted', 'blessed', 'chisel',
   'gcp', 'jewellers', 'scour', 'regret', 'fusing', 'chance', 'regal', 'vaal', 'exalted-equivalent', 'aug', 'transmute', 'annul',
   'mirror'] as const;
+const onlyIn = (own: readonly string[], other: readonly string[]): string => own.filter((c) => !other.includes(c)).join(', ');
+const MAX_PRICE_TEXT = 'Default currency: PoE1 "chaos-equivalent", PoE2 "exalted-equivalent". ' +
+  `PoE1 only: ${onlyIn(POE1_CURRENCIES, POE2_CURRENCIES)}. PoE2 only: ${onlyIn(POE2_CURRENCIES, POE1_CURRENCIES)}.`;
 export const ELDRITCH_SLOTS = new Set(['Body Armour', 'Helmet', 'Gloves', 'Boots']);
 export const JEWEL_TYPES = ['base', 'abyss', 'radius', 'any'] as const;
 export const POE1_JEWEL_TYPES: readonly string[] = ['base', 'abyss', 'any'];
@@ -117,7 +120,7 @@ export const JEWEL_SLOT_RE = /^Jewel \d+$|Abyssal Socket \d+$/;
 /** Up to two `|` suffixes: option stats (one) and Pearl of Tsoatha's support filters (`explicit.stat_4089743927|<slot>|<support>`). */
 export const TRADE_ID_RE = /^[a-z]+\.[a-z0-9_]+(?:\|[a-z0-9_]+){0,2}$/;
 
-const JEWEL_TYPE_TEXT = 'Tree jewel sockets: which jewels to search (cluster jewels cannot be searched). PoE1: "base", "abyss" or "any"; PoE2: "base", "radius" or "any". ' +
+const JEWEL_TYPE_TEXT = 'Tree jewel sockets: which jewels to search (cluster jewels cannot be searched, except by `unique` Megalomaniac on PoE1). PoE1: "base", "abyss" or "any"; PoE2: "base", "radius" or "any". ' +
   'Default: the kind socketed there, else "base". Abyssal sockets take only "abyss", PoE2 gear jewel sockets only "base".';
 
 const tradeId = z.string().max(80).describe('From search_trade_mods, e.g. "explicit.stat_3299347043".');
@@ -161,9 +164,9 @@ export const tradeSearchSchema = {
   includeTalisman: z.boolean().optional().describe('[PoE1 only] Amulets: weigh talisman implicits (default false).'),
   includeMirrored: z.boolean().optional().describe('Default true; PoE1 `unique` searches always leave mirrored items out.'),
   includeRunes: z.boolean().optional().describe('[PoE2 only] Weapons, helmet, body armour, gloves, boots: also weigh rune and soul core mods (default false).'),
-  influences: z.array(z.enum(INFLUENCES)).max(2).optional().describe('[PoE1 only] Influences the item must have (required, not weighed).'),
+  influences: z.array(z.enum(INFLUENCES)).max(2).optional().describe('[PoE1 only] Influences the item must have (required; Path of Building 2.68 and newer do not weigh them).'),
   maxPrice: z.object({ amount: z.number().int().positive().max(1_000_000), currency: z.enum(CURRENCIES).optional() }).optional()
-    .describe('Default currency "chaos-equivalent"; PoE2 "exalted-equivalent".'),
+    .describe(MAX_PRICE_TEXT),
   maxLevel: z.number().int().min(1).max(100).optional().describe('Highest level requirement.'),
   sockets: z.number().int().min(1).max(6).optional().describe('PoE1: exact number of empty sockets. PoE2: minimum number of rune sockets.'),
   links: z.number().int().min(1).max(6).optional().describe('[PoE1 only] Exact number of links (armour and weapons).'),
@@ -174,5 +177,5 @@ export const tradeSearchSchema = {
     .describe('Every listed mod must be on the item, at `min` or more when given.'),
   weightAdjustments: z.array(z.object({ tradeId, weight: z.number().min(-1000).max(1000) })).max(MAX_FILTERS).optional()
     .describe('Change the measured weights: set one, add a mod, or drop it (weight 0). Use it for example for resistances, which weigh 0 while yours are capped. PoE1: single resistances and attributes count through their pseudo total; combined ones cannot be weighed.'),
-  minWeightedSum: z.number().optional().describe("Default: half the current item's weighted sum."),
+  minWeightedSum: z.number().optional().describe("Default: half the current item's weighted sum, 0 without one."),
 };

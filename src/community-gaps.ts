@@ -410,9 +410,9 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
     {
       description:
         'What the builds of a saved sample (add_sample_builds) have that the loaded build lacks: gear, gems, passive tree and settings, each measured on the loaded build and ranked by its gain (tree rows per passive point). The build is not changed. ' +
-        '`share` is the part of the sample that has it; go by `delta`, as popular does not mean better for this build. Rows with `measured: false` were not tried (`note` says why), which is not a gain of 0. ' +
+        '`share` is the part of the sample that has it; go by `delta`, as popular does not mean better for this build. Rows with `measured: false` have no result (`note` says why), which is not a gain of 0. ' +
         '`assumption: true` marks settings about the fight, not about the character. A weapon can include the off-hand it came with (`best.offHand`). ' +
-        'To keep a row pass `apply` to apply_changes; for gear get the text with list_samples and `best.from`. The sample must be of the same game as the build.',
+        'To keep a row pass its `apply`, if it has one, to apply_changes; for gear get the text with list_samples and `best.from`. The sample must be of the same game as the build.',
       inputSchema: {
         sample: z.string().min(1).max(80).describe('Name from list_samples.'),
         categories: z.array(z.enum(['gear', 'gems', 'tree', 'settings'])).min(1).max(4).optional().describe('Default: all.'),

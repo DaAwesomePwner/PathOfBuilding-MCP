@@ -173,7 +173,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     {
       description:
         'Add a skill with its supports as a new socket group, and return its index and the stat change. Changes the build; undo_last_change reverts it. ' +
-        'DPS stays that of the main skill unless `setAsMain`. Change its gems later with apply_changes. PoE2: pass on `warnings`.',
+        'DPS stays that of the main skill unless `setAsMain` (in a build without skills the first group is the main one). Change its gems later with apply_changes. PoE2: pass on `warnings`.',
       inputSchema: {
         gems: z
           .array(
@@ -294,7 +294,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_ascendancy',
     {
       description:
-        "Change the ascendancy, bloodline or class, and return the passives lost, the points and the stat change. The old ascendancy's passives are removed. Changes the build; undo_last_change reverts it.",
+        "Change the ascendancy, bloodline or class, and return the passives lost, the points and the stat change. A new ascendancy or bloodline removes the passives of the old one. Changes the build; undo_last_change reverts it.",
       inputSchema: {
         ascendancy: z.string().min(1).max(60).optional().describe('E.g. "Elementalist", or "None".'),
         secondaryAscendancy: z.string().min(1).max(60).optional().describe('[PoE1 only] Bloodline, e.g. "Aul Bloodline", or "None".'),

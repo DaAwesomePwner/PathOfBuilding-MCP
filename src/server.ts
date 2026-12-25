@@ -426,7 +426,7 @@ tools.engine<{ slot: string; itemText: string }>(
       itemText: z
         .string()
         .min(1)
-        .describe('Full item text in Path of Building format, with its "Rarity:" line, name, base and mods.'),
+        .describe('Full item text in Path of Building format, with its "Rarity:" line, name, base and mods. Viscera text copied from the game needs no "Rarity:" line.'),
     },
   },
   async ({ slot, itemText }, session) => {
@@ -469,7 +469,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
       activate: z
         .boolean()
         .optional()
-        .describe('Needed for a flask or charm slot that is off: compare as if it were on.'),
+        .describe('Needed for a flask or charm slot that is off: compare as if it were on (set_flask_active turns it on).'),
     },
   },
   async ({ slot, items, activate }, session) => {
@@ -579,7 +579,7 @@ tools.engine<{
   'simulate_passive_change',
   {
     description:
-      'Stat change of allocating and deallocating passive nodes, all as one change. The build is not changed. Keep it with allocate_nodes or deallocate_nodes. To compare several alternatives use evaluate_changes; to search for nodes use find_best_next_nodes.',
+      'Stat change of allocating and deallocating passive nodes, all as one change. The build is not changed. To keep it pass the same arguments as `variant` to apply_changes. To compare several alternatives use evaluate_changes; to search for nodes use find_best_next_nodes.',
     inputSchema: {
       allocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
@@ -717,7 +717,7 @@ tools.engine<{
   'find_best_next_nodes',
   {
     description:
-      'Rank unallocated passive nodes by what one stat gains from each, path included. The build is not changed. Keep one with allocate_nodes. To spend several points use plan_passive_points: gains of separate nodes do not add up. ' +
+      'Rank unallocated passive nodes by what one stat gains from each, path included. The build is not changed. Keep one with allocate_nodes (PoE2: with the same `weaponSet`, and the `attribute` of the row for that node in `attributes`). To spend several points use plan_passive_points: gains of separate nodes do not add up. ' +
       '`tradeoffs` are losses in other stats. Ascendancy nodes and masteries are left out, and nodes in `skipped` were not measured.',
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Default 10.'),
@@ -851,7 +851,7 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
   {
     description:
       'List the socket groups with their slot, gems, levels and quality, and which one is the main skill. Other tools take the group index and gem `index` given here (both 1-based). ' +
-      'PoE2: a group with `source` is granted by an item or passive and its gems cannot be changed; a support marked `superseded` does nothing, as a later one of its family replaces it. Pass on `warnings`.',
+      'PoE2: a group with `source` is granted (by an item or passive, or the Default Attack) and its gems cannot be changed; a support marked `superseded` does nothing, as a later one of its family replaces it. Pass on `warnings`.',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives every gem field.'),
     },
@@ -1015,7 +1015,7 @@ tools.engine<{ detail?: 'raw' | 'full' | 'campaign' }>(
   {
     description:
       'Config of the build. `detail: "raw"` gives only the current values, the default also every option with type and valid choices. ' +
-      'PoE2 `detail: "campaign"`: quest rewards and resistance penalty; turn a reward on with set_config (rows with `key`) or allocate_nodes (rows with `node`).',
+      'PoE2 `detail: "campaign"`: quest rewards and resistance penalty; turn a reward on with set_config (rows with `key`) or allocate_nodes (rows with `node`; a choice needs its option in `attributes`).',
     inputSchema: {
       detail: z.enum(['raw', 'full', 'campaign']).optional().describe('Default "full"; "campaign" is PoE2 only.'),
     },
@@ -1038,7 +1038,7 @@ tools.engine<{ options?: Record<string, boolean | number | string>; enableFixedC
         .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
         .optional()
         .describe('Keys and values from get_config, e.g. {"enemyIsBoss":"Pinnacle","usePowerCharges":true}.'),
-      enableFixedCampaignRewards: z.boolean().optional().describe('[PoE2 only] Turn on every fixed campaign reward that is off. Rewards with a choice and the resistance penalty stay as they are.'),
+      enableFixedCampaignRewards: z.boolean().optional().describe('[PoE2 only] Turn on every fixed campaign reward that is off. Rewards with a choice and the resistance penalty stay as they are unless `options` sets them.'),
     },
   },
   async ({ options, enableFixedCampaignRewards }, session) => {
@@ -1122,8 +1122,8 @@ tools.engine<{ buffs: Record<string, boolean | number | string> }>(
   {
     description:
       'Stat change of turning buffs, charges or enemy conditions on or off. The build is not changed. Keep it with set_config (which takes config keys, not these names). ' +
-      'Names: powerCharges, frenzyCharges, enduranceCharges, onslaught, unholyMight, flasks (the "while using a flask" condition; for the flasks themselves see set_flask_active), PoE1 fortify. Config keys work too. ' +
-      'PoE2 also: charms, shocked, chilled, enemyShocked, enemyChilled, enemyFrozen, electrocuted, armourBreak, brokenArmour (amount), fireExposure, coldExposure, lightningExposure, enemyDazed, enemyHeavyStunned, enemyIntimidated, enemyCrushed, elusive, tailwind, rage, fullLife, enemyFullLife.',
+      'Names: powerCharges, frenzyCharges, enduranceCharges, onslaught, unholyMight, shocked, chilled (your own), flasks (the "while using a flask" condition; for the flasks themselves see set_flask_active), PoE1 fortify. Config keys work too. ' +
+      'PoE2 also: charms, enemyShocked, enemyChilled, enemyFrozen, electrocuted, armourBreak, brokenArmour (amount), fireExposure, coldExposure, lightningExposure, enemyDazed, enemyHeavyStunned, enemyIntimidated, enemyCrushed, elusive, tailwind, rage, fullLife, enemyFullLife.',
     inputSchema: {
       buffs: z
         .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
@@ -1165,7 +1165,7 @@ tools.engine<{ slot?: string; modSlots?: number }>(
     description:
       'Rank the item slots of the build by what a realistic better item would add in DPS and EHP, to decide what to upgrade first. The build is not changed. ' +
       '`gain` compares the present item with an estimated good rare on the same base (`benchmark`: its mods, what each is worth, warnings). It is an estimate, not an item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is already as good. ' +
-      '`priority: null` means not estimated, not unimportant (flasks, charms, limbs, grafts, Viscera, empty jewel sockets; `note` says why). `suggestedMods` weights are per 1 point of the mod, so a mod with a small weight but large rolls can be worth more.',
+      '`priority: null` means not ranked, not unimportant (flasks, charms, limbs, grafts, Viscera, empty jewel sockets; `note` says why). `suggestedMods` weights are per 1 point of the mod, so a mod with a small weight but large rolls can be worth more.',
     inputSchema: {
       slot: z.string().optional().describe('Only this slot, as list_valid_slots names it: also gives the item text of the benchmark, and estimates an empty jewel socket.'),
       modSlots: z.number().int().min(0).max(10).optional()

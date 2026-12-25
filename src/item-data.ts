@@ -40,7 +40,7 @@ const oneLine = (max: number) =>
 /** A mod id or mod text; " / " (or a newline) separates the lines of a multi-line mod. */
 const modSpec = z.string().trim().min(1).max(300);
 const rollSchema = z.enum(ROLLS).optional()
-  .describe('Where ranged values roll (default "max", a perfect item).');
+  .describe('Where ranged values roll (default "max", the highest number).');
 const influencesSchema = z.array(z.enum(INFLUENCES)).max(2).optional()
   .describe('[PoE1 only] Influences on the item; they unlock more mods.');
 const itemLevelSchema = z.number().int().min(1).max(100).optional().describe(`Default ${DEFAULT_ITEM_LEVEL}. Mods above it cannot roll.`);
@@ -122,7 +122,7 @@ export interface BuildItemArgs {
 export const buildItemSchema = {
   base: oneLine(100).describe('E.g. "Vaal Regalia".'),
   rarity: z.enum(['normal', 'magic', 'rare']).optional()
-    .describe('Default "rare" (3 prefixes, 3 suffixes; jewels 2 and 2). Flasks, tinctures and charms can only be "magic" (1 and 1).'),
+    .describe('Default: the highest the base can be, usually "rare" (3 prefixes, 3 suffixes; jewels 2 and 2). Flasks, tinctures and charms are at most "magic" (1 and 1), PoE2 limbs always "normal".'),
   name: oneLine(60).optional(),
   itemLevel: itemLevelSchema,
   quality: z.number().int().min(0).max(30).optional().describe('Default: as Path of Building makes new items (PoE1: 20 on weapons and armour).'),
@@ -249,7 +249,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     {
       description:
         "Item text to pass to swap_item, compare_items, evaluate_changes or apply_changes: of a `unique`, of a plain normal `base`, or of the build's item in `slot` with another `anoint`. The build is not changed. " +
-        'Ranged mods are at their maximum unless `roll` says otherwise, which is better than most real items.',
+        'Ranged mods of a unique are at their maximum unless `roll` says otherwise, usually better than a real item.',
       inputSchema: itemTextSchema,
     },
     (args, session) => getItemText(session, args),

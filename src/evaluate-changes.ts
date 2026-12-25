@@ -403,7 +403,7 @@ export const flasksSchema = z
     }),
   )
   .max(5)
-  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"); an item put in a slot that is off is refused. Not the `flasks` buff of toggle_buffs.');
+  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"); an item put in a slot left off is refused. Not the `flasks` buff of toggle_buffs.');
 
 export const weightsSchema = z
   .record(z.string().min(1), z.number().finite())
@@ -450,7 +450,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     'evaluate_changes',
     {
       description:
-        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (each any mix of tree, item, gem, config and main-skill changes), ranked by one stat or a weighted \`objective\`. The build is not changed; to keep a variant pass it to apply_changes. ` +
+        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of tree, item, gem, config and main-skill changes), ranked by one stat or a weighted \`objective\`. The build is not changed; to keep a variant pass it to apply_changes. ` +
         'To search for ideas use find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
         'Rows: `delta` is the change of each stat, `value` the ranked stat; a variant with `mainSkill` is still compared with the current main skill: read its `value`. A refused variant comes last with its `error`. `ignoredMods`: item lines that Path of Building does not count. ' +
         `Variants with several nodes, tree jewels or granted skills are slower (\`fallback\`): at most ${MAX_FALLBACK_VARIANTS} per call.`,
@@ -461,17 +461,17 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           .min(1)
           .max(MAX_EVALUATE_STATS)
           .optional()
-          .describe(`Stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}); unknown keys come back as null.`),
+          .describe(`Stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}); unknown keys give null.`),
         rankBy: z.string().min(1).optional().describe('Default CombinedDPS.'),
-        order: z.enum(['desc', 'asc']).optional().describe('Default "desc": largest gain first.'),
+        order: z.enum(['desc', 'asc']).optional().describe('Default "desc" (largest first).'),
         objective: z
           .object({
             weights: weightsSchema
-              .describe('E.g. {"CombinedDPS":1,"TotalEHP":0.5}; a negative weight penalises.'),
+              .describe('E.g. {"CombinedDPS":1,"TotalEHP":0.5}; negative penalises.'),
             mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): change / |current value|, so a stat near 0 dominates and one at 0 is ignored; "absolute": the plain change.'),
           })
           .optional()
-          .describe('Rank by a weighted sum of changes (`score`) instead of `rankBy`.'),
+          .describe('Weighted sum of changes (`score`) instead of `rankBy`.'),
         constraints: z
           .array(
             z.object({
@@ -484,7 +484,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           )
           .max(MAX_CONSTRAINTS)
           .optional()
-          .describe('Limits on the stat or its change (Delta). Rows that break one come after the others, with `violates`.'),
+          .describe('Limits on the stat or its change (Delta). Rows that break one come later, with `violates`.'),
         onlyPassing: z.boolean().optional().describe('Leave out rows that break a constraint.'),
       },
     },
