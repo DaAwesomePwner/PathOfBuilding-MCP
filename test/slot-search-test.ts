@@ -340,6 +340,17 @@ async function testAnoints(): Promise<void> {
   assert(off.notes?.some((n) => n.includes(`${two[1]} is switched off`)) && off.results.some((r) => r.name === two[1] && !offLine(r.itemText!)?.includes('{disabled}')), `switching it on is a row: ${JSON.stringify([off.notes, off.results.map((r) => r.name)])}`);
   await rowsMatch('switching an anoint on', offOpts, off, 1);
   await session.undoLastChange();
+  // So does the anoint of a variant that is not selected.
+  assert(!/^(Selected )?Variant: /m.test(mixes[1][1]), 'the fixture has no variants of its own');
+  await session.swapItemWithDiff('Amulet', mixes[1][1].replace(/^Implicits: /m, 'Variant: A\nVariant: B\nSelected Variant: 1\n$&').replace(/^Allocates /m, '{variant:2}Allocates '));
+  const unselected = (await getItemText(session, { slot: 'Amulet', position: 1, anoint: 'Heart of Ice' })) as { text: string };
+  assert(offLine(unselected.text)?.includes('{variant:2}') && !unselected.text.includes('{disabled}'), `the untouched anoint keeps its variant:\n${unselected.text}`);
+  const other = await search(offOpts);
+  const ofB = other.equipped!.anoint as typeof switchedOff;
+  assert(ofB.name === two[1] && ofB.inactive === true && ofB.worth.delta === 0 && Object.keys(ofB.worth.deltas).length === 0, `of another variant, worth nothing: ${JSON.stringify(ofB)}`);
+  assert(other.results.some((r) => r.name === two[1] && !offLine(r.itemText!)?.includes('{variant:2}')), 'an anoint that counts is a row');
+  await rowsMatch('an anoint in place of one of another variant', offOpts, other, 1);
+  await session.undoLastChange();
   const free = await (async () => { await session.swapItemWithDiff('Amulet', mixes[0][1]); return search({ ...opts, position: 4, limit: 1 }); })();
   assert(free.use.includes('position: 3') && free.equipped!.anoint === null, `the position that is filled is named: ${free.use}`);
   await session.undoLastChange();
