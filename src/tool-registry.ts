@@ -95,6 +95,8 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
   toggle_buffs: READ_ONLY,
   suggest_upgrades: READ_ONLY,
   stat_weights: READ_ONLY,
+  // Uniques and anoints for one slot, measured on the probe engine.
+  find_best_for_slot: READ_ONLY,
   // Reads another build (may fetch a pastebin / pobb.in link) in a short-lived second engine.
   compare_builds: { ...READ_ONLY, openWorldHint: true },
   // Community samples (saved in the config dir; read in a short-lived second engine, never the loaded build).
@@ -179,6 +181,7 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   toggle_buffs: 'both',
   suggest_upgrades: 'both',
   stat_weights: 'both',
+  find_best_for_slot: 'both',
   compare_builds: 'both',
   add_sample_builds: 'both',
   list_samples: 'both',
@@ -242,7 +245,7 @@ export const WORKS_WITHOUT_BUILD: ReadonlySet<string> = new Set([
   'compare_builds', // with `against`; without it the loaded build is one side (runEngine)
   'add_sample_builds',
   'search_items',
-  'get_item_text',
+  'get_item_text', // except `anoint`, which reads the loaded build's item (runEngine)
   'list_item_mods',
   'build_item',
   'lookup_gem',
@@ -435,7 +438,8 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
     const engine = engines.get(game);
     // Tools registered by tests under names of their own are not held to it.
     const comparesLoaded = name === 'compare_builds' && (args as { against?: unknown }).against === undefined;
-    const needsBuild = name in TOOL_GAMES && (!WORKS_WITHOUT_BUILD.has(name) || comparesLoaded);
+    const readsLoadedItem = name === 'get_item_text' && (args as { anoint?: unknown }).anoint !== undefined;
+    const needsBuild = name in TOOL_GAMES && (!WORKS_WITHOUT_BUILD.has(name) || comparesLoaded || readsLoadedItem);
     const result = await engine.run(async (session) => {
       const run = () => handler(args, session, { game, engine });
       if (!needsBuild) return run();

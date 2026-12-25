@@ -52,6 +52,17 @@ return function(ctx)
 
 	function itemData.influenceInfo() return { } end
 
+	-- Anoints (ItemsTab:anointItem marks the line `enchant`; its enchant lines
+	-- also hold corruption enchantments, which an anoint leaves alone).
+	itemData.ANOINT_FLAG = "enchant"
+	itemData.ENCHANTS_ARE_ANOINTS = false
+
+	-- As PoB's CopyAnointsAndAugments (its modifiableItem).
+	function itemData.anointLock(item)
+		return item.doubleCorrupted and "twice corrupted" or item.corrupted and "corrupted"
+			or item.sanctified and "sanctified" or item.mirrored and "mirrored" or nil
+	end
+
 	function itemData.influenceKeys(list)
 		if list and #list > 0 then
 			userError("influences are PoE1 only: Path of Exile 2 items have no influences; leave them out")

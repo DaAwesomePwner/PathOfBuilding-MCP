@@ -494,11 +494,12 @@ return function(ctx)
 	-- emulated: every slot whose item no longer fits is emptied (an off-hand
 	-- after a new main hand) and abyssal sockets beyond their parent item's
 	-- socket count are emptied. Returns the undo function, which puts every
-	-- slot, set entry and the item list back.
+	-- slot, set entry and the item list back, and what was emptied that way
+	-- ("<slot> (<item>)", nil when nothing was).
 	local function applyItems(parsed)
 		local tab = build.itemsTab
 		local itemSet = tab.activeItemSet
-		local changes, added = { }, { }
+		local changes, added, emptied = { }, { }, nil
 		local function select(slot, id)
 			local entry = itemSet[slot.slotName]
 			changes[#changes + 1] = { slot = slot, slotId = slot.selItemId, entry = entry, entryId = entry and entry.selItemId }
@@ -519,7 +520,11 @@ return function(ctx)
 				local id = slot.selItemId or 0
 				if not slot.nodeId and id ~= 0 then
 					local item = tab.items[id]
-					if not item or not tab:IsItemValidForSlot(item, slot.slotName) then select(slot, 0) end
+					if not item or not tab:IsItemValidForSlot(item, slot.slotName) then
+						emptied = emptied or { }
+						emptied[#emptied + 1] = slot.slotName .. " (" .. tostring(item and (item.title or item.name)) .. ")"
+						select(slot, 0)
+					end
 				end
 			end
 			for _, slot in ipairs(tab.orderedSlots) do
@@ -527,7 +532,12 @@ return function(ctx)
 					local item = tab.items[slot.selItemId or 0]
 					local count = item and item.abyssalSocketCount or 0
 					for i, socket in ipairs(slot.abyssalSocketList) do
-						if i > count and (socket.selItemId or 0) ~= 0 then select(socket, 0) end
+						if i > count and (socket.selItemId or 0) ~= 0 then
+							local jewel = tab.items[socket.selItemId]
+							emptied = emptied or { }
+							emptied[#emptied + 1] = socket.slotName .. " (" .. tostring(jewel and (jewel.title or jewel.name)) .. ")"
+							select(socket, 0)
+						end
 					end
 				end
 			end
@@ -553,7 +563,7 @@ return function(ctx)
 			undo()
 			error(err, 0)
 		end
-		return undo
+		return undo, emptied
 	end
 
 	-- ------------------------------------------------------------------
@@ -1050,6 +1060,9 @@ return function(ctx)
 		for _, setId in ipairs(skillsTab.skillSetOrderList or { }) do
 			local set = skillsTab.skillSets[setId]
 			add("skillSet", setId, set and set.title, set and #set.socketGroupList)
+			-- PoB-PoE2 0.28: the remembered groups of granted skills that went.
+			local removed = set and ctx.gameCompat.removedGroupsText(set)
+			if removed then add("removedGroups", setId, removed) end
 			if set and set.socketGroupList ~= skillsTab.socketGroupList then
 				for gi, group in ipairs(set.socketGroupList) do
 					groupWeaponSets(setId, gi, group)
@@ -1339,11 +1352,12 @@ return function(ctx)
 				undos[#undos + 1] = undo
 				levelChanged = lc
 			end
-			if #checked.items > 0 then undos[#undos + 1] = applyItems(checked.items) end
+			local emptied = nil
+			if #checked.items > 0 then undos[#undos + 1], emptied = applyItems(checked.items) end
 			if #checked.flasks > 0 then undos[#undos + 1] = applyFlasks(checked.flasks) end
 			if checked.mainSkill then undos[#undos + 1] = applyMainSkill(checked.mainSkill) end
 			local override = { }
-			local result = { levelChanged = levelChanged }
+			local result = { levelChanged = levelChanged, emptied = emptied }
 			if checked.swap then
 				override.addNodes = { [checked.swap.add] = true }
 				override.removeNodes = { [checked.swap.remove] = true }
@@ -1735,6 +1749,13 @@ return function(ctx)
 			local _, lc = applyGems(checked.gems)
 			levelChanged = lc
 		end
+		-- What the items empty as a side effect (see applyItems).
+		local tab, own, held = build.itemsTab, { }, { }
+		for _, p in ipairs(checked.items) do own[p.slot] = true end
+		for _, slot in ipairs(#checked.items > 0 and tab.orderedSlots or { }) do
+			local item = not slot.nodeId and not own[slot] and tab.items[slot.selItemId or 0]
+			if item then held[#held + 1] = { slot = slot, name = tostring(item.title or item.name) } end
+		end
 		commitItems(checked.items)
 		commitFlasks(checked.flasks)
 		local function ids(list)
@@ -1762,6 +1783,12 @@ return function(ctx)
 			if node and not build.spec.allocNodes[id] then removed[node] = true end
 		end
 		local result = { stats = readStats(output, keys, cmd.useFullDPS == false), fallback = true, levelChanged = levelChanged }
+		for _, h in ipairs(held) do
+			if (h.slot.selItemId or 0) == 0 then
+				result.emptied = result.emptied or { }
+				result.emptied[#result.emptied + 1] = h.slot.slotName .. " (" .. h.name .. ")"
+			end
+		end
 		if next(added) then result.nodesAdded, result.pointsAdded = describeSet(added) end
 		if next(removed) then result.nodesRemoved, result.pointsRemoved = describeSet(removed) end
 		return result

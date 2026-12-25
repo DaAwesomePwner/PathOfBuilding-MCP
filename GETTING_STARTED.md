@@ -9,7 +9,7 @@ A long-lived process that lets Claude (or any MCP-compatible client) read and mu
 ```
 ┌─────────────────┐   stdio (MCP)    ┌─────────────────┐   stdio (JSON-lines) ┌──────────────────┐
 │  Claude Desktop │ ◄──────────────► │  pob-mcp (Node) │ ◄──────────────────► │  bridge.lua      │
-│   (or any MCP   │   63 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
+│   (or any MCP   │   65 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
 │    client)      │                  │  BuildSession   │   per game           │   the real PoB   │
 └─────────────────┘                  └─────────────────┘                      │   engine; PoE2:  │
                                                                                │   + lua/poe2/)   │
@@ -25,7 +25,7 @@ Three layers, three responsibilities:
 | **Engine manager / registry** | `src/engine-manager.ts`, `src/engine-registry.ts` | One manager per game (`src/game.ts`: PoE1, PoE2). Each resolves its game's PoB/LuaJIT paths (env → saved config → auto-detect, see `src/paths.ts`), boots its engine (PoE1 in the background after connect, PoE2 on its first call), records the PoB version from `manifest.xml`, detects when PoB updates on disk, and handles `configure_pob_path` / `reload_engine`. The registry holds the **active game** that a call without `game` runs on. |
 | **PoE2 overlay** | `lua/poe2/*.lua`, `src/poe2-*.ts` | Loaded only on the PoE2 engine: weapon-set passives, attribute choices, charms, runes, PoE2 skills, item data and trade searches on Path of Building Community (PoE2), and the PoE2 presets, stat categories and diagnostics. |
 | **Probe engine** | `lua/probe.lua`, `src/probe.ts` | Evaluates what-if variants through PoB's own calculator (the one its tooltips use) without changing or recalculating the build; `src/tree-search.ts`, `src/link-search.ts` and `src/evaluate-changes.ts` build the node searches, the link search and `evaluate_changes` on it. |
-| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 63 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
+| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 65 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
 
 ### Key design choices
 
@@ -38,7 +38,7 @@ Three layers, three responsibilities:
 - **Three-strike crash circuit breaker.** If the LuaJIT process dies unexpectedly, hangs past its timeout or fails to start 3 times, the server refuses further restarts until you restart the whole MCP server, or update Path of Building and then call `reload_engine`. Prevents silent respawn loops eating your session. Before that, a crashed engine is restarted by the next tool call with your build as of the last committed change; that call tells you so (and that undo history was cleared) instead of running.
 - **Heuristic-based error classification.** User-input errors (bad slot name, unknown gem, etc.) are surfaced verbatim. Anything else becomes "Internal error: … try `reset_build`".
 
-## The 63 tools
+## The 65 tools
 
 Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[PoE2 only]`). The notes below describe Path of Exile 1; see [A Path of Exile 2 session](#a-path-of-exile-2-session) and the README's [Path of Exile 2](./README.md#path-of-exile-2) section for what differs.
 
@@ -55,17 +55,19 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 - `list_equipped_items` — every equipped item with rarity, base, mods (implicit/explicit/enchant lists, each line with its `crafted` / `fractured` flag when set), quality, item level, sockets. `includeItemText: true` adds each item's PoB text; `detail: "full"` returns every field.
 - `export_build` — `summary` (human-readable text), `xml` (raw PoB XML), or `code` (round-trippable base64 build code).
 
-### Item manipulation (6)
+### Item manipulation (7)
 - `list_valid_slots` — every slot with `occupied: true/false`; flask slots also carry `active` (PoB applies a flask or tincture only while its slot is active).
 - `get_item_in_slot` — full item text and metadata for one slot, or `{empty: true}`.
 - `swap_item` — equip an item from PoB-format text, **mutates** the build, returns before/after diff.
 - `unequip_item` — remove an item from a slot, **mutates**, returns diff.
+- `set_weapon_set` — `{ weaponSet }`: choose the weapon set the build uses. **Mutates** (undoable).
 - `compare_items` — test 2-5 candidate items in a slot non-destructively (tens of milliseconds). Returns ranked results plus `bestForDPS`/`bestForEHP`/`bestForLife`; a candidate that does not fit or parse gets its own `error`. An inactive flask slot is refused unless `activate: true` (the candidates are then evaluated with the slot turned on).
 - `set_flask_active` — `{ slot: "Flask 3", active: false }`: turn a flask slot on or off, as PoB's "Activate this flask" box does; returns the stat diff (`unchanged` when already so). **Mutates** (undoable). Not the `flasks` config alias, which only sets the "while using a flask" condition.
 
-### Item data (4)
+### Item data (5)
 - `search_items` — `{ query?, kind?: "unique" | "base" | "any", slot?, modQuery?, limit? }`: PoB's uniques and item bases by name, base or item type (case-insensitive, exact names first), optionally only those for a slot (`"Body Armour"`, `"Ring 1"`, `"Weapon 2"`) or with a mod text (`modQuery: "maximum power charges"`). Each result has its base, type, slot, level requirement, variant names (uniques) and first mod lines.
-- `get_item_text` — `{ unique, variant?, roll? }` or `{ base }`: the full PoB item text for a unique (variant by name or index; ranged mods at `roll` `"max"` (default), `"min"` or `"avg"`) or a plain normal base, with the rolled lines. Pass `text` to `swap_item`, `compare_items`, `evaluate_changes` or `apply_changes`.
+- `find_best_for_slot` — `{ slot, kind?: "unique" | "anoint", rankBy? | objective?, query?, roll? ("avg"), limit? (10), includeText?, includeHigherLevel?, position? }`: every unique for the slot, or every anoint for the item in it, measured on your build and ranked. `leftOut` counts what was not measured and why. Read-only.
+- `get_item_text` — `{ unique, variant?, roll? }`, `{ base }` or `{ slot, anoint, position? }` (your item with another anoint): the full PoB item text for a unique (variant by name or index; ranged mods at `roll` `"max"` (default), `"min"` or `"avg"`) or a plain normal base, with the rolled lines. Pass `text` to `swap_item`, `compare_items`, `evaluate_changes` or `apply_changes`.
 - `list_item_mods` — `{ base, affix?, query?, itemLevel? (86), influences?, includeCrafted?, limit? }`: the prefixes and suffixes that can roll on the base according to PoB's spawn weights: id, tier (1 = best), level, mod group, weight and text with ranges; `includeCrafted` adds crafting bench mods, named by their text (pass it to `build_item` `crafted`). Essences, eldritch implicits, fossils and veiled mods are not covered.
 - `build_item` — `{ base, rarity? ("rare"), name?, itemLevel?, quality?, mods: [ids or texts], crafted?, implicits?, influences?, corrupted?, roll? }`: builds the item with PoB's crafting code after checking each mod can roll on the base at that item level, the prefix / suffix limits (crafted mods count) and one mod per group. A mod can be its id (`"IncreasedLife7"`), its text (`"+(100-114) to maximum Life"`, at `roll`) or a rolled line (`"+110 to maximum Life"`, the tier and roll that give exactly that). For a cluster jewel, give its enchant as implicits (`["Adds 8 Passive Skills", "Added Small Passive Skills grant: 12% increased Fire Damage"]`) and its notables can be added. Read-only.
 
@@ -86,7 +88,7 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 
 ### Skill gems and links (10)
 - `list_skill_groups` — every socket group with active gems and supports (each with its 1-based `index`, name, level, quality), slot, isMainSkill flag; `detail: "full"` adds gem ids and colors.
-- `lookup_gem` — gem metadata by name (tags, isSupport, awakened flag).
+- `lookup_gem` — gem metadata by name (tags, isSupport, awakened flag), with PoB's `description` and `stats` lines.
 - `list_available_supports` — every support gem in the data tables, optionally filtered by active-skill tags.
 - `swap_gem` — replace a gem in a group and return the diff, without changing the build (milliseconds).
 - `compare_supports` — identifies the weakest support in a group, ranks 1-10 candidate replacements; a candidate PoB refuses gets its own `error`.
@@ -170,7 +172,7 @@ claude mcp add --scope user pob -- node "$HOME/pob-mcp-server/node_modules/pob-m
 
 `POB_PATH` (and `POB2_PATH` for Path of Exile 2) is optional. Paths resolve per game as **env var → saved config → auto-detect** (standard install folder, the installer's registry entry, common LuaJIT locations, `PATH`). If nothing is found the server still starts: just tell Claude where PoB is installed and it calls `configure_pob_path`, which saves the path to `%APPDATA%\pob-mcp-server\config.json` (macOS `~/Library/Application Support/pob-mcp-server/`, Linux `~/.config/pob-mcp-server/`).
 
-Quit Claude Desktop completely and start it again. You should see `pob` appear in the MCP tools indicator and 63 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
+Quit Claude Desktop completely and start it again. You should see `pob` appear in the MCP tools indicator and 65 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
 
 ### Environment variables
 
@@ -293,6 +295,15 @@ compare_items({ slot: "Body Armour", items: [<build_item text>, <get_item_text t
 ```
 
 A mod that cannot roll on the base (`LocalIncreasedPhysicalDamagePercent1` on body armour), a fourth prefix, two mods of one group or a tier above the item level is refused with the reason.
+
+To see which unique or anoint would help most, let the server try them all:
+
+```
+find_best_for_slot({ slot: "Amulet", kind: "anoint", limit: 5 })
+// -> { equipped: { name, base, anoint: { name: "Prodigal Perfection", recipe: "...", worth: { delta: 43254.99, pct: 4.44, ... } } },
+//      results: [{ name: "Divine Judgement", recipe: "Sepia Oil + Teal Oil + Black Oil", delta: 16863.14, pct: 1.73, ... }, ...], leftOut: [...], use: "..." }
+get_item_text({ slot: "Amulet", anoint: "Divine Judgement" })   // -> { text } for swap_item
+```
 
 To shop for an upgrade on the trade site:
 
@@ -453,4 +464,4 @@ Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 - **Tune performance**: set `POB_TIMING=1` and inspect the per-command histogram. `bridge.getStats` and `bridge.exportXML` dominate; everything else is sub-100ms typically.
 - **New PoB releases**: let Path of Building update itself, then call `reload_engine`. This repository holds no copy of PoB to merge. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
 
-That's the whole picture: 63 tools, three layers, deterministic state, and a real PoB engine behind every number.
+That's the whole picture: 65 tools, three layers, deterministic state, and a real PoB engine behind every number.

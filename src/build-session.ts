@@ -40,6 +40,7 @@ import {
 } from './tree-plan.js';
 import { topTradeMods, type ModLineCheck, type SuggestedMod } from './stat-weights.js';
 import type { ItemDataCommand } from './item-data.js';
+import { findBestForSlot, validateSlotSearch, type ProbeClass, type SlotSearchLimits, type SlotSearchOptions, type SlotSearchResult } from './slot-search.js';
 import type { TradeModsResult, TradeQueryRaw } from './trade-search.js';
 import { DEFAULT_STAT_WEIGHTS, WICKERMAN_SLOTS, type VisceraCandidate, type VisceraRanking } from './trade-search-schema.js';
 import { tradeQueryCommand } from './trade-search-command.js';
@@ -1071,35 +1072,50 @@ export class BuildSession {
    * Names resolve as in probeNamed. community_gap_report budgets its full
    * recalculations with it.
    */
-  async classifyProbe(variants: NamedProbeVariant[]): Promise<Array<{ fallback: boolean; error?: string; userError?: boolean }>> {
+  async classifyProbe(variants: NamedProbeVariant[]): Promise<ProbeClass[]> {
+    return this.withLock(() => this.classifyProbeUnlocked(variants));
+  }
+
+  private async classifyProbeUnlocked(variants: NamedProbeVariant[]): Promise<ProbeClass[]> {
+    const resolver = new NodeNameResolver((command) => this.bridge.send(command));
+    const out: ProbeClass[] = new Array(variants.length);
+    const toEngine: number[] = [];
+    const checked: ProbeVariant[] = new Array(variants.length);
+    for (let i = 0; i < variants.length; i++) {
+      try {
+        const v = await resolveNamedVariant(resolver, variants[i]);
+        checked[i] = await checkVariant({ validateConfig: (o) => this.validateConfigOptionsUnlocked(o) }, v);
+        toEngine.push(i);
+      } catch (error) {
+        if (!(error instanceof UserError)) throw error;
+        out[i] = { fallback: false, error: error.message, userError: true };
+      }
+    }
+    for (const chunk of variantChunks(toEngine, checked)) {
+      const res = await this.bridge.send<{ ok: true; results: Array<{ fallback?: boolean; error?: string; userError?: boolean }> }>({
+        cmd: 'probe',
+        classifyOnly: true,
+        stats: [],
+        variants: chunk.map((i) => checked[i]),
+      });
+      chunk.forEach((i, j) => {
+        const raw = res.results?.[j] ?? {};
+        out[i] = raw.error !== undefined ? { fallback: false, error: raw.error, userError: raw.userError === true } : { fallback: raw.fallback === true };
+      });
+    }
+    return out;
+  }
+
+  /**
+   * find_best_for_slot (src/slot-search.ts): the bridge lists the candidate
+   * item texts, the probe engine measures them, all under one lock so every
+   * row has the same baseline. Changes nothing and records nothing.
+   */
+  async findBestForSlot(opts: SlotSearchOptions, limits?: SlotSearchLimits): Promise<SlotSearchResult> {
+    validateSlotSearch(opts);
     return this.withLock(async () => {
-      const resolver = new NodeNameResolver((command) => this.bridge.send(command));
-      const out: Array<{ fallback: boolean; error?: string; userError?: boolean }> = new Array(variants.length);
-      const toEngine: number[] = [];
-      const checked: ProbeVariant[] = new Array(variants.length);
-      for (let i = 0; i < variants.length; i++) {
-        try {
-          const v = await resolveNamedVariant(resolver, variants[i]);
-          checked[i] = await checkVariant({ validateConfig: (o) => this.validateConfigOptionsUnlocked(o) }, v);
-          toEngine.push(i);
-        } catch (error) {
-          if (!(error instanceof UserError)) throw error;
-          out[i] = { fallback: false, error: error.message, userError: true };
-        }
-      }
-      for (const chunk of variantChunks(toEngine, checked)) {
-        const res = await this.bridge.send<{ ok: true; results: Array<{ fallback?: boolean; error?: string; userError?: boolean }> }>({
-          cmd: 'probe',
-          classifyOnly: true,
-          stats: [],
-          variants: chunk.map((i) => checked[i]),
-        });
-        chunk.forEach((i, j) => {
-          const raw = res.results?.[j] ?? {};
-          out[i] = raw.error !== undefined ? { fallback: false, error: raw.error, userError: raw.userError === true } : { fallback: raw.fallback === true };
-        });
-      }
-      return out;
+      await this.refuseUnreproducibleWhatIfsUnlocked('find_best_for_slot');
+      return findBestForSlot({ ...this.treeSearchDeps(), classify: (variants) => this.classifyProbeUnlocked(variants) }, opts, limits);
     });
   }
 

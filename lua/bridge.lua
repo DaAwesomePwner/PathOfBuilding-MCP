@@ -1145,6 +1145,7 @@ end
 -- charm slots beyond the third, Prospero's Coins). Like the tree-gated ones
 -- they are left out of listings and take no item while PoB hides them.
 slotChecks.conditional = { }
+slotChecks.VISCERA_SLOTS = { Head = true, Body = true, Arm = true, Leg = true }
 
 -- Whether PoB's calculations count an item in a slot hidden by `gate`.
 -- "detect" (Wickerman) is decided once from CalcSetup's source (read only):
@@ -4825,14 +4826,16 @@ function gameCompat.gemTablePool(tab)
 	-- restoreGemTables takes from the end of each list: live tables go in
 	-- first, retired ones (oldest first) after, so the newest retired table
 	-- of a content is taken first.
-	for _, set in pairs(tab.skillSets) do
-		for _, group in ipairs(set.socketGroupList) do
-			for _, gem in ipairs(group.gemList or { }) do
-				for _, field in ipairs(gameCompat.GEM_TABLE_FIELDS) do
-					if type(gem[field]) == "table" then offer(field, gem[field]) end
-				end
+	local function offerGroup(group)
+		for _, gem in ipairs(group.gemList or { }) do
+			for _, field in ipairs(gameCompat.GEM_TABLE_FIELDS) do
+				if type(gem[field]) == "table" then offer(field, gem[field]) end
 			end
 		end
+	end
+	for _, set in pairs(tab.skillSets) do
+		for _, group in ipairs(set.socketGroupList) do offerGroup(group) end
+		for _, group in pairs(set.removedSocketGroupList or { }) do offerGroup(group) end
 	end
 	local live = { }
 	for t in pairs(seen) do live[t] = true end
@@ -4879,6 +4882,40 @@ local function snapshotSocketGroup(group)
 	return { fields = plainFields(group), gems = gems }
 end
 
+-- PoB-PoE2 0.28 remembers the settings of a granted skill's group when its
+-- item or passive goes (`removedSocketGroupList`, by source, slot and skill),
+-- gives them back when it returns, and saves them. A what-if with a
+-- skill-granting item adds one, so they are part of the skills state. Sorted
+-- by key; nil when there are none (always on PoB 1).
+function gameCompat.snapshotRemovedGroups(set)
+	local keys = { }
+	for key in pairs(set.removedSocketGroupList or { }) do keys[#keys + 1] = key end
+	if #keys == 0 then return nil end
+	table.sort(keys)
+	local out = { }
+	for i, key in ipairs(keys) do out[i] = { key = key, group = snapshotSocketGroup(set.removedSocketGroupList[key]) } end
+	return out
+end
+
+-- Those groups as one text with sorted fields, for the probe's fingerprint.
+function gameCompat.removedGroupsText(set)
+	local removed = gameCompat.snapshotRemovedGroups(set)
+	if not removed then return nil end
+	local function text(fields)
+		local parts = { }
+		for i, pair in ipairs(fields) do parts[i] = tostring(pair[1]) .. "=" .. tostring(pair[2]) end
+		table.sort(parts)
+		return table.concat(parts, ",")
+	end
+	local out = { }
+	for i, entry in ipairs(removed) do
+		local parts = { entry.key, text(entry.group.fields) }
+		for _, gem in ipairs(entry.group.gems) do parts[#parts + 1] = text(gem) end
+		out[i] = table.concat(parts, "|")
+	end
+	return table.concat(out, "||")
+end
+
 local SKILLS_TAB_SETTINGS = {
 	"defaultGemLevel", "defaultGemQuality", "sortGemsByDPS", "sortGemsByDPSField",
 	"showSupportGemTypes", "showLegacyGems",
@@ -4906,7 +4943,7 @@ local function snapshotSkills()
 		local set = tab.skillSets[id]
 		local groups = { }
 		for j, group in ipairs(set.socketGroupList) do groups[j] = snapshotSocketGroup(group) end
-		sets[i] = { id = id, title = set.title, groups = groups }
+		sets[i] = { id = id, title = set.title, groups = groups, removed = gameCompat.snapshotRemovedGroups(set) }
 	end
 	local order = { }
 	for i, id in ipairs(tab.skillSetOrderList) do order[i] = id end
@@ -4945,11 +4982,17 @@ local function checkSkillsSnapshot(snap)
 			bad("skill set " .. i .. " is malformed")
 		end
 		ids[set.id] = true
-		for j, group in ipairs(set.groups) do
-			local where = "skill set " .. set.id .. " group " .. j
+		local function checkGroup(group, where)
 			if type(group) ~= "table" or type(group.gems) ~= "table" then bad(where .. " is malformed") end
 			checkFields(group.fields, where)
 			for k, gem in ipairs(group.gems) do checkFields(gem, where .. " gem " .. k) end
+		end
+		for j, group in ipairs(set.groups) do checkGroup(group, "skill set " .. set.id .. " group " .. j) end
+		if set.removed ~= nil and type(set.removed) ~= "table" then bad("skill set " .. i .. " is malformed") end
+		for j, entry in ipairs(set.removed or { }) do
+			local where = "skill set " .. set.id .. " removed group " .. j
+			if type(entry) ~= "table" or type(entry.key) ~= "string" then bad(where .. " is malformed") end
+			checkGroup(entry.group, where)
 		end
 	end
 	for _, id in ipairs(snap.order) do
@@ -5016,6 +5059,25 @@ local function restoreSkills(snap)
 	-- are dropped.
 	local keep = { }
 	local unlinked = { }
+	-- A group of the snapshot as a new table; its explosion source key per gem
+	-- goes to `relink(gem, j, key)`.
+	local function rebuildGroup(snapGroup, relink)
+		local group = fromFields(snapGroup.fields, { })
+		group.gemList = { }
+		for j, snapGem in ipairs(snapGroup.gems) do
+			local gem = fromFields(snapGem, { })
+			local key = gem[EXPLODE_SOURCE_KEY]
+			gem[EXPLODE_SOURCE_KEY] = nil
+			local tables = gem[gameCompat.GEM_TABLES_KEY]
+			if tables ~= nil then
+				gem[gameCompat.GEM_TABLES_KEY] = nil
+				gameCompat.restoreGemTables(gem, tables, tablePool)
+			end
+			if key ~= nil then relink(gem, j, key) end
+			group.gemList[j] = gem
+		end
+		return group
+	end
 	for _, snapSet in ipairs(snap.sets) do
 		keep[snapSet.id] = true
 		local set = tab.skillSets[snapSet.id] or tab:NewSkillSet(snapSet.id)
@@ -5023,27 +5085,23 @@ local function restoreSkills(snap)
 		local list = set.socketGroupList
 		for i = #list, 1, -1 do list[i] = nil end
 		for i, snapGroup in ipairs(snapSet.groups) do
-			local group = fromFields(snapGroup.fields, { })
-			group.gemList = { }
-			for j, snapGem in ipairs(snapGroup.gems) do
-				local gem = fromFields(snapGem, { })
-				local key = gem[EXPLODE_SOURCE_KEY]
-				gem[EXPLODE_SOURCE_KEY] = nil
-				local tables = gem[gameCompat.GEM_TABLES_KEY]
-				if tables ~= nil then
-					gem[gameCompat.GEM_TABLES_KEY] = nil
-					gameCompat.restoreGemTables(gem, tables, tablePool)
+			local group = rebuildGroup(snapGroup, function(gem, j, key)
+				gem.explodeSource = explodeSources[key]
+				if not gem.explodeSource and snapSet.id == snap.activeSkillSetId then
+					unlinked[#unlinked + 1] = "group " .. i .. " gem " .. j .. " (source " .. tostring(key) .. ")"
 				end
-				if key ~= nil then
-					gem.explodeSource = explodeSources[key]
-					if not gem.explodeSource and snapSet.id == snap.activeSkillSetId then
-						unlinked[#unlinked + 1] = "group " .. i .. " gem " .. j .. " (source " .. tostring(key) .. ")"
-					end
-				end
-				group.gemList[j] = gem
-			end
+			end)
 			list[i] = group
 			tab:ProcessSocketGroup(group)
+		end
+		-- Emptied in place: PoB's calculation reads this very table.
+		local removed = set.removedSocketGroupList
+		if type(removed) == "table" then
+			for key in pairs(removed) do removed[key] = nil end
+			for _, entry in ipairs(snapSet.removed or { }) do
+				removed[entry.key] = rebuildGroup(entry.group, function(gem, _, key) gem.explodeSource = explodeSources[key] end)
+				tab:ProcessSocketGroup(removed[entry.key])
+			end
 		end
 	end
 	for id in pairs(tab.skillSets) do
@@ -7903,20 +7961,28 @@ do
 		item.variant = hit
 	end
 
+	-- A copy of a unique of PoB's list at a variant (nil: PoB's default), its
+	-- ranged mods at `roll`.
+	function itemData.rolledUnique(entry, variant, roll)
+		local item = construct("Item", entry:BuildRaw())
+		itemData.selectVariant(item, variant)
+		for _, key in ipairs({ "implicitModLines", "explicitModLines" }) do itemData.setRoll(item[key], roll) end
+		item:BuildAndParseRaw()
+		return item
+	end
+
 	function itemData.textCommand(cmd)
+		if cmd.anoint ~= nil and cmd.anoint ~= dkjson.null then return itemData.anointTextCommand(cmd) end
 		local roll = itemData.roll(cmd.roll)
 		local item
 		if cmd.unique ~= nil and cmd.unique ~= dkjson.null then
-			local entry = itemData.findUnique(cmd.unique)
-			item = construct("Item", entry:BuildRaw())
-			itemData.selectVariant(item, cmd.variant)
-			for _, key in ipairs({ "implicitModLines", "explicitModLines" }) do itemData.setRoll(item[key], roll) end
+			item = itemData.rolledUnique(itemData.findUnique(cmd.unique), cmd.variant, roll)
 		else
 			local baseName, base = itemData.findBase(cmd.base)
 			item = itemData.newItem(baseName, base, "NORMAL")
 			itemData.setRoll(item.implicitModLines, roll)
+			item:BuildAndParseRaw()
 		end
-		item:BuildAndParseRaw()
 		local result = itemData.textResult(item)
 		result.roll = cmd.roll or "max"
 		return result
@@ -8480,6 +8546,366 @@ do
 		end
 		return result
 	end
+
+	-- ------------------------------------------------------------------
+	-- Candidates for one slot (find_best_for_slot, src/slot-search.ts):
+	-- every unique PoB offers for it, or every anoint of the item in it, as
+	-- item text for the probe engine. Nothing is changed or measured here;
+	-- what is left out is counted by reason with (bounded) names.
+	-- ------------------------------------------------------------------
+
+	itemData.LEFT_OUT_NAMES = 15
+
+	-- Collects what is left out: add(reason, name, most), then list(). `most`:
+	-- names kept for this reason (default LEFT_OUT_NAMES).
+	function itemData.leftOut()
+		local order, byReason = { }, { }
+		local out = { }
+		function out.add(reason, name, most)
+			local row = byReason[reason]
+			if not row then
+				row = { reason = reason, count = 0, names = { } }
+				byReason[reason] = row
+				order[#order + 1] = row
+			end
+			row.count = row.count + 1
+			if #row.names < (most or itemData.LEFT_OUT_NAMES) then row.names[#row.names + 1] = name end
+		end
+		function out.list() return order end
+		return out
+	end
+
+	-- The slot a search may measure items in; refused like compare_items
+	-- refuses it, and where PoB ignores an item in the slot (every candidate
+	-- would show no difference).
+	function itemData.searchSlot(slotName)
+		local slot = slotChecks.usableSlot(slotName, true)
+		local nodeId = slotChecks.unallocatedSocket(slot)
+		if nodeId then userError(slotChecks.unallocatedText(slotName, nodeId)) end
+		local set = slotChecks.inactiveWeaponSet(slot)
+		if set then userError(slotChecks.inactiveWeaponSetText(slotName, set) .. ". set_weapon_set switches weapon sets") end
+		local index, count, parent = slotChecks.abyssalSocket(slot)
+		if parent and index > count then
+			userError(string.format("The item in %s has %d %s socket(s), so there is no %s", parent.slotName, count,
+				slotChecks.socketWord(parent), slotName))
+		end
+		local owner = parent or slot
+		if owner.slotName == "Ring 3" and type(owner.shown) == "function" and not owner:shown() then
+			userError(slotName .. " needs an additional ring slot, which this build does not have: Path of Building ignores an item there")
+		end
+		return slot
+	end
+
+	-- The default variant of a unique by name, and how many variants of the
+	-- current game version it has (chosen mods, not versions): nil, nil for
+	-- one that has no choice.
+	function itemData.variantChoice(item)
+		if not item.variantList then return nil, nil end
+		if item.variantGroups and next(item.variantGroups) ~= nil then
+			local names, most = { }, 0
+			for groupId in pairsSortByKey(item.variantGroups) do
+				local options = item:GetVariantGroupOptions(groupId, false)
+				most = math.max(most, #options)
+				local selected = item.variantGroupSelections[groupId]
+				if selected and #options > 1 then names[#names + 1] = item.variantList[selected] end
+			end
+			if most <= 1 then return nil, nil end
+			return itemData.clip(table.concat(names, "; ")), most
+		end
+		local current = 0
+		for _, name in ipairs(item.variantList) do
+			if not name:lower():find("pre%s?%d") then current = current + 1 end
+		end
+		if current <= 1 then return nil, nil end
+		local names = { item.variantList[item.variant] }
+		for i = 1, 5 do
+			local suffix = i == 1 and "" or tostring(i)
+			if item["hasAltVariant" .. suffix] then names[#names + 1] = item.variantList[item["variantAlt" .. suffix]] end
+		end
+		return itemData.clip(table.concat(names, "; ")), current
+	end
+
+	function itemData.uniqueCandidates(cmd, slot, leftOut)
+		local tab = build.itemsTab
+		local gate = slotChecks.treeGated[slot.slotName]
+		if gate and slotChecks.VISCERA_SLOTS[slot.slotName] then
+			userError(slot.slotName .. " takes Viscera parts, which are not unique items: generate_trade_search ranks the parts that fit it")
+		end
+		local typed = (slot.nodeId or slot.parentSlot) and function(base) return base.type == "Jewel" end
+			or itemData.slotFilter(slot.slotName)
+		local roll = itemData.roll(cmd.roll)
+		local needle = itemData.lower(cmd.query)
+		local level = build.characterLevel
+		local out, offered = { }, 0
+		local equipped = tab.items[slot.selItemId or 0]
+		for _, entry in ipairs(itemData.uniques()) do
+			local fits = tab:IsItemValidForSlot(entry, slot.slotName)
+			if fits or typed(entry.base) then
+				offered = offered + 1
+				local wanted = needle == "" or itemData.rank(needle, entry.name, { entry.base.type, entry.base.subType })
+					or itemData.hasModText(entry, needle)
+				local levelReq = entry.requirements and tonumber(entry.requirements.level) or 0
+				if not wanted then
+					-- The caller's own filter: not reported.
+				elseif not fits then
+					leftOut.add("does not fit: " .. slotChecks.refusalReason(tab, entry, slot.slotName), entry.name, 3)
+				elseif levelReq > level and cmd.includeHigherLevel ~= true then
+					leftOut.add("needs a higher level than " .. level .. " (includeHigherLevel adds them)", entry.name)
+				else
+					local ok, item, text = pcall(function()
+						local built = itemData.rolledUnique(entry, nil, roll)
+						return built, itemData.textResult(built).text
+					end)
+					if ok then
+						local variant, variants = itemData.variantChoice(item)
+						local source = item.source or entry.source or ""
+						out[#out + 1] = {
+							name = entry.name, title = entry.title, base = entry.baseName, itemText = text,
+							alike = (equipped and entry.base.type == equipped.base.type) or nil,
+							levelReq = levelReq > level and levelReq or nil, variant = variant, variants = variants,
+							unobtainable = (source == "No longer obtainable" or entry.league == "Race Events") or nil,
+							req = { Str = item.requirements.strMod, Dex = item.requirements.dexMod, Int = item.requirements.intMod },
+						}
+					else
+						leftOut.add("Path of Building could not build the item", entry.name)
+					end
+				end
+			end
+		end
+		if offered == 0 then userError("Path of Building has no unique items for " .. slot.slotName) end
+		-- The title alone where it names one unique (get_item_text takes both).
+		local titles = { }
+		for _, entry in ipairs(itemData.uniques()) do titles[entry.title:lower()] = (titles[entry.title:lower()] or 0) + 1 end
+		for _, c in ipairs(out) do
+			if titles[c.title:lower()] == 1 then c.name = c.title end
+			c.title = nil
+		end
+		return { candidates = out }
+	end
+
+	-- Anoints. PoB 1 marks the enchant lines it adds `crafted`, PoB-PoE2
+	-- `enchant`; PoB-PoE2 also keeps corruption enchantments among the
+	-- enchant lines (lua/poe2/itemdata.lua sets both).
+	itemData.ANOINT_FLAG = "crafted"
+	itemData.ENCHANTS_ARE_ANOINTS = true
+
+	-- As each PoB's ItemsTab isAnointable (a local function there).
+	function itemData.anointable(item)
+		local base = item.base
+		return not base.cannotBeAnointed and base.subType ~= "Talisman" and (item.canBeAnointed or base.type == "Amulet") or false
+	end
+
+	-- The passive an enchant line of `item` allocates, else nil.
+	function itemData.anointOf(item, line)
+		if item.base.subType == "Blightcore" then return line:match("^1 [Aa]dded [Pp]assive [Ss]kill is (.+)$") end
+		return line:match("^Allocates (.+)$")
+	end
+
+	function itemData.recipeText(node)
+		local names = { }
+		for i, part in ipairs(node.recipe) do names[i] = (tostring(part):gsub("Oil$", " Oil")) end
+		return table.concat(names, " + ")
+	end
+
+	-- The anointable passives of the build's tree by lower-case name, as PoB's
+	-- anoint popup lists them (a node with a recipe), each with the node the
+	-- "Allocates <name>" line gives.
+	function itemData.anointNodes()
+		local tree = build.spec.tree
+		local byName = { }
+		for _, node in pairs(tree.nodes) do
+			if type(node.recipe) == "table" and #node.recipe >= 1 and node.dn then
+				local key = node.dn:lower()
+				local granted = tree.notableMap[key]
+				-- A shared name allocates the notable PoB's name lookup finds.
+				if not byName[key] or granted == node then byName[key] = { node = node, granted = granted } end
+			end
+		end
+		return byName
+	end
+
+	-- Whether `ml` is one of the unique's own mods, which no anoint replaces.
+	-- A unique PoB does not know is taken at its word.
+	function itemData.ownUniqueLine(item, ml)
+		if item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC" then return false end
+		local known = false
+		for _, unique in ipairs(itemData.uniques()) do
+			if unique.title == item.title and unique.baseName == item.baseName then
+				known = true
+				for _, list in ipairs({ unique.implicitModLines, unique.explicitModLines }) do
+					for _, own in ipairs(list) do
+						if own.line == ml.line then return true end
+					end
+				end
+			end
+		end
+		return not known
+	end
+
+	-- The item's anoints in order, each with the index of its enchant line.
+	-- Those written as plain mod lines (item text made by hand or a tool), which
+	-- PoB counts just the same, become enchant lines after the others first, so
+	-- an anoint keeps its position in the text made here. The line itself moves,
+	-- so what else PoB writes of it (switched off, custom, variants, ...) stays;
+	-- PoB reads a line with the flag as an enchant line whatever else it has.
+	-- `inactive`: switched off or of a variant not selected, so it adds nothing.
+	function itemData.anointLines(item, nodes)
+		local enchants = item.enchantModLines
+		for _, lines in ipairs({ item.implicitModLines, item.explicitModLines }) do
+			local i = 1
+			while lines[i] do
+				local name = itemData.anointOf(item, lines[i].line)
+				if name and nodes[name:lower()] and not itemData.ownUniqueLine(item, lines[i]) then
+					local ml = table.remove(lines, i)
+					ml[itemData.ANOINT_FLAG] = true
+					enchants[#enchants + 1] = ml
+				else
+					i = i + 1
+				end
+			end
+		end
+		local anoints = { }
+		for i, ml in ipairs(enchants) do
+			local name = itemData.anointOf(item, ml.line)
+			if name then
+				local inactive = ml.disabled or (item.CheckModLineVariant and not item:CheckModLineVariant(ml)) or false
+				anoints[#anoints + 1] = { index = i, name = name, inactive = inactive }
+			end
+		end
+		return anoints
+	end
+
+	-- Why the game lets no anoint be added to or changed on the item (PoE2:
+	-- lua/poe2/itemdata.lua), else nil.
+	function itemData.anointLock(_item) return nil end
+
+	-- The item in the slot ready to be anointed at `position`: its text around
+	-- the anoint (`before` .. line .. `after`), the anoint now there and its
+	-- text without one.
+	function itemData.anointPlan(slot, position)
+		local equipped = build.itemsTab.items[slot.selItemId or 0]
+		if not equipped then userError(slot.slotName .. " is empty: equip the item to anoint first (swap_item)") end
+		local label = tostring(equipped.title or equipped.name)
+		if not itemData.anointable(equipped) then
+			userError(label .. " in " .. slot.slotName .. " cannot be anointed: only amulets (not talismans) and items that say they can be anointed take one")
+		end
+		local max = equipped.canHaveFourEnchants and 4 or equipped.canHaveThreeEnchants and 3 or equipped.canHaveTwoEnchants and 2 or 1
+		position = tonumber(position) or 1
+		if position > max then userError(label .. " holds " .. max .. " anoint" .. (max == 1 and "" or "s") .. ", so there is no position " .. position) end
+		local item = construct("Item", equipped:BuildRaw())
+		local lines = item.enchantModLines
+		local nodes = itemData.anointNodes()
+		local anoints = itemData.anointLines(item, nodes)
+		-- No gaps: an anoint past the last one is the next.
+		position = math.min(position, #anoints + 1)
+		local present = anoints[position]
+		local plan = { item = equipped, label = label, nodes = nodes, present = present and present.name, inactive = present and present.inactive, position = position, max = max, others = { } }
+		for i, a in ipairs(anoints) do
+			if i ~= position and not a.inactive then plan.others[a.name:lower()] = true end
+		end
+		if present then
+			table.remove(lines, present.index)
+		elseif itemData.ENCHANTS_ARE_ANOINTS and #lines >= max then
+			-- PoE1: an anoint takes the place of another enchantment.
+			for i, ml in ipairs(lines) do
+				if not itemData.anointOf(item, ml.line) then
+					plan.replaces = itemData.clip(ml.line)
+					table.remove(lines, i)
+					break
+				end
+			end
+		end
+		local at = present and present.index or #lines + 1
+		plan.without = item:BuildRaw()
+		local MARK = "\1anoint\1"
+		table.insert(lines, at, { line = MARK, [itemData.ANOINT_FLAG] = true })
+		local raw = item:BuildRaw()
+		local from, to = raw:find(MARK, 1, true)
+		if not from then error("Path of Building did not write the anoint line", 0) end
+		plan.before = raw:sub(1, from - 1) .. (item.base.subType == "Blightcore" and "1 Added Passive Skill is " or "Allocates ")
+		plan.after = raw:sub(to + 1)
+		return plan
+	end
+
+	function itemData.anointCandidates(cmd, slot, leftOut)
+		local plan = itemData.anointPlan(slot, cmd.position)
+		local nodes = plan.nodes
+		local needle = itemData.lower(cmd.query)
+		local keys = { }
+		for key in pairs(nodes) do keys[#keys + 1] = key end
+		table.sort(keys)
+		-- Passives the build's items grant (this position's own anoint aside).
+		local granted = { }
+		local env = build.calcsTab.mainEnv
+		for _, passive in ipairs(env and env.modDB and env.modDB:List(nil, "GrantedPassive") or { }) do
+			if type(passive) == "string" then granted[passive:lower()] = true end
+		end
+		local presentKey = plan.present and plan.present:lower()
+		-- Notables with the same modifiers give the same numbers unless a jewel's
+		-- radius reaches one (PoB's node power report reuses results the same way),
+		-- so those share a `same` key and are measured once.
+		local inRadius = { }
+		for _, rad in ipairs(env and env.radiusJewelList or { }) do
+			for id in pairs(rad.nodes or { }) do inRadius[id] = true end
+		end
+		local out = { }
+		for _, key in ipairs(keys) do
+			local node, target = nodes[key].node, nodes[key].granted
+			local stats = itemData.clip(table.concat(node.sd or { }, " / "))
+			local recipe = itemData.recipeText(node)
+			if needle ~= "" and not (key:find(needle, 1, true) or table.concat(node.sd or { }, "\n"):lower():find(needle, 1, true)
+				or recipe:lower():find(needle, 1, true)) then
+				-- The caller's own filter: not reported.
+			elseif key == presentKey and not plan.inactive then
+				leftOut.add("the present anoint (see equipped.anoint)", node.dn)
+			elseif not target then
+				leftOut.add("this build's passive tree has no such notable", node.dn)
+			elseif plan.others[key] or granted[key] then
+				leftOut.add("already granted by an item", node.dn)
+			elseif build.spec.allocNodes[target.id] and not build.spec.allocNodes[target.id].isGrantedPassive then
+				leftOut.add("already allocated on the passive tree", node.dn)
+			else
+				local live = build.spec.nodes[target.id] or target
+				out[#out + 1] = { name = node.dn, recipe = recipe, stats = stats,
+					same = not inRadius[target.id] and not live.conqueredBy and live.type == "Notable" and live.modKey or nil }
+			end
+		end
+		local present = nil
+		if plan.present then
+			local entry = nodes[presentKey]
+			present = { name = plan.present, recipe = entry and itemData.recipeText(entry.node) or nil, inactive = plan.inactive or nil,
+				allocated = (entry and entry.granted and build.spec.allocNodes[entry.granted.id]
+					and not build.spec.allocNodes[entry.granted.id].isGrantedPassive) or nil }
+		end
+		return { candidates = out, anoint = { before = plan.before, after = plan.after, without = plan.without,
+			present = present, replaces = plan.replaces, lock = itemData.anointLock(plan.item), position = plan.position, max = plan.max } }
+	end
+
+	-- get_item_text `anoint`: the text find_best_for_slot measured for that row.
+	function itemData.anointTextCommand(cmd)
+		local slot = itemData.searchSlot(cmd.slot)
+		local plan = itemData.anointPlan(slot, cmd.position)
+		local entry = plan.nodes[itemData.lower(cmd.anoint)]
+		if not (entry and entry.granted) then
+			userError("Unknown anoint \"" .. itemData.trim(cmd.anoint) .. "\": give a notable with an anoint recipe on this build's tree (find_best_for_slot kind \"anoint\" lists them)")
+		end
+		return { name = plan.label, base = plan.item.baseName, anoint = entry.node.dn, recipe = itemData.recipeText(entry.node),
+			replaces = plan.present or plan.replaces, text = plan.before .. entry.node.dn .. plan.after }
+	end
+
+	DISPATCH.slotCandidates = { handler = function(cmd)
+		local slot = itemData.searchSlot(cmd.slot)
+		local leftOut = itemData.leftOut()
+		local result = (cmd.kind == "anoint" and itemData.anointCandidates or itemData.uniqueCandidates)(cmd, slot, leftOut)
+		local item = build.itemsTab.items[slot.selItemId or 0]
+		if item then
+			result.equipped = { name = item.title or item.name, base = item.baseName, corrupted = item.corrupted or nil, mirrored = item.mirrored or nil }
+		end
+		-- PoB counts a flask or charm only in an active slot: measured active.
+		if slotChecks.isFlaskSlot(slot) and not slot.active then result.activate = true end
+		result.leftOut = leftOut.list()
+		return result
+	end }
 
 	-- Looked up per call, so lua/poe2/itemdata.lua's replacements apply.
 	for name, field in pairs({

@@ -67,6 +67,9 @@ export interface ItemTextArgs {
   variant?: string | number;
   base?: string;
   roll?: Roll;
+  anoint?: string;
+  slot?: string;
+  position?: number;
 }
 
 export const itemTextSchema = {
@@ -75,6 +78,9 @@ export const itemTextSchema = {
     .describe('Unique variant by name (or a unique part of it, e.g. "Current") or 1-based index; default: PoB\'s default (usually the current version).'),
   base: oneLine(100).optional().describe('Item base name for a plain normal item ("Vaal Regalia").'),
   roll: rollSchema,
+  anoint: oneLine(100).optional().describe('Notable name: the build\'s item in `slot` with this anoint (a find_best_for_slot anoint row).'),
+  slot: oneLine(60).optional().describe('With `anoint`: the slot of the item.'),
+  position: z.number().int().min(1).max(4).optional().describe('With `anoint`: which anoint to replace on an item that holds several (default 1).'),
 };
 
 export interface ListItemModsArgs {
@@ -154,6 +160,14 @@ export async function searchItems(session: BuildSession, args: SearchItemsArgs):
 }
 
 export async function getItemText(session: BuildSession, args: ItemTextArgs): Promise<unknown> {
+  if (hasText(args.anoint)) {
+    if (!hasText(args.slot)) throw new UserError('anoint needs `slot`: the slot of the item to anoint');
+    if (hasText(args.unique) || hasText(args.base) || args.variant !== undefined || args.roll !== undefined) {
+      throw new UserError('anoint works on the item in `slot`: leave out unique, base, variant and roll');
+    }
+    return session.readItemData({ cmd: 'itemText', anoint: args.anoint.trim(), slot: args.slot.trim(), position: args.position });
+  }
+  if (args.slot !== undefined || args.position !== undefined) throw new UserError('slot and position are only for `anoint`');
   if (hasText(args.unique) === hasText(args.base)) throw new UserError('Give either unique or base (one of them)');
   if (args.variant !== undefined && !hasText(args.unique)) throw new UserError('variant is only for uniques');
   return session.readItemData({ cmd: 'itemText', unique: args.unique, variant: args.variant, base: args.base, roll: args.roll });
@@ -238,7 +252,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     'get_item_text',
     {
       description:
-        'Full item text for a unique (a chosen variant; ranged mods at `roll`, default "max") or for a plain normal item base, built by Path of Building ' +
+        'Full item text for a unique (a chosen variant; ranged mods at `roll`, default "max"), for a plain normal item base, or for the build\'s item in `slot` with another `anoint`, built by Path of Building ' +
         '(PoB\'s quality default, 20 for armour and weapons, as when adding the item from its item list). Also returns the rolled implicit and mod lines, ' +
         `the variant names and levelReq (PoE2: also sockets and runes, charmSlots, spirit; weapon and armour bases come with every rune socket ` +
         `of the base, as Path of Building crafts them). ${TEXT_USE} Read-only.`,
