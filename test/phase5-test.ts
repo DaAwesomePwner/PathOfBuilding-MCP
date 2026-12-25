@@ -516,7 +516,20 @@ async function directParity(paths: ResolvedPaths, xml: string): Promise<void> {
     assert(own.mainGroup.index === madeAt && own.baselineDPS === ownBase.CombinedDPS && own.bestDPS === ownBest.CombinedDPS && own.baselineDPS !== base.CombinedDPS,
       `another group: ${JSON.stringify([own.mainGroup.index, own.baselineDPS, ownBase.CombinedDPS, own.bestDPS, ownBest.CombinedDPS])}`);
     assert(/^Frostbolt is not the build's main skill/.test(own.note ?? ''), `another group's note: ${own.note}`);
-    await session.undoLastChange();
+    // Two groups hold the skill: the main one is searched, though the skill is its second active gem and it comes later.
+    const pairAt = (await session.createSocketGroup({ gems: [{ name: 'Fireball' }, { name: 'Frostbolt', level: 5 }, { name: 'Added Cold Damage' }] })).details.index as number;
+    await session.setMainSkill(pairAt, 1);
+    const second = await readOnly('find_optimal_links (second active of the main group)', () => session.findOptimalLinks('Frostbolt', 2, [], { topN: 5 }));
+    const secondBase = await viaMutate((b) => b.send({ cmd: 'setMainSkill', group: pairAt, activeSkill: 2 }));
+    const secondBest = await viaMutate(async (b) => {
+      await b.send({ cmd: 'replaceSocketGroup', groupIndex: pairAt, gems: second.bestGroup });
+      await b.send({ cmd: 'setMainSkill', group: pairAt, activeSkill: 1 });
+    });
+    assert(pairAt !== madeAt && second.mainGroup.index === pairAt && second.baselineDPS === secondBase.CombinedDPS && second.bestDPS === secondBest.CombinedDPS && second.baselineDPS !== own.baselineDPS,
+      `second active: ${JSON.stringify([madeAt, pairAt, second.mainGroup, second.baselineDPS, secondBase.CombinedDPS, second.bestDPS, secondBest.CombinedDPS])}`);
+    await session.undoLastChange(); // the main skill
+    await session.undoLastChange(); // the pair
+    await session.undoLastChange(); // the Frostbolt group
     await userError(session.findOptimalLinks('Vortex', 3, [BAD]), /Definitely Not A Gem/, 'find_optimal_links unknown locked gem');
     await userError(session.findOptimalLinks('Concentrated Effect', 3), /support gem/, 'find_optimal_links with a support as the skill');
     await userError(session.findOptimalLinks('Vortex', 3, ['Frostbolt']), /active skill gem, not a support/, 'locked active gem');

@@ -43,6 +43,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BuildSession, EngineRestartedError, type SkillEditResult, type SkillGroupInfo } from '../src/build-session.js';
 import { findOptimalLinks } from '../src/link-search.js';
+import { slowWarning } from '../src/link-tradeoffs.js';
 import type { ProbeRequest, ProbeResponse } from '../src/probe.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
@@ -309,6 +310,11 @@ async function test0FamilyPass(): Promise<void> {
   deepStrictEqual(slow.fasterAlternative, { combo: ['A I', 'C'], dps: 135, speed: 2 });
   assert(slow.topAlternatives[0].speed === 0.1, 'alternatives carry the speed');
   assert(res.warnings === undefined && res.fasterAlternative === undefined, 'no warning without a drop');
+  // Two supports that slow the skill down together: removing either one alone already avoids the drop, so both are named.
+  const together = slowWarning('Act', 'the current group', { Speed: 2 }, { Speed: 0.9 }, [
+    { name: 'A', stats: { Speed: 1.2 } }, { name: 'B', stats: { Speed: 1.5 } }, { name: 'C', stats: { Speed: 0.9 } },
+  ]);
+  assert(/, because of A \(1\.2 without it\) and B \(1\.5 without it\)\./.test(together), `combined slowdown: ${together}`);
   assert(/Act is disabled in the main group, so it was evaluated enabled/.test(disabled.note ?? '') && disabled.bestGroup[0].level === 18 && disabled.bestGroup[0].quality === 7, `disabled active gem: ${disabled.note} ${JSON.stringify(disabled.bestGroup[0])}`);
   log('  ok');
 }

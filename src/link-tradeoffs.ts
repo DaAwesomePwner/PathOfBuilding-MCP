@@ -43,12 +43,12 @@ export function isMuchSlower(before: Stats, after: Stats): boolean {
 
 /**
  * The warning for a much slower best combination. `without` holds the stats of
- * the combination with each support removed: one that makes up for the drop by
- * its removal alone is named as the cause.
+ * the combination with each support removed: one whose removal alone at least
+ * doubles the uses, or leaves no such drop, is named as a cause.
  */
 export function slowWarning(skill: string, reference: string, before: Stats, after: Stats, without: Array<{ name: string; stats: Stats }>): string {
   const speed = (stats: Stats): number => round(numberOf(stats, 'Speed')) ?? 0;
-  const causes = without.filter((w) => isMuchSlower(w.stats, after)).map((w) => `${w.name} (${speed(w.stats)} without it)`);
+  const causes = without.filter((w) => isMuchSlower(w.stats, after) || !isMuchSlower(before, w.stats)).map((w) => `${w.name} (${speed(w.stats)} without it)`);
   return (
     `${skill} is used ${speed(after)} times per second with this combination, ${speed(before)} with ${reference}` +
     (causes.length > 0 ? `, because of ${causes.join(' and ')}` : '') +
