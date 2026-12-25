@@ -106,7 +106,7 @@ function roundValue<T>(value: T): T {
   return (typeof value === 'number' ? roundStat(value) : value) as T;
 }
 
-function statDelta(base: unknown, after: unknown): number | null {
+export function statDelta(base: unknown, after: unknown): number | null {
   return typeof base === 'number' && typeof after === 'number' ? after - base : null;
 }
 
@@ -254,6 +254,55 @@ function toRow(
   };
 }
 
+export interface RankOptions {
+  /** Ranked by this stat's change; ignored with `objective`. */
+  rankBy?: string;
+  order?: 'desc' | 'asc';
+  objective?: EvaluateObjective;
+  constraints?: EvaluateConstraint[];
+}
+
+export interface VariantRanking {
+  scorer?: Scorer;
+  /** Indices of the evaluated variants, best first: the ones that pass every constraint, then the violating ones. */
+  ranked: number[];
+  /** Indices of the refused variants, in order. */
+  failed: number[];
+  scores: Map<number, { score: number; unscored: string[] }>;
+  /** Per evaluated variant, the constraints it breaks. */
+  broken: Map<number, string[]>;
+}
+
+/** Rank probe results as evaluate_changes does (find_best_for_slot too): by one stat's change or an objective's score. */
+export function rankVariants(base: Stats, results: ProbeVariantResult[], opts: RankOptions): VariantRanking {
+  const constraints = opts.constraints ?? [];
+  const scorer = opts.objective ? makeScorer(opts.objective, base) : undefined;
+  const ranked: number[] = [];
+  const failed: number[] = [];
+  results.forEach((r, i) => (r.error === undefined ? ranked : failed).push(i));
+  const scores: VariantRanking['scores'] = new Map();
+  const broken: VariantRanking['broken'] = new Map();
+  for (const i of ranked) {
+    if (scorer) scores.set(i, scorer.score(results[i].stats));
+    broken.set(i, constraints.length > 0 ? violations(constraints, base, results[i].stats) : []);
+  }
+  const rankKey = (i: number): number | null => {
+    if (scorer) return scores.get(i)!.score;
+    return statDelta(base[opts.rankBy!], results[i].stats[opts.rankBy!]);
+  };
+  const sign = (opts.order ?? 'desc') === 'desc' ? -1 : 1;
+  ranked.sort((a, b) => {
+    const va = broken.get(a)!.length > 0 ? 1 : 0;
+    const vb = broken.get(b)!.length > 0 ? 1 : 0;
+    if (va !== vb) return va - vb;
+    const da = rankKey(a);
+    const db = rankKey(b);
+    if (da === null || db === null) return da === db ? a - b : da === null ? 1 : -1;
+    return da === db ? a - b : sign * (da - db);
+  });
+  return { ...(scorer ? { scorer } : {}), ranked, failed, scores, broken };
+}
+
 /**
  * Run every variant through the probe engine and rank them: by the rankBy stat's change, or by the objective's
  * score. With constraints, variants that pass come first, then the violating ones (each group ranked the same
@@ -267,30 +316,8 @@ export async function evaluateChanges(session: BuildSession, input: EvaluateChan
   const variants: NamedProbeVariant[] = input.variants.map(({ label: _label, ...variant }) => variant);
   const probed = await session.probeNamed({ stats: keys, variants });
   const constraints = input.constraints ?? [];
-  const scorer = input.objective ? makeScorer(input.objective, probed.base) : undefined;
-
-  const ok: number[] = [];
-  const failedRows: number[] = [];
-  probed.results.forEach((r, i) => (r.error === undefined ? ok : failedRows).push(i));
-  const scores = new Map<number, { score: number; unscored: string[] }>();
-  const broken = new Map<number, string[]>();
-  for (const i of ok) {
-    if (scorer) scores.set(i, scorer.score(probed.results[i].stats));
-    broken.set(i, constraints.length > 0 ? violations(constraints, probed.base, probed.results[i].stats) : []);
-  }
-  const rankKey = (i: number): number | null => {
-    if (scorer) return scores.get(i)!.score;
-    return statDelta(probed.base[rankBy!], probed.results[i].stats[rankBy!]);
-  };
-  const sign = order === 'desc' ? -1 : 1;
-  ok.sort((a, b) => {
-    const va = broken.get(a)!.length > 0 ? 1 : 0;
-    const vb = broken.get(b)!.length > 0 ? 1 : 0;
-    if (va !== vb) return va - vb;
-    const da = rankKey(a);
-    const db = rankKey(b);
-    if (da === null || db === null) return da === db ? a - b : da === null ? 1 : -1;
-    return da === db ? a - b : sign * (da - db);
+  const { scorer, ranked: ok, failed: failedRows, scores, broken } = rankVariants(probed.base, probed.results, {
+    rankBy, order, objective: input.objective, constraints,
   });
   const violating = ok.filter((i) => broken.get(i)!.length > 0).length;
   const shown = input.onlyPassing ? ok.filter((i) => broken.get(i)!.length === 0) : ok;
@@ -389,6 +416,10 @@ export const flasksSchema = z
       'Not the `flasks` config alias (conditionUsingFlask), which only sets "while using a flask" conditions.',
   );
 
+export const weightsSchema = z
+  .record(z.string().min(1), z.number().finite())
+  .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= MAX_OBJECTIVE_WEIGHTS, { message: `1 to ${MAX_OBJECTIVE_WEIGHTS} weighted stats` });
+
 export const variantSchema = z.object({
   label: z.string().max(MAX_LABEL).optional().describe('Your name for the variant, echoed back.'),
   allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Passive nodes to allocate (names or ids), each with its path from the allocated tree.'),
@@ -462,9 +493,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
         order: z.enum(['desc', 'asc']).optional().describe('"desc" (default): largest gain first; "asc": smallest first.'),
         objective: z
           .object({
-            weights: z
-              .record(z.string().min(1), z.number().finite())
-              .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= MAX_OBJECTIVE_WEIGHTS, { message: `1 to ${MAX_OBJECTIVE_WEIGHTS} weighted stats` })
+            weights: weightsSchema
               .describe('Stat key -> weight (negative penalises), e.g. {"CombinedDPS":1,"TotalEHP":0.5}.'),
             mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): weight x delta/|base|, so stats of different scale compare; "absolute": weight x raw delta.'),
           })

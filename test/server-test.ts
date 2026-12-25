@@ -352,7 +352,7 @@ async function main(): Promise<void> {
     log('PASS: compare_builds');
 
     log('Test 14b: item data tools through MCP');
-    for (const name of ['search_items', 'get_item_text', 'list_item_mods', 'build_item']) {
+    for (const name of ['search_items', 'get_item_text', 'list_item_mods', 'build_item', 'find_best_for_slot']) {
       assert(annotated.get(name)?.readOnlyHint === true && annotated.get(name)?.destructiveHint === false, `${name} should be read-only`);
     }
     const found = JSON.parse(await text('search_items', { query: 'Vaal Regalia', kind: 'base', limit: 1 })) as { results: Array<{ name: string }> };
@@ -366,6 +366,12 @@ async function main(): Promise<void> {
     await refused('build_item', { base: 'Vaal Regalia', name: 'Two\nLines' }, 'a two-line item name');
     await refused('build_item', { base: 'Vaal Regalia', mods: ['LocalIncreasedPhysicalDamagePercent1'] }, 'a mod that cannot roll');
     await refused('get_item_text', { unique: "Kaom's Heart", base: 'Vaal Regalia' }, 'unique and base together');
+    const anoints = JSON.parse(await text('find_best_for_slot', { slot: 'Amulet', kind: 'anoint', query: 'energy shield', limit: 1 })) as { results: Array<{ name: string; delta: number }> };
+    const anointed = JSON.parse(await text('get_item_text', { slot: 'Amulet', anoint: anoints.results[0].name })) as { text: string };
+    const anointRow = JSON.parse(await text('evaluate_changes', { variants: [{ items: [{ slot: 'Amulet', itemText: anointed.text }] }] })) as { results: Array<{ delta: { CombinedDPS: number } }> };
+    assert(Math.abs(anointRow.results[0].delta.CombinedDPS - anoints.results[0].delta) < 0.011, `find_best_for_slot anoint: ${JSON.stringify([anoints.results[0], anointRow.results[0]])}`);
+    await refused('find_best_for_slot', { slot: 'Ring 1', kind: 'anoint' }, 'a ring to anoint');
+    await refused('get_item_text', { anoint: 'Tranquility' }, 'an anoint without its slot');
     assert((await text('export_build', { format: 'xml' })) === xmlBefore, 'item data tools changed the build');
     log('PASS: item data tools');
 

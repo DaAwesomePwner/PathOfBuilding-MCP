@@ -77,7 +77,9 @@
     "test:community-samples": "tsx test/community-samples-test.ts",
     "test:community-gaps": "tsx test/community-gaps-test.ts",
     "test:tree-plan": "tsx test/tree-plan-test.ts",
-    "test:item-data": "tsx test/item-data-test.ts"
+    "test:item-data": "tsx test/item-data-test.ts",
+    "test:slot-search": "tsx test/slot-search-test.ts",
+    "test:poe2-slot-search": "tsx test/poe2-slot-search-test.ts"
   },
   "repository": {
     "type": "git",
