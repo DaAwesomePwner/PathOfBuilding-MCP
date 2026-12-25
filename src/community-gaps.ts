@@ -409,41 +409,23 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
     'community_gap_report',
     {
       description:
-        'Compare the loaded build with a saved community sample (add_sample_builds) and list what at least `minShare` (default 0.3) of the sample has that the loaded build lacks, ' +
-        "each gap measured on the loaded build with Path of Building's own calculator and ranked by its gain. NOTHING IS APPLIED and nothing is pushed to undo. " +
-        'Categories: `gear` (per slot by unique name or base type, rings pooled; flasks and jewels slot-agnostic, cluster jewels by base + small passive line), ' +
-        '`gems` (supports of the main skill, share among the builds with the same main skill (`mainSkillMatched`); active skills outside the main group, listed unmeasured), ' +
-        '`tree` (keystones, notables, mastery effects; ascendancy notables only from builds of your ascendancy; ranked per passive point), ' +
-        '`settings` (bandit, pantheon and other config options: the most common value when it differs from yours; `assumption: true` for enemy / combat / effective-DPS options). ' +
-        'Gear gaps try up to 5 sample copies in the slot (a Weapon 1 copy brings its build\'s off-hand, or empties Weapon 2: `best.offHand`), flasks up to 3 copies in each flask slot (an inactive slot turned on), ' +
-        'jewels in one empty socket that takes them (abyss jewels an empty abyssal socket first, cluster jewels only a cluster socket of their size, else your first empty allocated tree socket); ' +
-        'supports replace each support of your main group (and are added when it has fewer than 6 gems) at the sample\'s usual level / quality. ' +
-        'Ranking: `rankBy` (stat key, default CombinedDPS) or `objective` {weights, mode} as evaluate_changes (not both). `filter` {ascendancy, mainSkill, minLevel} narrows the sample first. ' +
-        `At most ${MAX_GAP_VARIANTS} what-ifs (${MAX_GAP_FALLBACKS} full recalculations) per call; gaps past that are listed unmeasured (note "${BUDGET_NOTE}"). ` +
-        'PoE2: gear includes the Arm / Leg slots (pooled) and charms (kind `charm`, up to 3 copies in each charm slot, an inactive slot turned on; a slot where the charm would leave more charms active than the charm slots is named in the row\'s note, ' +
-        'and a build already over its charm limit is refused up front), non-unique jewels go in the first empty gear jewel socket whose item takes their base, else a tree socket; tree rows are split by weapon set (`weaponSet`: the sample allocates the node there; apply allocates it there), ' +
-        'a node you have in another place is listed unmeasured, and `attribute` rows (attribute nodes you both allocate where the sample chooses another attribute: `node`, `value`, `yours`) are measured as a switch (apply `attributes`); no masteries. ' +
-        "The sample must hold builds of the loaded build's game (list_samples shows each sample's `game`); a sample of the other game is refused. " +
-        'Stale sample builds (read with another PoB version) are read again first in a short-lived second engine. ' +
-        'Returns { sample: {name, size, used, filter, mainSkillMatched, ascendancies, mainSkills, levelMedian}, rankBy | objective, base, gear, tree, gems, settings, more (rows cut by maxPerCategory), ' +
-        'uncommon: {gear, tree, gems} (yours, used by < 10% of the sample), notes }. ' +
-        'Each row: { kind, name, slot, share, count, measured, delta (rankBy change, or the objective score), pct, deltas {CombinedDPS, TotalEHP, Life}, points / perPoint (tree), ' +
-        'best {delta, from {build, label, slot}, replaces, offHand}, median (gear), value / yours / assumption (settings), apply (the exact apply_changes variant: tree, gems, settings), note }; ' +
-        'unmeasured rows (`measured: false`, `note` says why) come after the measured ones. Gear item text: list_samples {sample, build, slot} with best.from.',
+        'What the builds of a saved sample (add_sample_builds) have that the loaded build lacks: gear, gems, passive tree and settings, each measured on the loaded build and ranked by its gain (tree rows per passive point). The build is not changed. ' +
+        '`share` is the part of the sample that has it; go by `delta`, as popular does not mean better for this build. Rows with `measured: false` have no result (`note` says why), which is not a gain of 0. ' +
+        '`assumption: true` marks settings about the fight, not about the character. A weapon can include the off-hand it came with (`best.offHand`). ' +
+        'To keep a row pass its `apply`, if it has one, to apply_changes; for gear get the text with list_samples and `best.from`. The sample must be of the same game as the build.',
       inputSchema: {
-        sample: z.string().min(1).max(80).describe('Sample name (list_samples).'),
-        categories: z.array(z.enum(['gear', 'gems', 'tree', 'settings'])).min(1).max(4).optional().describe('Default all four.'),
-        minShare: z.number().min(0.05).max(1).optional().describe(`Smallest share of the sample a gap needs (default ${DEFAULT_MIN_SHARE}).`),
-        rankBy: z.string().min(1).optional().describe('Stat key to rank by (default "CombinedDPS"); not with `objective`.'),
+        sample: z.string().min(1).max(80).describe('Name from list_samples.'),
+        categories: z.array(z.enum(['gear', 'gems', 'tree', 'settings'])).min(1).max(4).optional().describe('Default: all.'),
+        minShare: z.number().min(0.05).max(1).optional().describe(`Smallest \`share\` to list (default ${DEFAULT_MIN_SHARE}).`),
+        rankBy: z.string().min(1).optional().describe('Stat key (default CombinedDPS).'),
         objective: z
           .object({
             weights: z
-              .record(z.string().min(1), z.number().finite())
-              .describe('Stat key -> weight, e.g. {"CombinedDPS":1,"TotalEHP":0.5}.'),
+              .record(z.string().min(1), z.number().finite()),
             mode: z.enum(['relative', 'absolute']).optional(),
           })
           .optional()
-          .describe('Rank by a weighted score (as evaluate_changes) instead of `rankBy`.'),
+          .describe('Weighted score instead of `rankBy`, as in evaluate_changes.'),
         filter: z
           .object({
             ascendancy: z.string().min(1).max(60).optional(),
@@ -451,8 +433,8 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
             minLevel: z.number().int().min(1).max(100).optional(),
           })
           .optional()
-          .describe('Use only the sample builds with this ascendancy / main skill (case-insensitive exact names) / at least this level.'),
-        maxPerCategory: z.number().int().min(1).max(MAX_PER_CATEGORY).optional().describe(`Rows per category (default ${DEFAULT_MAX_PER_CATEGORY}).`),
+          .describe('Use only sample builds with this ascendancy, main skill (exact names) and at least this level.'),
+        maxPerCategory: z.number().int().min(1).max(MAX_PER_CATEGORY).optional().describe(`Default ${DEFAULT_MAX_PER_CATEGORY}.`),
       },
     },
     (args, session, { engine }) => communityGapReport(engine, store, session, args),

@@ -23,7 +23,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { LuaBridge } from '../src/lua-bridge.js';
 import type { ResolvedPaths } from '../src/paths.js';
-import { UserError } from '../src/validation.js';
+import { MAX_ITEM_TEXT, UserError } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -190,6 +190,22 @@ async function main(): Promise<void> {
     log(`  -> "${errText(r).slice(0, 90)}"`);
     post = await getKeyStats(client);
     assertStatsExact('after-bad-slot', baseline, post);
+
+    log('Test 7a: swap_item and apply_changes refuse a too long item text before any change');
+    const tooLong = `Rarity: RARE\nLong Loop\nCoral Ring\n${'filler line\n'.repeat(MAX_ITEM_TEXT / 12)}`;
+    for (const [tool, args] of [
+      ['swap_item', { slot: 'Ring 1', itemText: tooLong }],
+      ['apply_changes', { variant: { items: [{ slot: 'Ring 1', itemText: tooLong }] } }],
+      ['apply_changes', { variant: { items: [{ slot: 'Ring 1', itemText: 'no rarity line' }] } }],
+      ['swap_item', { slot: 'Ring 1', itemText: `Rarity: RARE\nLong Loop\nCoral Ring\n${'x'.repeat(1001)}` }],
+    ] as const) {
+      const refused = await call(client, tool, args);
+      const want = JSON.stringify(args).includes('no rarity') ? /must start with a "Rarity: /
+        : /Item text is too long: \d+ characters \(at most 100000\)|^Item text line 4 is too long \(at most 1000 characters\)/;
+      assert(isError(refused) && want.test(errText(refused)) && !/Internal error/.test(errText(refused)), `${tool}: ${errText(refused).slice(0, 300)}`);
+      assert(isError(await call(client, 'undo_last_change')), `${tool} pushed nothing to undo`);
+    }
+    assertStatsExact('after the too long items', baseline, await getKeyStats(client));
 
     log('Test 7b: swap_item with an item that does not fit the slot / does not parse');
     const ringBefore = errText(await call(client, 'get_item_in_slot', { slot: 'Ring 1' }));

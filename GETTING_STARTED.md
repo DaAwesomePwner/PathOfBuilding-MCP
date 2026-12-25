@@ -9,7 +9,7 @@ A long-lived process that lets Claude (or any MCP-compatible client) read and mu
 ```
 ┌─────────────────┐   stdio (MCP)    ┌─────────────────┐   stdio (JSON-lines) ┌──────────────────┐
 │  Claude Desktop │ ◄──────────────► │  pob-mcp (Node) │ ◄──────────────────► │  bridge.lua      │
-│   (or any MCP   │   63 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
+│   (or any MCP   │   65 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
 │    client)      │                  │  BuildSession   │   per game           │   the real PoB   │
 └─────────────────┘                  └─────────────────┘                      │   engine; PoE2:  │
                                                                                │   + lua/poe2/)   │
@@ -25,7 +25,7 @@ Three layers, three responsibilities:
 | **Engine manager / registry** | `src/engine-manager.ts`, `src/engine-registry.ts` | One manager per game (`src/game.ts`: PoE1, PoE2). Each resolves its game's PoB/LuaJIT paths (env → saved config → auto-detect, see `src/paths.ts`), boots its engine (PoE1 in the background after connect, PoE2 on its first call), records the PoB version from `manifest.xml`, detects when PoB updates on disk, and handles `configure_pob_path` / `reload_engine`. The registry holds the **active game** that a call without `game` runs on. |
 | **PoE2 overlay** | `lua/poe2/*.lua`, `src/poe2-*.ts` | Loaded only on the PoE2 engine: weapon-set passives, attribute choices, charms, runes, PoE2 skills, item data and trade searches on Path of Building Community (PoE2), and the PoE2 presets, stat categories and diagnostics. |
 | **Probe engine** | `lua/probe.lua`, `src/probe.ts` | Evaluates what-if variants through PoB's own calculator (the one its tooltips use) without changing or recalculating the build; `src/tree-search.ts`, `src/link-search.ts` and `src/evaluate-changes.ts` build the node searches, the link search and `evaluate_changes` on it. |
-| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 63 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
+| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 65 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
 
 ### Key design choices
 
@@ -38,7 +38,7 @@ Three layers, three responsibilities:
 - **Three-strike crash circuit breaker.** If the LuaJIT process dies unexpectedly, hangs past its timeout or fails to start 3 times, the server refuses further restarts until you restart the whole MCP server, or update Path of Building and then call `reload_engine`. Prevents silent respawn loops eating your session. Before that, a crashed engine is restarted by the next tool call with your build as of the last committed change; that call tells you so (and that undo history was cleared) instead of running.
 - **Heuristic-based error classification.** User-input errors (bad slot name, unknown gem, etc.) are surfaced verbatim. Anything else becomes "Internal error: … try `reset_build`".
 
-## The 63 tools
+## The 65 tools
 
 Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[PoE2 only]`). The notes below describe Path of Exile 1; see [A Path of Exile 2 session](#a-path-of-exile-2-session) and the README's [Path of Exile 2](./README.md#path-of-exile-2) section for what differs.
 
@@ -52,20 +52,22 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 - `new_build` — `{ className?, ascendancy?, secondaryAscendancy?, level?, treeVersion? }`: start a blank build (PoB's New) instead of loading one. Replaces the loaded build like `load_build` (undo history cleared; `reset_build` returns to the blank build). Level defaults to 1 in manual mode; tree to PoB's latest.
 - `get_stats` — returns calculated stats grouped into categories (`offense`, `defense`, `sustain`, `charges`, `attributes`, `movement`, `resources`; each game has its own keys), or with `stats: ["CombinedDPS", "CritChance", ...]` exactly those PoB output keys (null for an unknown key).
 - `get_skill_breakdown` — active gem + supports + DPS for the main skill (or any group by index).
-- `list_equipped_items` — every equipped item with rarity, base, mods (implicit/explicit/enchant lists, each line with its `crafted` / `fractured` flag when set), quality, item level, sockets. `includeItemText: true` adds each item's PoB text; `detail: "full"` returns every field.
+- `list_equipped_items` — every equipped item with rarity, base, mods (implicit/explicit/enchant lists, each line with its `crafted` / `fractured` flag when set; `disabled` for a line switched off in Path of Building, which does not count it), quality, item level, sockets. `includeItemText: true` adds each item's PoB text; `detail: "full"` returns every field.
 - `export_build` — `summary` (human-readable text), `xml` (raw PoB XML), or `code` (round-trippable base64 build code).
 
-### Item manipulation (6)
+### Item manipulation (7)
 - `list_valid_slots` — every slot with `occupied: true/false`; flask slots also carry `active` (PoB applies a flask or tincture only while its slot is active).
 - `get_item_in_slot` — full item text and metadata for one slot, or `{empty: true}`.
 - `swap_item` — equip an item from PoB-format text, **mutates** the build, returns before/after diff.
 - `unequip_item` — remove an item from a slot, **mutates**, returns diff.
+- `set_weapon_set` — `{ weaponSet }`: choose the weapon set the build uses. **Mutates** (undoable).
 - `compare_items` — test 2-5 candidate items in a slot non-destructively (tens of milliseconds). Returns ranked results plus `bestForDPS`/`bestForEHP`/`bestForLife`; a candidate that does not fit or parse gets its own `error`. An inactive flask slot is refused unless `activate: true` (the candidates are then evaluated with the slot turned on).
 - `set_flask_active` — `{ slot: "Flask 3", active: false }`: turn a flask slot on or off, as PoB's "Activate this flask" box does; returns the stat diff (`unchanged` when already so). **Mutates** (undoable). Not the `flasks` config alias, which only sets the "while using a flask" condition.
 
-### Item data (4)
+### Item data (5)
 - `search_items` — `{ query?, kind?: "unique" | "base" | "any", slot?, modQuery?, limit? }`: PoB's uniques and item bases by name, base or item type (case-insensitive, exact names first), optionally only those for a slot (`"Body Armour"`, `"Ring 1"`, `"Weapon 2"`) or with a mod text (`modQuery: "maximum power charges"`). Each result has its base, type, slot, level requirement, variant names (uniques) and first mod lines.
-- `get_item_text` — `{ unique, variant?, roll? }` or `{ base }`: the full PoB item text for a unique (variant by name or index; ranged mods at `roll` `"max"` (default), `"min"` or `"avg"`) or a plain normal base, with the rolled lines. Pass `text` to `swap_item`, `compare_items`, `evaluate_changes` or `apply_changes`.
+- `find_best_for_slot` — `{ slot, kind?: "unique" | "anoint", rankBy? | objective?, query?, roll? ("avg"), limit? (10), includeText?, includeHigherLevel?, position? }`: every unique for the slot, or every anoint for the item in it, measured on your build and ranked. `leftOut` counts what was not measured and why. An anoint row whose notable a timeless jewel has changed gives the changed stats, and `becomes` with its new name. Read-only.
+- `get_item_text` — `{ unique, variant?, roll? }`, `{ base }` or `{ slot, anoint, position? }` (your item with another anoint): the full PoB item text for a unique (variant by name or index; ranged mods at `roll` `"max"` (default), `"min"` or `"avg"`) or a plain normal base, with the rolled lines. Pass `text` to `swap_item`, `compare_items`, `evaluate_changes` or `apply_changes`.
 - `list_item_mods` — `{ base, affix?, query?, itemLevel? (86), influences?, includeCrafted?, limit? }`: the prefixes and suffixes that can roll on the base according to PoB's spawn weights: id, tier (1 = best), level, mod group, weight and text with ranges; `includeCrafted` adds crafting bench mods, named by their text (pass it to `build_item` `crafted`). Essences, eldritch implicits, fossils and veiled mods are not covered.
 - `build_item` — `{ base, rarity? ("rare"), name?, itemLevel?, quality?, mods: [ids or texts], crafted?, implicits?, influences?, corrupted?, roll? }`: builds the item with PoB's crafting code after checking each mod can roll on the base at that item level, the prefix / suffix limits (crafted mods count) and one mod per group. A mod can be its id (`"IncreasedLife7"`), its text (`"+(100-114) to maximum Life"`, at `roll`) or a rolled line (`"+110 to maximum Life"`, the tier and roll that give exactly that). For a cluster jewel, give its enchant as implicits (`["Adds 8 Passive Skills", "Added Small Passive Skills grant: 12% increased Fire Damage"]`) and its notables can be added. Read-only.
 
@@ -86,7 +88,7 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 
 ### Skill gems and links (10)
 - `list_skill_groups` — every socket group with active gems and supports (each with its 1-based `index`, name, level, quality), slot, isMainSkill flag; `detail: "full"` adds gem ids and colors.
-- `lookup_gem` — gem metadata by name (tags, isSupport, awakened flag).
+- `lookup_gem` — gem metadata by name (tags, isSupport, awakened flag), with PoB's `description` and `stats` lines.
 - `list_available_supports` — every support gem in the data tables, optionally filtered by active-skill tags.
 - `swap_gem` — replace a gem in a group and return the diff, without changing the build (milliseconds).
 - `compare_supports` — identifies the weakest support in a group, ranks 1-10 candidate replacements; a candidate PoB refuses gets its own `error`.
@@ -99,7 +101,7 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 ### Configuration & scenarios (6)
 - `get_config` — every config var grouped into 8 sections (Combat, Enemy, Map, Skill Options, etc.) with type metadata.
 - `set_config` — permanently change config (with config-only undo).
-- `list_scenarios` — the built-in presets of both games (or of `game`): PoE1 `mapping`, `map_boss`, `pinnacle_boss`, `uber_boss`, `no_buffs`, `delirium`; PoE2 the same without `delirium`, plus `boss_debuffed`.
+- `list_scenarios` — the built-in presets of both games (or of `game`): PoE1 `mapping`, `map_boss`, `pinnacle_boss`, `uber_boss`, `no_buffs`, `delirium`; PoE2 the same without `delirium`, plus `boss_debuffed`. They set config options only: flasks and charms turned on in the build stay on and can still count (`set_flask_active`, or `flasks` in `evaluate_changes`, turns them off).
 - `simulate_scenario` — a preset's stats and diff, without changing the build.
 - `compare_scenarios` — DPS/EHP across 2-6 scenarios in one call; a scenario PoB refuses gets its own `error`.
 - `toggle_buffs` — friendly-named on/off for buffs (`onslaught`, `fortify`, etc.).
@@ -109,7 +111,7 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 - `apply_changes` — `{ variant }`: commit one `evaluate_changes` variant exactly as written (nodes by name or id, masteries, items, gem ops, config, main skill) as a single undoable step; its stats are the ones `evaluate_changes` reported. The whole variant is checked first (unknown or unreachable node, bad gem name or index, item that does not fit, unknown config key → refused, nothing changes). **Mutates** (undoable; kept by `export_build`; replayed after an engine crash). Returns the nodes added / removed, points and the stat diff.
 - `diagnose_build` — read-only sweep: uncapped resists, low EHP, mana sustain, missing crit/accuracy, low-level main gem, etc. Filterable by `defense`/`offense`/`qol`/`balance`. Returns `{ checks }`.
 - `stat_weights` — what each mod line is worth to this build: every line (default: a generic pack of 37 single-roll offence/defence/sustain mods) is added on its own as a custom modifier (PoB's Custom modifiers box; existing custom modifiers kept) and each requested stat's change is measured through PoB's calculator. Returns `weights` ranked by `rankBy` (default CombinedDPS) with `delta` and `pct` per stat, and `unparsed` for lines PoB's mod parser cannot use. Lines act as global modifiers. Read-only, ~5 ms a line.
-- `suggest_upgrades` — measures each item slot's DPS+EHP contribution by emptying it (read-only: gear, flasks, passive-tree jewel sockets, abyssal sockets, shown Wickerman / graft slots), ranks by upgrade priority (inactive flask slots, flasks adding nothing to DPS/EHP and empty jewel / abyssal sockets are listed unranked with a `note`); the first `modSlots` supported slots (default 3, up to 10; or the given `slot`) get `suggestedMods` from PoB's own weighted trade query generator (`{ mod, weight }`, weight = stat-score gain per point, listed by a typical roll's gain; grafts and tinctures from PoB's graft / tincture mods), about 0.5-1 s a slot; Wickerman slots get `suggestedViscera` (the best Viscera parts, `{ name, score }`) instead (an empty one only when asked for with `slot`). Returns `{ suggestions, modsNote? }`.
+- `suggest_upgrades` — ranks item slots by what a realistic better item would add (read-only). For gear, weapons and jewels it makes a benchmark: a new rare on the present item's base (quality, sockets, runes and anoint kept) with the 3 prefixes and 3 suffixes (jewels 2 and 2) that help this build most there, each at the third-best tier the character's level allows and the middle roll. `gain` is what that item adds over the present one (`score` = DPS % + half of the EHP %, `dps` / `ehp` with percentages); a score of 0 or less means the present item is already as good. `benchmark` lists its mods with their own worth (left out, with a `note`, where the finished item measures differently from the estimate the mods were picked with), or `sameModsAs` an earlier slot, and `warnings` (a resistance falls below its cap, attributes missing); an empty gear slot is ranked on a base chosen for the build (`baseChosen`); with `slot` it also has the `itemText` to try in `compare_items` / `evaluate_changes`. `dpsContribution` / `ehpContribution` are what the present item gives now. Flasks, charms, limbs, grafts, Viscera and empty jewel / abyssal sockets are listed after the ranked slots with a `note`; the first `modSlots` supported slots (default 3, up to 10; or the given `slot`) get `suggestedMods` from PoB's own weighted trade query generator (`{ mod, weight }`, weight = stat-score gain per point, listed by a typical roll's gain; grafts and tinctures from PoB's graft / tincture mods), about 0.5-1 s a slot; Wickerman slots get `suggestedViscera` (the best Viscera parts, `{ name, score }`) instead (an empty one only when asked for with `slot`). Returns `{ benchmark, suggestions, suggestedModsFrom?, modsNote? }`; `benchmark` states the rule, item level included.
 - `snapshot_and_compare` — `take` / `list` / `compare` named stat snapshots across a session.
 - `compare_builds` — `{ source, against? }`: the loaded build (a) against another build (b; anything `load_build` takes), or `against` (a) against `source` (b). The other build runs in a short-lived second engine (a few seconds); the loaded build is untouched. Returns `meta`, `stats` (a, b, delta, pct), `tree` (nodes only in a / only in b), `items` by slot (mod lines only in a / b), `gems` (supports added / removed, level changes, main skill) and differing `config`. Read-only.
 - `undo_last_change` — pops the undo stack (works for swap_item/unequip_item/set_config/allocate_nodes/deallocate_nodes/apply_changes/create_socket_group/delete_socket_group/set_main_skill/set_character_level/set_ascendancy/set_flask_active/set_attribute_nodes/convert_tree_to_latest; what-if tools push nothing).
@@ -126,22 +128,77 @@ Builds come only from what you give the server (a PoB code, XML, pobb.in or past
 - `generate_trade_search` — PoB's "weighted search" for a gear or flask slot (`flaskType` picks the kind of flask; an inactive flask slot is evaluated active), a jewel or abyssal socket: every candidate mod is simulated on the build to get a weight, and you get a pathofexile.com trade URL sorted by weighted sum (highest first). Options mirror PoB's dialog (trade type, corrupted/eldritch/scourge/talisman mods, influences, max price/level, sockets/links); `weightAdjustments` replace/add/remove weights (pinned against the 36-filter cap), `requiredMods` are hard minimums, `minWeightedSum` overrides PoB's default. `unique: "Watcher's Eye" | "Pearl of Tsoatha" | "Megalomaniac"` searches those uniques as PoB's "Other trades" rows do (Megalomaniac weighs cluster notables as passive nodes). Grafts (3.27 trees) and tinctures are searched by the base type of the item in the slot (PoB's trade data has no category for them); a Wickerman slot (3.30 trees) returns the Viscera parts that fit it, ranked by `statWeights`, instead of a URL; cluster jewels have no weighted search. Read-only, takes a few seconds.
 - `search_trade_mods` — find trade stat ids for a slot by text (`"life"`, `"fire resistance"`), for use in `requiredMods` / `weightAdjustments`; with `unique` it lists Watcher's Eye mods, Megalomaniac notables or Pearl of Tsoatha's support filters.
 
+### More detail on arguments and replies
+
+The tool definitions an assistant always has loaded are kept short. This list completes them and the notes above, by tool.
+
+**What-ifs and searches**
+- **`evaluate_changes` / `apply_changes`** apply a variant in this order: config, gems, items, flasks, nodes and masteries, main skill. Numbers are rounded to 2 decimals (4 significant digits below 1). A call may use at most 200 different node names; ids are not limited. A node name is looked up among the nodes the change can apply to (unallocated ones for `allocate`, allocated ones for `deallocate`). `base` is always the build as it is, so a variant with `mainSkill` shows the difference to the current main skill: compare such variants with each other, or add one with only `mainSkill` as the baseline. A mastery removed by the same variant's deallocations is refused, and so is `mainSkill` together with an item or node that may add or remove a granted skill group. PoE2: `levelChanged` `[{ change, from, to }]` lists gems whose kept level the new gem does not have (it gets its natural maximum).
+- **`apply_changes`** also refuses gem changes in a group granted by an item or the passive tree. It returns `added` in the order the nodes joined the tree, `removed`, the `masteries` given an effect and the `mainSkill` / `statSet` when set.
+- **`simulate_passive_change`** takes at most 50 nodes in each list. One allocation is answered by PoB's calculator; every other request is applied, recalculated and restored exactly.
+- **`find_best_next_nodes`** gives per row `pointsCost`, `delta`, `deltaPerPoint`, `path` (tree side first) and `tradeoffs` (losses in damage when you optimise defence, and the other way round). Nodes that need a full recalculation (cluster jewel nodes, sockets with a jewel, nodes that grant a skill) are limited to the 8 cheapest per call; the others are in `skipped` with their points and the reason.
+- **`find_worst_allocated_nodes`** gives `lossIfRemoved`, `pointsRefunded`, `lossPerPoint` and `removedNodes` (at most 25 listed; `removedNodeCount` is the total). Slow nodes are limited to 8 per call. They are picked by `minLossEstimate`, the largest loss among the measured nodes that would go with them; it is an estimate, not a bound. Nodes without an estimate are picked by the largest refund.
+- **`plan_passive_points`**: each step has `node`, `path`, `points`, `pointsUsed`, `gain`, `gainPerPoint` and the focus stats `after` it; `nodeIds` lists all nodes in the order they join. `stoppedEarly` says why fewer points were used, `skippedSlow` counts nodes over the limit for full recalculations.
+- **`plan_respec`**: `removed` and `added` are net, with `removedCount` / `addedCount`; `points` also has `refunded`, `spent`, `max` and `ascendancy`. A target equal to the tree gives `unchanged: true`. PoE2: kept nodes stay in their weapon set; two options of one choice are refused.
+- **`compare_items`** equips each candidate as `swap_item` would, so an off-hand or abyss jewels it cannot keep are emptied. With `activate: true` the result has `activated: true`, and the baseline is still the build as it is. PoE2: a candidate that leaves more charms active than the build has charm slots gets an `error`.
+- **`stat_weights`**: `delta` is the absolute change, `pct` the change in % of the present value. PoE2 has its own default pack of 43 lines (Spirit, deflection, block, stun threshold, recoup, extra damage, critical hits, skill levels; no suppression).
+- **`suggest_upgrades`**: rows have `kind` (`gear`, `flask`, `treeJewel`, `abyssal`, `treeGated`; PoE2 also `charm`, `jewel`, `limb`), `parentSlot`, `active`, `currentItemName`, `empty`. `suggestedMods` weights are for FullDPS 1 + TotalEHP 0.5 and are listed by what a typical roll gains. At most 16 tree jewel sockets are measured per call. PoE2: emptying a belt is measured with the charms past the remaining charm slots turned off (the row says so).
+
+**Gems**
+- **`swap_gem`**: the new gem keeps the old one's level, quality and corruption unless given. PoE2: `levelChanged` as above, and `supersedes` / `supersededBy` name supports of the same family that it replaces or that replace it.
+- **`compare_supports`**: the weakest support is the enabled one whose removal costs the least CombinedDPS. Candidates go in at level 20 / quality 20 (PoE2: their one level, quality 0).
+- **`evaluate_gem_levels`**: a level PoB refuses has an `error` and null `dps`. A PoE2 support has one level and gets `[1]` with a `note`.
+- **`find_optimal_links`**: up to 330 combinations of the best `topN` supports are all tried; beyond that the search tries the best ones and improves them by swapping pairs, at most 550 combinations. Awakened gems are left out. Supports go in at their natural maximum level, at most 20 (3 for Empower), quality 20. `search` says how the search ran, `singleSupportDPS` lists each support alone, `topAlternatives` the next best combinations with their `speed`, and `mainGroup` the group that was replaced. PoE2: supports go in at their one level and quality 0. The search never combines two supports of a family, refuses locked ones that do, and also tries the other members of each chosen family (`search.familySwapsEvaluated`). A disabled skill gem is evaluated as enabled, without its corruption (`note`). A meta gem is refused as `activeSkill`. `lineageConflict` lists lineage supports that another group also uses (PoB allows one of each).
+- **`lookup_gem`** on PoE2 adds `gemType`, `family` / `familyIds`, `tier` (Pierce II = 2), `gemTier`, `weaponRequirements`, `isLineage`, `isMeta`, `statSets` and `spiritReservation`. `list_skill_groups` and `get_skill_breakdown` show the same fields where they apply, plus `superseded`, `corrupted` / `corruptLevel` and the chosen `statSet`; `errMsg` is PoB's own complaint about a gem.
+- **`create_socket_group`**: the level defaults to 20 on PoE1 and to the gem's natural maximum on PoE2, the quality to 0. PoE2 `warnings`: a lineage support used more than once, or more skill groups than skill slots.
+
+**Items and slots**
+- **`list_equipped_items`** / **`list_valid_slots`**: the Wickerman slots (`Head`, `Body`, `Arm`, `Leg`) show only on 3.30 trees and `Graft 1` / `Graft 2` only on 3.27 trees. An item in a slot PoB hides on this tree is listed with `hidden: true` and a note saying whether PoB still counts it; `unequip_item` removes it. A mod's `range` is the unrolled range, before catalysts, corruption and other scaling. PoE2 rows have a `kind` (`gear`, `flask`, `charm`, `gearJewelSocket`, `treeJewel`, `treeCharmSocket`), and items list `runeSockets` / `runes` (one per socket, `"None"` when empty), `jewelSockets`, `charmSlots`, `spirit`, and `sanctified` / `twiceCorrupted` / `desecrated` when set.
+- **`set_weapon_set`** returns `selectedWeaponSet` (your choice) and `effectiveWeaponSet` (what PoB counts). They differ when a PoE2 main skill is tied to one weapon set.
+- **`swap_item`**: the replaced item stays in the build's item list, unequipped, until you undo, reset or load a build. Viscera text copied from the game starts with `Item Class: Viscera` and needs no `Rarity:` line. PoE2 text may start with an `Item Class:` line and carry `Sockets: S S` with `Rune:` lines, `Sockets: J`, `Charm Slots:` and `Spirit:`.
+- **`get_item_text`** uses PoB's default quality (20 for armour and weapons). PoE2 weapon and armour bases come with every rune socket the base can have.
+- **`list_item_mods`**: `tier` 1 is the best of `tiers` in its family, whatever the item level. Delve and harvest mods are left out too, and desecrated mods on PoE2. `prefixLimit` / `suffixLimit` are those of a rare item.
+- **`build_item`** lists each affix with its tier, and `warnings` for lines PoB does not model.
+
+**Passive tree and character**
+- **`get_passive_tree`** `masteries` adds `masteryOptions`: per mastery node its id, name, whether it is `allocated`, the chosen `effect`, the `points` it would cost or `reachable: false`, and its `options`. A name lists at most 12 masteries, allocated ones first, then the cheapest.
+- **`allocate_nodes`** takes at most 50 nodes and 20 masteries, masteries after the nodes. A request of only masteries that already have their effect is `unchanged`. PoE2: `weaponSetChanged` lists weapon-set nodes that a main-tree path moved to the main tree, `attributeChanged` attribute nodes that the allocation switched, `removed` nodes of another option of a choice.
+- **`convert_tree_to_latest`** returns `lostNodes`, `changedNodes` (renamed), `droppedMasteries` and `droppedTattoos`. PoE2 has `droppedAttributeChoices` (with `droppedAttributeChoiceCount` and `droppedAttributeChoicesOmitted`) instead of tattoos, `campaignNote` when the new tree holds the campaign rewards as nodes, and `classChanged` / `ascendancyChanged` when the new tree lacks the class or ascendancy.
+- **`set_character_level`** and **`set_ascendancy`** report `unchanged` when nothing changes. The level turns off PoB's automatic level, so it stays when passives change; the enemy level in the calculations follows it. Bloodlines need a 3.25 or newer tree.
+
+**Comparisons, trade and configuration**
+- **`compare_builds`**: `delta` is b - a and `pct` is in % of a. PoE2: `meta` has the `weaponSet` each main skill uses, `tree.points` counts the shared passives plus the largest weapon set, `weaponSetChanges` / `attributeChanges` list nodes both builds have in another weapon set (null: the main tree) or with another choice, `granted` marks passives given by items, rune sockets are `S` in `sockets`, and `runes` `{ a, b }` shows different runes.
+- **`generate_trade_search`**: `statWeights` default to FullDPS 1 and TotalEHP 0.5. PoB's query holds at most 36 filters; mods you set with `weightAdjustments` always keep their place. An influence is required on the item; PoB 2.68 and newer give it no weight. Scourge mods are weighed by default only in Standard and Hardcore; eldritch implicits exist on body armour, helmets, gloves and boots, talisman implicits on amulets. A weapon slot of the set the build does not use is refused, because every mod there would weigh 0. PoE2: an empty `Flask 1` / `Flask 2` is weighed on a blank flask (`testBase`).
+- **`search_trade_mods`**: for single PoE1 resistances and attributes the pseudo total comes first (`preferred: true`) and the others name it in `preferredTradeId`. PoE2 lists rune mods as type `Rune`, and pseudo ids only work in `requiredMods`.
+- **`get_config`** `detail: "campaign"` (PoE2) also shows `ignoredOptions`: saved campaign options that this PoB version ignores.
+- **`diagnose_build`** on PoE2 also reports switched-off campaign rewards, equipment that does not count, Spirit or Mana reserved past the pool, a missing evade, deflect or block chance, and a stun threshold no higher than maximum Life.
+- **`export_build`** returns the summary, XML or code as its first text part and `{ "game": ... }` as the second.
+- **`snapshot_and_compare`** keeps stats only (no items or tree), until a build is loaded or reset, or the engine is reloaded.
+
 ## Setup
 
 This server requires:
 
 1. **Path of Building** for your game, installed locally: Path of Building Community for Path of Exile 1 (<https://pathofbuilding.community/>; Windows default `%APPDATA%\Path of Building Community\`), and/or Path of Building Community (PoE2) for Path of Exile 2 (<https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2>; Windows default `%APPDATA%\Path of Building Community (PoE2)\`).
-2. **Node.js 20+**.
+2. **Node.js 20+** (includes npm), and **Git** on your `PATH`.
 3. **LuaJIT (5.1 ABI)**, installed separately — the Windows PoB installer does **not** include `luajit.exe` (see [`README.md`](./README.md#prerequisites) for install commands).
 
-To run the server in your MCP client, add this to `claude_desktop_config.json` (Claude Desktop), or for Claude Code run `claude mcp add pob -- npx -y pob-mcp-server` (env vars go before the name: `claude mcp add --env POB_PATH=... pob -- npx -y pob-mcp-server`):
+### Install
+
+The server is not published on the npm registry; npm installs it from GitHub into a folder of its own and builds it there. Run this in PowerShell (Windows) or a terminal (macOS, Linux):
+
+```bash
+npm install --prefix "$HOME/pob-mcp-server" --allow-git=root github:DaAwesomePwner/PathOfBuilding-MCP
+```
+
+To run the server in your MCP client, add this to `claude_desktop_config.json` (Claude Desktop: **Settings → Developer → Edit Config**). Write the full path to `server.js`; on macOS it is `/Users/you/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js`, on Linux `/home/you/…`:
 
 ```json
 {
   "mcpServers": {
     "pob": {
-      "command": "npx",
-      "args": ["-y", "pob-mcp-server"],
+      "command": "node",
+      "args": ["C:\\Users\\you\\pob-mcp-server\\node_modules\\pob-mcp-server\\dist\\server.js"],
       "env": {
         "POB_PATH": "C:\\Users\\you\\AppData\\Roaming\\Path of Building Community"
       }
@@ -150,9 +207,19 @@ To run the server in your MCP client, add this to `claude_desktop_config.json` (
 }
 ```
 
+For Claude Code, run:
+
+```bash
+claude mcp add --scope user pob -- node "$HOME/pob-mcp-server/node_modules/pob-mcp-server/dist/server.js"
+```
+
+(To set env vars, add each as `--env POB_PATH=...` **before** `--scope user`, not directly before the name `pob`.)
+
+**Update:** run the install command again and restart the client. **Remove:** `claude mcp remove --scope user pob` or delete the `"pob"` entry from the Desktop config, then delete the `pob-mcp-server` folder in your home folder. [`README.md`](./README.md#quick-start) covers `cmd.exe`, a `node` that Claude Desktop cannot find, and the other details.
+
 `POB_PATH` (and `POB2_PATH` for Path of Exile 2) is optional. Paths resolve per game as **env var → saved config → auto-detect** (standard install folder, the installer's registry entry, common LuaJIT locations, `PATH`). If nothing is found the server still starts: just tell Claude where PoB is installed and it calls `configure_pob_path`, which saves the path to `%APPDATA%\pob-mcp-server\config.json` (macOS `~/Library/Application Support/pob-mcp-server/`, Linux `~/.config/pob-mcp-server/`).
 
-Restart Claude Desktop. You should see `pob` appear in the MCP tools indicator and 63 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
+Quit Claude Desktop completely and start it again. You should see `pob` appear in the MCP tools indicator and 65 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
 
 ### Environment variables
 
@@ -188,7 +255,7 @@ A user prompt to Claude like *"Here's my build code: `eNrtPGtv28b...` — what's
 1. `load_build({ source: "eNrtPGtv28b..." })` — Claude pastes the code in.
 2. `get_stats({})` — sanity check on baseline stats.
 3. `diagnose_build({})` — see if anything jumps out (uncapped resist, low EHP, bad mana, etc.).
-4. `suggest_upgrades({})` — unequip-and-measure sweep across every slot, plus PoB's trade-weighted mods for the 3 highest-priority slots (~2 s).
+4. `suggest_upgrades({})` — every slot ranked by what a realistic better item would add, plus PoB's trade-weighted mods for the 3 highest-priority slots (~5 s; ~10 s on a large PoE2 build).
    `stat_weights({})` — what a typical roll of each common mod is worth to this build.
 5. `list_equipped_items({})` — pull mod text on the slot it flagged.
 6. Claude reasons about *what mods* would help and replies with a prioritized recommendation.
@@ -275,6 +342,15 @@ compare_items({ slot: "Body Armour", items: [<build_item text>, <get_item_text t
 ```
 
 A mod that cannot roll on the base (`LocalIncreasedPhysicalDamagePercent1` on body armour), a fourth prefix, two mods of one group or a tier above the item level is refused with the reason.
+
+To see which unique or anoint would help most, let the server try them all:
+
+```
+find_best_for_slot({ slot: "Amulet", kind: "anoint", limit: 5 })
+// -> { equipped: { name, base, anoint: { name: "Prodigal Perfection", recipe: "...", worth: { delta: 43254.99, pct: 4.44, ... } } },
+//      results: [{ name: "Divine Judgement", recipe: "Sepia Oil + Teal Oil + Black Oil", delta: 16863.14, pct: 1.73, ... }, ...], leftOut: [...], use: "..." }
+get_item_text({ slot: "Amulet", anoint: "Divine Judgement" })   // -> { text } for swap_item
+```
 
 To shop for an upgrade on the trade site:
 
@@ -424,7 +500,7 @@ A tool or argument the call's game does not have is refused with the game to pas
 | `Build code is too short to be a real PoB build` | You probably pasted only the URL prefix or a fragment. |
 | `Item text must start with a "Rarity: ..." line` | Use the PoB *Copy* button (right-click → Copy item) — gives the exact format. |
 | Stats look wrong after lots of mutations | Run `reset_build` to revert to the originally loaded state. |
-| MCP server doesn't appear in Claude | Check the JSON config syntax, the absolute paths, and that `dist/server.js` exists (`npm run build`). Then restart Claude Desktop. |
+| MCP server doesn't appear in Claude | Check the JSON config syntax, the absolute paths, and that `dist/server.js` exists (run the [install command](#install) again, or `npm run build` in a clone). Then restart Claude Desktop. |
 
 Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 
@@ -433,6 +509,6 @@ Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 - **Add a new tool**: extend `bridge.lua` with a new dispatch case → expose it in `BuildSession` (preferably routed through `withLock`) → register a Zod-validated entry in `server.ts` with `tools.engine(...)` (the handler receives the live `BuildSession`). Pattern is identical for all engine-backed tools.
 - **Add a scenario preset**: append to `SCENARIO_PRESETS` in `build-session.ts` — `simulate_scenario` and `list_scenarios` pick it up automatically.
 - **Tune performance**: set `POB_TIMING=1` and inspect the per-command histogram. `bridge.getStats` and `bridge.exportXML` dominate; everything else is sub-100ms typically.
-- **Pull upstream PoB updates**: `git fetch upstream && git merge upstream/dev`. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
+- **New PoB releases**: let Path of Building update itself, then call `reload_engine`. This repository holds no copy of PoB to merge. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
 
-That's the whole picture: 63 tools, three layers, deterministic state, and a real PoB engine behind every number.
+That's the whole picture: 65 tools, three layers, deterministic state, and a real PoB engine behind every number.

@@ -38,7 +38,7 @@ import type { ProbeVariant } from '../src/probe.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { tradeQueryCommand } from '../src/trade-search-command.js';
 import { buildTradeSearch } from '../src/trade-search-response.js';
-import { UserError } from '../src/validation.js';
+import { MAX_ITEM_TEXT, UserError, validateItemText } from '../src/validation.js';
 import { pobSourceHas, setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
@@ -187,6 +187,73 @@ async function committedStats(session: BuildSession): Promise<Stats> {
 }
 
 // ---------------------------------------------------------------------------
+
+/** The full text get_item_text gives for every unique Path of Building has passes the item text checks. */
+async function checkUniqueTexts(bridge: LuaBridge): Promise<string> {
+  const { results } = await bridge.send<{ results: Array<{ name: string; base: string }> }>({ cmd: 'itemSearch', query: '', kind: 'unique', limit: 100_000 });
+  const names = new Set(results.map((u) => `${u.name}, ${u.base.replace(/ \(.*\)$/, '')}`));
+  let longest = 0;
+  for (const unique of names) {
+    const { text } = await bridge.send<{ text: string }>({ cmd: 'itemText', unique });
+    validateItemText(text);
+    longest = Math.max(longest, text.length);
+  }
+  assert(names.size > 400 && longest > 10_000, `${names.size} uniques, longest ${longest}`);
+  return `${names.size} uniques, the longest ${longest} characters`;
+}
+
+/** Listed mod lines carry the value PoB uses and the unrolled range; one bad item text refuses only its own variant. */
+async function testItemTexts(bridge: LuaBridge): Promise<void> {
+  log('Item texts: rolled lines, bad texts per variant, every unique accepted');
+  const session = await primedSession(bridge);
+  const base = await state(session, bridge);
+  await session.swapItemWithDiff('Ring 1', ['Rarity: RARE', 'Rolled Loop', 'Ruby Ring', 'Catalyst: Flesh', 'CatalystQuality: 20', 'Implicits: 1',
+    '{range:0.5}+(20-30)% to Fire Resistance', '{tags:life}{range:0.2}+(30-50) to maximum Life', '{range:0.25}Adds (2-6) to (8-16) Cold damage to Attacks',
+    '{corruptedRange:1.2}{range:0}+(20-30) to Strength', '+11 to Dexterity'].join('\n'));
+  const listed = (await session.listEquippedItems()).find((i) => i.slot === 'Ring 1')!;
+  const lines = (mods: Array<{ line: string; range?: string }>) => JSON.stringify(mods.map((m) => (m.range === undefined ? [m.line] : [m.line, m.range])));
+  assert(lines(listed.implicits) === '[["+25% to Fire Resistance","(20-30)"]]', `implicits: ${lines(listed.implicits)}`);
+  // The life line is scaled by the catalyst (34 x 1.2), the Strength line by its corruption (20 x 1.2).
+  assert(lines(listed.explicits) === JSON.stringify([['+40 to maximum Life', '(30-50)'], ['Adds 3 to 10 Cold damage to Attacks', '(2-6), (8-16)'],
+    ['+24 to Strength', '(20-30)'], ['+11 to Dexterity']]), `explicits: ${lines(listed.explicits)}`);
+  const inSlot = (await session.getItemInSlot('Ring 1'))!;
+  assert(lines(inSlot.explicits) === lines(listed.explicits) && lines(inSlot.implicits) === lines(listed.implicits) && /\(30-50\) to maximum Life/.test(inSlot.raw ?? ''), 'get_item_in_slot');
+  const plain = ['Rarity: RARE', 'Plain Loop', 'Ruby Ring', 'Implicits: 1', ...[...listed.implicits, ...listed.explicits].map((m) => m.line)].join('\n');
+  const same = await session.compareItems('Ring 1', [plain, plain]);
+  assert(same.candidates[0].error === null && Object.keys(same.candidates[0].diff).length === 0, `rolled lines vs PoB: ${JSON.stringify(same.candidates[0].diff)}`);
+  await session.undoLastChange();
+
+  // Lines switched off in Path of Building, which it does not count, are marked; the others have no such field.
+  await session.swapItemWithDiff('Ring 1', ['Rarity: RARE', 'Muted Loop', 'Ruby Ring', 'Implicits: 1', '{disabled}{range:0.5}+(20-30)% to Fire Resistance',
+    '{disabled}{range:0.2}+(30-50) to maximum Life', '{disabled}+11 to Dexterity', '+12 to Strength'].join('\n'));
+  for (const item of [(await session.getItemInSlot('Ring 1'))!, (await session.listEquippedItems()).find((i) => i.slot === 'Ring 1')!]) {
+    const marked = [...item.implicits!, ...item.explicits!].map((m) => ('disabled' in m ? [m.line, m.disabled] : [m.line]));
+    assert(JSON.stringify(marked) === '[["+25% to Fire Resistance",true],["+34 to maximum Life",true],["+11 to Dexterity",true],["+12 to Strength"]]', `switched off lines: ${JSON.stringify(marked)}`);
+  }
+  await session.undoLastChange();
+
+  // A unique lists the lines of its selected variants only (one or more variants, variant groups, base variants); get_item_text names them.
+  for (const [slot, unique] of [['Belt', 'Byrnabas'], ['Belt', 'Mageblood'], ['Body Armour', "Atziri's Splendour, Sacrificial Regalia"], ['Body Armour', 'Morior Invictus, Grand Regalia']]) {
+    const text = await session.readItemData<{ text: string; implicits?: string[]; mods?: string[] }>({ cmd: 'itemText', unique });
+    await session.swapItemWithDiff(slot, text.text);
+    const want = JSON.stringify([text.implicits ?? [], text.mods ?? []]);
+    for (const item of [(await session.getItemInSlot(slot))!, (await session.listEquippedItems()).find((i) => i.slot === slot)!]) {
+      const got = JSON.stringify([item.implicits!.map((m) => m.line), item.explicits!.map((m) => m.line)]);
+      assert(got === want, `${unique}: ${got} instead of ${want}`);
+    }
+    await session.undoLastChange();
+  }
+
+  const bad = [`${RING}\n${'filler line\n'.repeat(MAX_ITEM_TEXT / 12)}`, '', 'no rarity line', 'Rarity: RARE\nLost Loop\nNo Such Base'];
+  const errors = [/^Item text is too long/, /^Item text is empty$/, /must start with a "Rarity: /, /could not parse/i];
+  const { results } = await session.probeNamed({ stats: STATS, variants: [...bad, RING].map((itemText) => ({ items: [{ slot: 'Ring 1', itemText }] })) });
+  assert(errors.every((re, i) => re.test(results[i].error ?? '') && results[i].userError === true) && results[4].error === undefined && typeof results[4].stats.Life === 'number',
+    `variants: ${JSON.stringify(results.map((r) => r.error))}`);
+  const { candidates } = await session.compareItems('Ring 1', [...bad, RING]);
+  assert(errors.every((re, i) => re.test(candidates[i].error ?? '')) && candidates[4].error === null, `candidates: ${JSON.stringify(candidates.map((c) => c.error))}`);
+  assertSameState('after the item texts', await state(session, bridge), base);
+  log(`  ok (${await checkUniqueTexts(bridge)})`);
+}
 
 async function test1Slots(bridge: LuaBridge): Promise<void> {
   log('Test 1: PoE2 slots, listings and refusals');
@@ -817,6 +884,15 @@ async function test5Mcp(): Promise<void> {
     await call('undo_last_change');
     assert(sw.ignoredMods === undefined, 'a clean item has no ignoredMods');
 
+    await call('swap_item', { slot: 'Ring 1', itemText: RING.replace(/^.*maximum Life$/m, '{disabled}$&') });
+    const muted = (await call('list_equipped_items')).items.find((i: any) => i.slot === 'Ring 1');
+    const mutedToo = (await call('get_item_in_slot', { slot: 'Ring 1' })).item;
+    for (const item of [muted, mutedToo]) {
+      const off = [...item.implicits, ...item.explicits].filter((m: any) => 'disabled' in m);
+      assert(off.length === 1 && off[0].disabled === true && /maximum Life/.test(off[0].line), `a switched off line over MCP: ${JSON.stringify(item)}`);
+    }
+    await call('undo_last_change');
+
     const on = await call('set_flask_active', { slot: 'Charm 2', active: true });
     assert(on.status === 'activated' && on.game === 'poe2' && on.itemType === 'Charm', `set_flask_active: ${JSON.stringify(on).slice(0, 300)}`);
     const after = await call('list_valid_slots');
@@ -834,7 +910,7 @@ async function test5Mcp(): Promise<void> {
 
 async function main(): Promise<void> {
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1Slots, testWeaponResolution, test2Charms, testEmptiedCharms, test3Parity, test4Restores]) {
+  for (const test of [testItemTexts, test1Slots, testWeaponResolution, test2Charms, testEmptiedCharms, test3Parity, test4Restores]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {

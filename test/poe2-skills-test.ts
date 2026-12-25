@@ -347,7 +347,21 @@ async function test1GemData(bridge: LuaBridge): Promise<void> {
   const arrow = await session.getGemByName('Lightning Arrow');
   assert(arrow.weaponRequirements === 'Bow' && arrow.gemType === 'Attack', `Lightning Arrow data: ${JSON.stringify(arrow)}`);
 
+  // lookup_gem's text: what PoB's gem tooltip says, without colour codes; a support's drawback is there.
+  for (const [name, wanted] of [
+    ['Hourglass', [/Cooldown Time: 10\.00 sec/, /Supported Skills have a Cooldown of 10 seconds/]],
+    ['Lightning Arrow', [/^Projectile:$|^Beam:$/m, /Attack Damage/]],
+    ['Essence Drain', [/Chaos Damage/]],
+  ] as Array<[string, RegExp[]]>) {
+    const gem = await session.getGemByName(name, true);
+    const text = (gem.stats ?? []).join('\n');
+    assert(gem.statsError === undefined && (gem.description?.length ?? 0) > 20 && wanted.every((re) => re.test(text)), `${name} text: ${JSON.stringify(gem)}`);
+    assert([gem.description!, ...gem.stats!].every((l) => l.length <= 303 && !/\^\d|\^x[0-9A-F]{6}|\n/i.test(l)) && gem.stats!.length <= 40, `${name} lines: ${text}`);
+  }
+  assert(pierce2.description === undefined && pierce2.stats === undefined, 'gem text only when asked for');
+
   const all = await session.getAvailableSupports();
+  assert(all.every((s) => s.description === undefined && s.stats === undefined), 'the support list stays short');
   const forArrow = await session.getAvailableSupports(undefined, false, 'Lightning Arrow');
   assert(forArrow.length > 0 && forArrow.length < all.length, `activeSkill filter: ${forArrow.length} of ${all.length}`);
   assert(forArrow.some((s) => s.name === 'Pierce II') && forArrow.every((s) => s.isSupport), 'Pierce II supports Lightning Arrow');

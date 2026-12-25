@@ -311,18 +311,15 @@ export function registerStatWeights(tools: ToolRegistrar): void {
     'stat_weights',
     {
       description:
-        'What each mod line is worth to this build, from Path of Building\'s own calculator: every line is added on its own as a custom modifier ' +
-        '(PoB\'s "Custom modifiers" box; existing custom modifiers are kept) and the change of each requested stat is measured. ' +
-        `Default lines: a generic pack of ${DEFAULT_STAT_WEIGHT_MODS.length} single-roll offence/defence/sustain mods (life, ES, resistances, damage types, crit, speed, charges, gem levels, attributes); ` +
-        `Path of Exile 2: its own pack of ${POE2_DEFAULT_STAT_WEIGHT_MODS.length} in PoB-PoE2's wording (Spirit, deflection, block, stun threshold, recoup, extra damage, critical hit chance / damage bonus, skill levels per skill kind; no suppression). ` +
-        'Returns `weights` ranked by the rankBy stat\'s change (delta = absolute change, pct = % of base), and `unparsed`: lines PoB\'s mod parser cannot use ' +
-        '(reported instead of shown as worth zero). Lines are global modifiers (local weapon/armour mods count as global). Read-only; about 5 ms a line.',
+        'What single mod lines are worth to this build: each line is added on its own as a custom modifier, and the change of each stat is measured and ranked. Use it to judge which mods to look for; compare whole items with compare_items. ' +
+        'The build is not changed. `unparsed` lines were not measured, as Path of Building cannot read them: that does not mean they are worth nothing. ' +
+        'Every line counts as a global modifier, also a local weapon or armour mod.',
       inputSchema: {
         mods: z.array(z.string().min(1).max(MAX_MOD_LINE_LENGTH)).max(MAX_STAT_WEIGHT_MODS).optional()
-          .describe('Item-style mod lines, one modifier each, e.g. "+50 to maximum Life", "10% increased Cold Damage", "+1% to Critical Strike Chance" (PoE2: "+1% to Critical Hit Chance"). Default: the generic pack of the game of the build.'),
+          .describe('E.g. "+50 to maximum Life", "+1% to Critical Strike Chance" (PoE2: "Critical Hit Chance"). Default: common single mods for offence, defence and sustain of the game.'),
         stats: z.array(z.string().min(1).max(64)).max(MAX_STAT_WEIGHT_STATS).optional()
-          .describe(`PoB stat names to measure (default ${DEFAULT_STAT_WEIGHT_STATS.join(', ')}).`),
-        rankBy: z.string().min(1).max(64).optional().describe('Stat to rank by (default CombinedDPS); added to stats when missing.'),
+          .describe(`Stat keys (default ${DEFAULT_STAT_WEIGHT_STATS.join(', ')}).`),
+        rankBy: z.string().min(1).max(64).optional().describe('Default CombinedDPS.'),
       },
     },
     async (args, session, { game }) => compactStatWeights(await computeStatWeights(session, args, game)),

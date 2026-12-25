@@ -111,6 +111,8 @@ async function checkKeys(game: Game, session: BuildSession): Promise<void> {
   log(`  ${game}: ${presets.length} presets and ${Object.keys(BUFF_KEY_MAPS[game]).length} aliases use real keys`);
 }
 
+const RUBY_CHARM = ['Rarity: MAGIC', 'Ruby Charm'].join('\n');
+
 async function test1Keys(): Promise<void> {
   log('Test 1: preset and alias keys per game');
   const poe1Names = BuildSession.listScenarios('poe1').map((s) => s.name);
@@ -123,6 +125,22 @@ async function test1Keys(): Promise<void> {
   assert(!poe2Names.includes('delirium') && poe2Names.includes('boss_debuffed'), `PoE2 presets: ${poe2Names}`);
   assert(['mapping', 'map_boss', 'pinnacle_boss', 'uber_boss', 'no_buffs'].every((n) => poe2Names.includes(n)), 'shared names');
   assert(Object.values(POE2_SCENARIO_PRESETS).every((p) => p.options.buffFortification === undefined), 'no Fortification on PoE2');
+  // The descriptions say what the options do: they set conditions, no flask or charm is turned on or off.
+  for (const [game, on] of [['poe1', 'Flasks'], ['poe2', 'Flasks and charms']] as const) {
+    for (const { name, description, options } of BuildSession.listScenarios(game)) {
+      const own = description.replace(/ ?(Flasks|Charms|Flasks and charms) turned on in the build stay on and can still count.*$/, '');
+      assert(!/uptime|(flask|charm)s? active/i.test(own), `${game} ${name} promises flasks: ${description}`);
+      assert(options.conditionUsingFlask === undefined ? !/flask|charm/i.test(own) : /"using a flask"/.test(own) && /"using a charm"/.test(own), `${game} ${name}: ${description}`);
+      for (const [key, word] of [['usePowerCharges', /power/i], ['useFrenzyCharges', /frenzy/i], ['useEnduranceCharges', /endurance/i], ['buffOnslaught', /onslaught/i], ['buffFortification', /fortif/i]] as const) {
+        assert(options[key] === undefined || word.test(own), `${game} ${name} does not say what it does to ${key}: ${description}`);
+      }
+      // An option left unticked is not a condition that is off: PoB sets it itself for a flask or charm that is on.
+      assert(!/\boff\b|condition/i.test(own) && (options.conditionUsingCharm !== false || /can still count, also for "using a (flask|charm)"/.test(description)), `${game} ${name} says a condition is off: ${description}`);
+      if (name === 'no_buffs' || name === 'uber_boss') {
+        assert(description.includes(`${on} turned on in the build stay on and can still count`) && /set_flask_active/.test(description) && /evaluate_changes `flasks`/.test(description), `${game} ${name}: ${description}`);
+      }
+    }
+  }
   assert(JSON.stringify([...SCENARIO_NAMES].sort()) === JSON.stringify([...new Set([...poe1Names, ...poe2Names])].sort()), 'the enum is the union');
   assert(BUFF_KEY_MAPS.poe1.shocked === 'conditionShocked' && POE2_BUFF_KEY_MAP.shocked === 'conditionShocked', 'shocked stays the player');
   assert(POE2_BUFF_KEY_MAP.enemyShocked === 'conditionEnemyShocked' && POE2_BUFF_KEY_MAP.fortify === undefined, 'PoE2 enemy aliases, no fortify');
@@ -187,6 +205,35 @@ async function test2Scenarios(bridge: LuaBridge): Promise<void> {
     /Unknown scenario: "delirium". Valid: mapping, .*boss_debuffed \("delirium" is a Path of Exile 1 preset; pass game: 'poe1'/);
   await expectUserError('delirium in compare', () => session.compareScenarios(['mapping', 'delirium']), /Unknown scenario: "delirium"/);
 
+  // no_buffs turns buffs off and leaves the enemy as the build has it, so it never raises DPS.
+  const { description, options } = POE2_SCENARIO_PRESETS.no_buffs;
+  assert(!Object.keys(options).some((k) => /enemy/i.test(k)) && /enemy stays as the build has it/i.test(description), `no_buffs: ${JSON.stringify(options)}`);
+  for (const boss of ['None', 'Pinnacle']) {
+    await session.setConfigWithUndo({ enemyIsBoss: boss });
+    const sim = await session.simulateScenario('no_buffs');
+    assert(Number(sim.after.CombinedDPS) > 0 && Number(sim.after.CombinedDPS) <= Number(sim.before.CombinedDPS), `no_buffs against ${boss}: ${sim.before.CombinedDPS} -> ${sim.after.CombinedDPS}`);
+    await session.undoLastChange();
+  }
+
+  // As their descriptions say, a charm that is on still counts in no_buffs and uber_boss; `flasks` turns it off.
+  await session.swapItemWithDiff('Charm 2', RUBY_CHARM);
+  await session.setFlaskActive('Charm 2', true);
+  const [charmOff] = (await session.probe({ stats: ['FireResist'], variants: [{ config: POE2_SCENARIO_PRESETS.no_buffs.options, flasks: [{ slot: 'Charm 2', active: false }] }] })).results;
+  for (const name of ['no_buffs', 'uber_boss']) {
+    const sim = await session.simulateScenario(name);
+    assert(sim.after.FireResist === sim.before.FireResist && Number(sim.after.FireResist) === Number(charmOff.stats.FireResist) + 25, `${name} with a Ruby Charm on: ${sim.before.FireResist} -> ${sim.after.FireResist}, off ${charmOff.stats.FireResist}`);
+  }
+  // A charm that is on also meets the "using a charm" condition these presets leave unticked.
+  await session.swapItemWithDiff('Ring 1', ['Rarity: RARE', 'Charm Loop', 'Ruby Ring', 'Implicits: 0', '60% increased Damage while you have an active Charm'].join('\n'));
+  for (const name of ['no_buffs', 'uber_boss', 'pinnacle_boss', 'boss_debuffed']) {
+    const config = POE2_SCENARIO_PRESETS[name].options;
+    const [on, off] = (await session.probe({ stats: ['CombinedDPS'], variants: [{ config }, { config, flasks: ['Charm 1', 'Charm 2'].map((slot) => ({ slot, active: false })) }] })).results;
+    assert(Number(off.stats.CombinedDPS) > 0 && Number(on.stats.CombinedDPS) > Number(off.stats.CombinedDPS) * 1.05, `${name}: "using a charm" with charms on ${on.stats.CombinedDPS}, off ${off.stats.CombinedDPS}`);
+  }
+  await session.undoLastChange();
+  await session.undoLastChange();
+  await session.undoLastChange();
+
   // Aliases map to their PoE2 keys: the same numbers as the raw keys.
   const aliased = await unchanged('toggle', session, bridge, () => session.toggleBuffs({
     charms: true, enemyShocked: true, armourBreak: true, fireExposure: true, onslaught: true, rage: 10,
@@ -218,6 +265,44 @@ async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
   assert(checks[0].severity === 'critical', 'most severe first');
   const qol = await session.diagnoseBuild('qol');
   assert(qol.length === 1 && qol[0].message === '70 Spirit unreserved', `qol focus: ${JSON.stringify(qol)}`);
+
+  // Crit, accuracy and Resolute Technique only where the main skill's damage depends on them.
+  const offense = async (gem?: string, statSet?: number): Promise<string> => {
+    if (gem !== undefined) {
+      const groupIndex = (await session.listSkillGroups()).find((g) => g.isMainGroup)!.index;
+      await bridge.send({ cmd: 'replaceSocketGroup', groupIndex, gems: [{ name: gem, level: 20, quality: 0 }] });
+      if (statSet !== undefined) await session.setMainSkill(groupIndex, 1, statSet);
+    }
+    return (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n');
+  };
+  const bow = await offense();
+  assert(/^Low hit chance \(87%\)/m.test(bow) && /accuracy/i.test(bow), `attack: ${bow}`);
+  await session.loadBuild(poe2FixtureXml(env, ['200% increased Critical Hit Chance']));
+  const critBow = await offense();
+  assert(/crit/i.test(critBow) && /Resolute Technique/.test(critBow), `attack with some crit: ${critBow}`);
+  const spark = await offense('Spark');
+  assert(/^Low critical hit chance/m.test(spark) && !/Resolute Technique|accuracy|hit chance \(100/i.test(spark), `hit spell: ${spark}`);
+  const drain = await offense('Essence Drain', 2); // its damage over time; set 1 is the projectile's hit
+  const { base: drainStats } = await session.probe({ stats: ['CritChance', 'TotalDot', 'TotalDPS'], variants: [] });
+  assert(Number(drainStats.CritChance) > 5 && Number(drainStats.TotalDot) > 0, `Essence Drain stats: ${JSON.stringify(drainStats)}`);
+  assert(!/crit|hit chance|accuracy|Resolute Technique/i.test(drain), `damage over time skill: ${drain}`);
+
+  // Ailments gain from crits (PoB-PoE2 bases them on the hit, and does not model "only crits inflict") unless a mod says they never do.
+  const poisonMods = ['100% chance to Poison on Hit', '2000% increased Magnitude of Poison you inflict', '200% increased Critical Hit Chance', 'All Damage from Hits Contributes to Poison Magnitude'];
+  for (const [mod, wanted] of [['', true], ['Non-Critical Hits cannot inflict Ailments', true], ['Ailments never count as being from Critical Hits', false]] as const) {
+    await session.loadBuild(poe2FixtureXml(env, [...poisonMods, ...(mod ? [mod] : [])]));
+    const text = await offense();
+    const { base } = await session.probe({ stats: ['CritChance', 'TotalDPS', 'TotalDotDPS'], variants: [] });
+    assert(Number(base.TotalDotDPS) > 4 * Number(base.TotalDPS) && Number(base.CritChance) > 5, `poison stats: ${JSON.stringify(base)}`);
+    assert(/^Low critical hit chance/m.test(text) === wanted && /^Low hit chance \(87%\)/m.test(text), `poison, "${mod}": ${text}`);
+  }
+
+  // Ground dropped while moving is in TotalDotDPS too, and depends on neither.
+  await session.loadBuild(poe2FixtureXml(env, ['200% increased Critical Hit Chance', 'Drops Burning Ground while moving, dealing 2000000 Fire Damage per second for 4 seconds']));
+  const burning = await offense();
+  const { base: burningStats } = await session.probe({ stats: ['CritChance', 'HitChance', 'TotalDPS', 'BurningGroundDPS', 'TotalDotDPS'], variants: [] });
+  assert(Number(burningStats.CritChance) > 5 && Number(burningStats.BurningGroundDPS) > 9 * Number(burningStats.TotalDPS), `burning ground stats: ${JSON.stringify(burningStats)}`);
+  assert(!/crit|hit chance|accuracy|Resolute Technique/i.test(burning), `burning ground: ${burning}`);
 
   // Spirit reserved past the pool: critical, category resources, under every focus.
   await session.loadBuild(poe2FixtureXml(env, ['-80 to Spirit']));

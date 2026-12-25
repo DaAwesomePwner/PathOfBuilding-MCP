@@ -5,10 +5,15 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { TOOL_GAME_TAGS } from '../src/game.js';
 import { BUILD_CHANGING_TOOLS, NOT_BUILD_CHANGING, TOOL_ANNOTATIONS, TOOL_GAMES } from '../src/tool-registry.js';
+import { MAX_ITEM_TEXT } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
+
+/** Most characters of JSON all listed tools / one tool may take. */
+const MAX_DEFINITIONS = 100_000;
+const MAX_DEFINITION = 8_000;
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -219,6 +224,21 @@ async function main(): Promise<void> {
     for (const n of ['add_sample_builds', 'snapshot_and_compare']) assert(!BUILD_CHANGING_TOOLS.has(n), `${n} does not change the build`);
     log(`PASS: ${BUILD_CHANGING_TOOLS.size} build-changing tools`);
 
+    log('Test 8d: size of the tool definitions (every client loads all of them into the model context)');
+    const definitionSizes = tools.tools.map((t) => ({ name: t.name, size: JSON.stringify(t).length })).sort((a, b) => b.size - a.size);
+    const definitionTotal = definitionSizes.reduce((sum, t) => sum + t.size, 0);
+    const largest = definitionSizes.slice(0, 5).map((t) => `${t.name} ${t.size}`).join(', ');
+    const shorten = 'Shorten descriptions instead of raising the limit: keep what the tool does, when to use it rather than its neighbour, whether it changes the build, ' +
+      'value formats, defaults, one-game arguments and results that are easy to misread; move the rest to the tool catalog in README.md / GETTING_STARTED.md.';
+    assert(definitionTotal <= MAX_DEFINITIONS, `the tool definitions take ${definitionTotal} characters (at most ${MAX_DEFINITIONS}; largest: ${largest}). ${shorten}`);
+    assert(definitionSizes[0].size <= MAX_DEFINITION, `${definitionSizes[0].name}: its definition takes ${definitionSizes[0].size} characters (at most ${MAX_DEFINITION}). ${shorten}`);
+    const committed = 'Changes the build; undo_last_change reverts it.';
+    for (const t of tools.tools) {
+      const undoable = BUILD_CHANGING_TOOLS.has(t.name) && !['load_build', 'new_build', 'reset_build', 'undo_last_change'].includes(t.name);
+      assert(t.description!.includes(committed) === undoable, `${t.name}: its description must ${undoable ? '' : 'not '}say "${committed}"`);
+    }
+    log(`PASS: ${definitionTotal} characters in all; largest: ${largest}`);
+
     log('Test 9: compact JSON output');
     const statsText = extractText(await client.callTool({ name: 'get_stats', arguments: {} }));
     assert(!statsText.includes('\n') && statsText === JSON.stringify(JSON.parse(statsText)), 'get_stats output is not compact JSON');
@@ -315,7 +335,12 @@ async function main(): Promise<void> {
     await refused('evaluate_changes', { variants: [{ allocate: ids51 }] }, 'evaluate_changes with 51 nodes to allocate');
     await refused('evaluate_changes', { variants: [{ deallocate: ids51 }] }, 'evaluate_changes with 51 nodes to deallocate');
     await refused('evaluate_changes', { variants: [{ items: Array.from({ length: 11 }, () => ({ slot: 'Ring 1', itemText: ring })) }] }, '11 items');
-    await refused('evaluate_changes', { variants: [{ items: [{ slot: 'Ring 1', itemText: ring + '\n' + 'x'.repeat(10_000) }] }] }, 'item text over 10 KB');
+    // An item text over the limit refuses its own variant only.
+    const overLong = JSON.parse(await text('evaluate_changes', {
+      variants: [ring + '\n' + 'filler line\n'.repeat(MAX_ITEM_TEXT / 12), ring].map((itemText) => ({ items: [{ slot: 'Ring 1', itemText }] })),
+    })) as { evaluated: number; results: Array<{ index: number; error?: string; userError?: boolean }> };
+    assert(overLong.evaluated === 1 && overLong.results[1].index === 0 && overLong.results[1].userError === true && /too long/.test(overLong.results[1].error ?? ''),
+      `item text over the limit: ${JSON.stringify(overLong)}`);
     await refused('evaluate_changes', { variants: [{ gems: Array.from({ length: 21 }, () => ({ op: 'remove', group: 1, index: 1 })) }] }, '21 gem changes');
     await refused('evaluate_changes', { variants: [{ label: 'x'.repeat(101) }] }, 'a 101-character label');
     await refused('evaluate_changes', { variants: [{ config: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, true])) }] }, '51 config keys');
@@ -346,7 +371,7 @@ async function main(): Promise<void> {
     log('PASS: compare_builds');
 
     log('Test 14b: item data tools through MCP');
-    for (const name of ['search_items', 'get_item_text', 'list_item_mods', 'build_item']) {
+    for (const name of ['search_items', 'get_item_text', 'list_item_mods', 'build_item', 'find_best_for_slot']) {
       assert(annotated.get(name)?.readOnlyHint === true && annotated.get(name)?.destructiveHint === false, `${name} should be read-only`);
     }
     const found = JSON.parse(await text('search_items', { query: 'Vaal Regalia', kind: 'base', limit: 1 })) as { results: Array<{ name: string }> };
@@ -360,6 +385,12 @@ async function main(): Promise<void> {
     await refused('build_item', { base: 'Vaal Regalia', name: 'Two\nLines' }, 'a two-line item name');
     await refused('build_item', { base: 'Vaal Regalia', mods: ['LocalIncreasedPhysicalDamagePercent1'] }, 'a mod that cannot roll');
     await refused('get_item_text', { unique: "Kaom's Heart", base: 'Vaal Regalia' }, 'unique and base together');
+    const anoints = JSON.parse(await text('find_best_for_slot', { slot: 'Amulet', kind: 'anoint', query: 'energy shield', limit: 1 })) as { results: Array<{ name: string; delta: number }> };
+    const anointed = JSON.parse(await text('get_item_text', { slot: 'Amulet', anoint: anoints.results[0].name })) as { text: string };
+    const anointRow = JSON.parse(await text('evaluate_changes', { variants: [{ items: [{ slot: 'Amulet', itemText: anointed.text }] }] })) as { results: Array<{ delta: { CombinedDPS: number } }> };
+    assert(Math.abs(anointRow.results[0].delta.CombinedDPS - anoints.results[0].delta) < 0.011, `find_best_for_slot anoint: ${JSON.stringify([anoints.results[0], anointRow.results[0]])}`);
+    await refused('find_best_for_slot', { slot: 'Ring 1', kind: 'anoint' }, 'a ring to anoint');
+    await refused('get_item_text', { anoint: 'Tranquility' }, 'an anoint without its slot');
     assert((await text('export_build', { format: 'xml' })) === xmlBefore, 'item data tools changed the build');
     log('PASS: item data tools');
 

@@ -3,7 +3,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { decodeBuildCode } from '../src/lua-bridge.js';
+import { BuildSession } from '../src/build-session.js';
+import { decodeBuildCode, LuaBridge } from '../src/lua-bridge.js';
+import type { ResolvedPaths } from '../src/paths.js';
+import { hitChecksThatMatter } from '../src/poe2-diagnostics.js';
 import { setupTestEnv } from './_skip.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -63,8 +66,104 @@ interface UpgradeResp {
     modsError?: string;
     error?: string;
     currentItemName: string | null;
+    gain?: { score: number };
+    benchmark?: { base: string; mods?: Array<{ mod: string }>; sameModsAs?: string; itemText?: string };
   }>;
   modsNote?: string;
+  benchmark: string;
+  suggestedModsFrom?: string;
+}
+
+/** diagnose_build judges crit and hit chance only by the damage that depends on them. */
+async function checkOffenseAdvice(paths: ResolvedPaths, xml: string): Promise<void> {
+  // By DPS part: hits, the skill's own damage over time, ailments that crits raise or not, ground effects, mirages.
+  const hit = { TotalDPS: 100, CombinedDPS: 100, CritChance: 20, AccuracyHitChance: 80, HitChance: 80 };
+  const none = { ailments: 0, critAilments: 0, mirageHits: 0 };
+  const cases: Array<[string, Record<string, number>, boolean, Partial<typeof none>, string]> = [
+    ['attack', hit, true, {}, 'crit accuracy resolute'],
+    ['spell', hit, false, {}, 'crit'],
+    ['damage over time', { ...hit, TotalDPS: 5, TotalDot: 95, TotalDotDPS: 95 }, true, {}, 'resolute'],
+    ['poison', { ...hit, TotalDPS: 5, TotalDotDPS: 95 }, true, { ailments: 95 }, 'accuracy resolute'],
+    ['poison from crits', { ...hit, TotalDPS: 5, TotalDotDPS: 95 }, true, { ailments: 95, critAilments: 95 }, 'crit accuracy'],
+    ['caustic ground, tiny ignite from crits', { ...hit, TotalDPS: 10, TotalDot: 0, TotalDotDPS: 1000, CausticGroundDPS: 999, IgniteDPS: 1 }, true, { ailments: 1, critAilments: 1 }, 'resolute'],
+    ['ground and as much poison, few of it from crits', { ...hit, TotalDPS: 0, TotalDotDPS: 1000 }, true, { ailments: 500, critAilments: 100 }, 'accuracy'],
+    ['mirage hits', { ...hit, TotalDPS: 5, MirageDPS: 95 }, true, { mirageHits: 95 }, 'crit accuracy resolute'],
+    ['mirage damage over time', { ...hit, TotalDPS: 5, MirageDPS: 95 }, true, {}, 'resolute'],
+    ['parts above the total', { ...hit, TotalDPS: 0, TotalDotDPS: 0 }, true, { ailments: 50, critAilments: 90, mirageHits: 10 }, 'resolute'],
+  ];
+  for (const [label, stats, attack, parts, wanted] of cases) {
+    const got = Object.entries(hitChecksThatMatter(stats, attack, { ...none, ...parts })).filter(([, on]) => on).map(([key]) => key).join(' ');
+    assert(got === wanted, `${label}: ${got}`);
+  }
+
+  const bridge = new LuaBridge(paths, 60_000);
+  try {
+    const session = new BuildSession(bridge);
+    await session.loadBuild(xml);
+    const groupIndex = (await session.listSkillGroups()).find((g) => g.isMainGroup)!.index;
+    const advice = async (gem: string): Promise<{ stats: Record<string, unknown>; text: string }> => {
+      await bridge.send({ cmd: 'replaceSocketGroup', groupIndex, gems: [{ name: gem, level: 20, quality: 0 }] });
+      const { base } = await session.probe({ stats: ['CritChance', 'TotalDPS', 'TotalDot', 'CombinedDPS', 'AccuracyHitChance'], variants: [] });
+      return { stats: base, text: (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n') };
+    };
+    const ABOUT_HITS = /crit|hit chance|accuracy|Resolute Technique/i;
+    await session.setConfigWithUndo({ customMods: '+20% to Critical Strike Chance\n+400% to Damage over Time Multiplier' });
+    const drain = await advice('Essence Drain');
+    assert(Number(drain.stats.CritChance) > 5 && Number(drain.stats.TotalDot) > 4 * Number(drain.stats.TotalDPS), `Essence Drain stats: ${JSON.stringify(drain.stats)}`);
+    assert(!ABOUT_HITS.test(drain.text), `damage over time skill: ${drain.text}`);
+    const fireball = await advice('Fireball');
+    assert(/Low crit chance/.test(fireball.text) && !/Resolute Technique|accuracy|hit chance/i.test(fireball.text), `hit spell: ${fireball.text} ${JSON.stringify(fireball.stats)}`);
+    await session.equipItem('Weapon 1', 'Rarity: RARE\nTest Blade\nRusted Sword\nImplicits: 0\nAdds 100 to 200 Physical Damage');
+    const cleave = await advice('Cleave');
+    assert(/Low crit chance/.test(cleave.text) && /Resolute Technique/.test(cleave.text) && /Low hit chance/.test(cleave.text), `attack: ${cleave.text} ${JSON.stringify(cleave.stats)}`);
+
+    // Poison, most of the DPS: crit matters where only crits poison (the current Perfect Agony), not where every hit poisons alike.
+    const poison = async (mods: string[]): Promise<{ stats: Record<string, unknown>; text: string }> => {
+      await session.newBuild({ className: 'Shadow', level: 90 });
+      await session.equipItem('Weapon 1', 'Rarity: RARE\nTest Claw\nTerror Claw\nImplicits: 0\nAdds 10 to 20 Physical Damage');
+      await session.createSocketGroup({ gems: [{ name: 'Viper Strike', level: 20, quality: 0 }] });
+      await session.setMainSkill(1);
+      await session.setConfigWithUndo({ customMods: ['100% chance to Poison on Hit', '1900% increased Damage with Poison', '+13% to Critical Strike Chance', '+100% to Critical Strike Multiplier', '+5000 to Accuracy Rating', '+500 to Dexterity', '+500 to Intelligence', ...mods].join('\n') });
+      const { base } = await session.probe({ stats: ['CritChance', 'TotalDPS', 'TotalDotDPS', 'TotalPoisonDPS'], variants: [] });
+      assert(Number(base.TotalPoisonDPS) > 4 * Number(base.TotalDPS) && Number(base.CritChance) > 5 && Number(base.CritChance) < 40, `poison stats: ${JSON.stringify(base)}`);
+      return { stats: base, text: (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n') };
+    };
+    const everyHit = await poison([]);
+    assert(!/crit/i.test(everyHit.text), `poison on every hit: ${everyHit.text}`);
+    for (const mods of [['Perfect Agony'], ['Non-Critical Strikes cannot inflict Ailments']]) {
+      const onlyCrits = await poison(mods);
+      assert(/^Low crit chance \(/m.test(onlyCrits.text) && !/Resolute Technique/.test(onlyCrits.text), `${mods}: ${onlyCrits.text} ${JSON.stringify(onlyCrits.stats)}`);
+    }
+
+    // Caustic Arrow: its ground deals nearly all the DPS (in TotalDotDPS, with TotalDot 0) however often the
+    // arrow lands or crits; only crits ignite, for next to nothing. Decay from hits (Essence of Delirium) is a fixed amount too.
+    const parts = async () => (await bridge.send<{ ok: true; hitInflicted: Record<string, number> }>({ cmd: 'diagnoseSnapshot' })).hitInflicted;
+    const arrow = async (bowMod: string, mods: string[]): Promise<{ stats: Record<string, number>; text: string; inflicted: Record<string, number> }> => {
+      await session.newBuild({ className: 'Shadow', level: 90 });
+      await session.equipItem('Weapon 1', `Rarity: RARE\nTest Bow\nShort Bow\nImplicits: 0\n${bowMod}`);
+      await session.createSocketGroup({ gems: [{ name: 'Caustic Arrow', level: 20, quality: 0 }] });
+      await session.setMainSkill(1);
+      await session.setConfigWithUndo({ customMods: ['+13% to Critical Strike Chance', '+500 to Dexterity', '+500 to Intelligence', ...mods].join('\n') });
+      const { base } = await session.probe({ stats: ['CritChance', 'HitChance', 'TotalDPS', 'TotalDot', 'TotalDotDPS', 'CausticGroundDPS', 'IgniteDPS', 'TotalPoisonDPS', 'DecayDPS'], variants: [] });
+      return { stats: base as Record<string, number>, text: (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n'), inflicted: await parts() };
+    };
+    for (const mods of [[], ['Your Hits inflict Decay, dealing 700 Chaos Damage per second for 8 seconds']]) {
+      const { stats, text, inflicted } = await arrow('Adds 1 to 2 Fire Damage', mods);
+      const info = JSON.stringify({ stats, inflicted });
+      assert(stats.CritChance > 5 && stats.CritChance < 40 && stats.HitChance < 95 && stats.IgniteDPS > 0 && stats.TotalDot === 0
+        && stats.CausticGroundDPS > 9 * stats.TotalDPS && (mods.length === 0 || stats.DecayDPS > 0), `Caustic Arrow stats: ${info}`);
+      assert(approxEq(inflicted.ailments, stats.IgniteDPS) && approxEq(inflicted.critAilments, stats.IgniteDPS), `only the ignite needs a hit: ${info}`);
+      assert(!ABOUT_HITS.test(text), `Caustic Arrow: ${text} ${info}`);
+    }
+    // The same skill with strong hits, or poison on every hit, depends on them again.
+    const strong = await arrow('Adds 4000 to 6000 Physical Damage', []);
+    assert(/Low crit chance/.test(strong.text) && /Low hit chance/.test(strong.text), `Caustic Arrow with strong hits: ${strong.text} ${JSON.stringify(strong.stats)}`);
+    const poisonous = await arrow('Adds 10 to 20 Physical Damage', ['100% chance to Poison on Hit', '30000% increased Damage with Poison']);
+    assert(poisonous.stats.TotalPoisonDPS > 4 * poisonous.stats.TotalDPS && approxEq(poisonous.inflicted.ailments, poisonous.stats.TotalPoisonDPS) && poisonous.inflicted.critAilments === 0
+      && !/crit/i.test(poisonous.text) && /Low hit chance/.test(poisonous.text), `Caustic Arrow with poison: ${poisonous.text} ${JSON.stringify(poisonous)}`);
+  } finally {
+    await bridge.dispose();
+  }
 }
 
 async function main(): Promise<void> {
@@ -170,12 +269,17 @@ async function main(): Promise<void> {
     assert(approxEq(afterSug.CombinedDPS, baseline.CombinedDPS), `DPS restored after suggest_upgrades (b=${baseline.CombinedDPS}, a=${afterSug.CombinedDPS})`);
     log(`PASS: ${sugAll.suggestions.length} slots ranked, state restored`);
 
+    assert(/^gain = .*third-best tier.*middle roll/.test(sugAll.benchmark) && /trade search weights.*not the benchmark/.test(sugAll.suggestedModsFrom ?? ''),
+      `the reply says what a gain is and where suggestedMods come from: ${sugAll.benchmark} / ${sugAll.suggestedModsFrom}`);
+    assert(sugRanked.every((s) => s.gain && s.benchmark && s.benchmark.itemText === undefined), 'ranked rows carry their gain and benchmark');
+
     // Test 5: suggest_upgrades (single slot)
     log('Test 5: suggest_upgrades (single slot Body Armour)');
     const sugSingle = JSON.parse(extractText(await call(client, 'suggest_upgrades', { slot: 'Body Armour' }))) as UpgradeResp;
     assert(sugSingle.suggestions.length === 1, `expected 1, got ${sugSingle.suggestions.length}`);
     assert(sugSingle.suggestions[0].slot === 'Body Armour', 'slot match');
     assert((sugSingle.suggestions[0].suggestedMods?.length ?? 0) > 0 && sugSingle.modsNote === undefined, 'the given slot gets suggested mods');
+    assert(/^Rarity: RARE\n/.test(sugSingle.suggestions[0].benchmark?.itemText ?? ''), 'the given slot gets its benchmark text');
     log(`  Body Armour DPS contribution: ${sugSingle.suggestions[0].dpsContribution}`);
     log('PASS: single-slot suggest works');
 
@@ -314,6 +418,10 @@ async function main(): Promise<void> {
   } finally {
     try { await client.close(); } catch { /* ignore */ }
   }
+
+  log('Test 15: crit and hit chance advice only where the damage depends on them');
+  await checkOffenseAdvice(paths, xml);
+  log('PASS: offense advice');
 }
 
 main()

@@ -5,9 +5,9 @@
 // the build and nothing is pushed to undo.
 
 import { z } from 'zod';
-import { MAX_NODE_NAMES, type BuildSession, type NamedProbeVariant } from './build-session.js';
+import type { BuildSession, NamedProbeVariant } from './build-session.js';
 import type { Stats } from './lua-bridge.js';
-import { attributeArg, attributesArg, weaponSetSchema } from './poe2-tree.js';
+import { attributeArg, attributesArg, weaponSetArg } from './poe2-tree.js';
 import { MAX_FALLBACK_VARIANTS, MAX_PROBE_VARIANTS, type ProbeVariantResult } from './probe.js';
 import type { ToolRegistrar } from './tool-registry.js';
 import { UserError } from './validation.js';
@@ -26,7 +26,6 @@ export const MAX_VARIANT_ITEMS = 10;
 export const MAX_VARIANT_GEMS = 20;
 export const MAX_VARIANT_CONFIG_KEYS = 50;
 export const MAX_VARIANT_MASTERIES = 20;
-export const MAX_ITEM_TEXT = 10_000;
 export const MAX_LABEL = 100;
 
 export interface EvaluateChangesVariant extends NamedProbeVariant {
@@ -107,7 +106,7 @@ function roundValue<T>(value: T): T {
   return (typeof value === 'number' ? roundStat(value) : value) as T;
 }
 
-function statDelta(base: unknown, after: unknown): number | null {
+export function statDelta(base: unknown, after: unknown): number | null {
   return typeof base === 'number' && typeof after === 'number' ? after - base : null;
 }
 
@@ -255,6 +254,55 @@ function toRow(
   };
 }
 
+export interface RankOptions {
+  /** Ranked by this stat's change; ignored with `objective`. */
+  rankBy?: string;
+  order?: 'desc' | 'asc';
+  objective?: EvaluateObjective;
+  constraints?: EvaluateConstraint[];
+}
+
+export interface VariantRanking {
+  scorer?: Scorer;
+  /** Indices of the evaluated variants, best first: the ones that pass every constraint, then the violating ones. */
+  ranked: number[];
+  /** Indices of the refused variants, in order. */
+  failed: number[];
+  scores: Map<number, { score: number; unscored: string[] }>;
+  /** Per evaluated variant, the constraints it breaks. */
+  broken: Map<number, string[]>;
+}
+
+/** Rank probe results as evaluate_changes does (find_best_for_slot too): by one stat's change or an objective's score. */
+export function rankVariants(base: Stats, results: ProbeVariantResult[], opts: RankOptions): VariantRanking {
+  const constraints = opts.constraints ?? [];
+  const scorer = opts.objective ? makeScorer(opts.objective, base) : undefined;
+  const ranked: number[] = [];
+  const failed: number[] = [];
+  results.forEach((r, i) => (r.error === undefined ? ranked : failed).push(i));
+  const scores: VariantRanking['scores'] = new Map();
+  const broken: VariantRanking['broken'] = new Map();
+  for (const i of ranked) {
+    if (scorer) scores.set(i, scorer.score(results[i].stats));
+    broken.set(i, constraints.length > 0 ? violations(constraints, base, results[i].stats) : []);
+  }
+  const rankKey = (i: number): number | null => {
+    if (scorer) return scores.get(i)!.score;
+    return statDelta(base[opts.rankBy!], results[i].stats[opts.rankBy!]);
+  };
+  const sign = (opts.order ?? 'desc') === 'desc' ? -1 : 1;
+  ranked.sort((a, b) => {
+    const va = broken.get(a)!.length > 0 ? 1 : 0;
+    const vb = broken.get(b)!.length > 0 ? 1 : 0;
+    if (va !== vb) return va - vb;
+    const da = rankKey(a);
+    const db = rankKey(b);
+    if (da === null || db === null) return da === db ? a - b : da === null ? 1 : -1;
+    return da === db ? a - b : sign * (da - db);
+  });
+  return { ...(scorer ? { scorer } : {}), ranked, failed, scores, broken };
+}
+
 /**
  * Run every variant through the probe engine and rank them: by the rankBy stat's change, or by the objective's
  * score. With constraints, variants that pass come first, then the violating ones (each group ranked the same
@@ -268,30 +316,8 @@ export async function evaluateChanges(session: BuildSession, input: EvaluateChan
   const variants: NamedProbeVariant[] = input.variants.map(({ label: _label, ...variant }) => variant);
   const probed = await session.probeNamed({ stats: keys, variants });
   const constraints = input.constraints ?? [];
-  const scorer = input.objective ? makeScorer(input.objective, probed.base) : undefined;
-
-  const ok: number[] = [];
-  const failedRows: number[] = [];
-  probed.results.forEach((r, i) => (r.error === undefined ? ok : failedRows).push(i));
-  const scores = new Map<number, { score: number; unscored: string[] }>();
-  const broken = new Map<number, string[]>();
-  for (const i of ok) {
-    if (scorer) scores.set(i, scorer.score(probed.results[i].stats));
-    broken.set(i, constraints.length > 0 ? violations(constraints, probed.base, probed.results[i].stats) : []);
-  }
-  const rankKey = (i: number): number | null => {
-    if (scorer) return scores.get(i)!.score;
-    return statDelta(probed.base[rankBy!], probed.results[i].stats[rankBy!]);
-  };
-  const sign = order === 'desc' ? -1 : 1;
-  ok.sort((a, b) => {
-    const va = broken.get(a)!.length > 0 ? 1 : 0;
-    const vb = broken.get(b)!.length > 0 ? 1 : 0;
-    if (va !== vb) return va - vb;
-    const da = rankKey(a);
-    const db = rankKey(b);
-    if (da === null || db === null) return da === db ? a - b : da === null ? 1 : -1;
-    return da === db ? a - b : sign * (da - db);
+  const { scorer, ranked: ok, failed: failedRows, scores, broken } = rankVariants(probed.base, probed.results, {
+    rankBy, order, objective: input.objective, constraints,
   });
   const violating = ok.filter((i) => broken.get(i)!.length > 0).length;
   const shown = input.onlyPassing ? ok.filter((i) => broken.get(i)!.length === 0) : ok;
@@ -343,89 +369,78 @@ const gemChange = z.discriminatedUnion('op', [
     quality: gemQuality.optional(),
     enabled: z.boolean().optional(),
     position: groupIndex.optional(),
-    statSet: statSetArg.optional().describe("[PoE2 only] The added active gem's stat set (index or label)."),
+    statSet: statSetArg.optional().describe('[PoE2 only] Index or label.'),
   }),
   z.object({ op: z.literal('clear'), group: groupIndex }),
 ]);
 
 /** A mastery and the effect to choose on it (variants, allocate_nodes). */
 export const masteryChoiceSchema = z.object({
-  node: nodeRef.describe(
-    'Mastery node id, or its name: a name picks the allocated mastery of that name that has `effect` already, else the only allocated one (an effect switch), else the only one a path reaches; anything else is refused with the ids (pass an id to allocate a second mastery of a name).',
-  ),
+  node: nodeRef.describe('Id or name: the allocated mastery of that name, else the only one in reach (for a second one pass its id).'),
   effect: z
     .union([z.number().int(), z.string().min(1).max(MAX_LABEL * 3)])
-    .describe('Effect id (get_passive_tree `masteries` lists them), or its text: the whole effect, one of its lines, or a part only one of its effects has.'),
+    .describe('Effect id (from get_passive_tree `masteries`) or its text.'),
 });
 
 export const masteriesSchema = z
   .array(masteryChoiceSchema)
   .max(MAX_VARIANT_MASTERIES)
-  .describe(
-    'Masteries to allocate (with their path from the allocated tree) with the given effect, or allocated masteries to switch to another effect. ' +
-      'Each effect can be chosen on one mastery only; a mastery the same change removes (it depends on a deallocated node) is refused. List effect ids with get_passive_tree `masteries`.',
-  );
+  .describe('[PoE1 only] Masteries to allocate with an effect, or to give another effect. Each effect only once.');
 
 export const mainSkillSchema = z
   .object({
-    group: groupIndex.describe('1-based socket group index from list_skill_groups.'),
-    activeSkill: groupIndex.optional().describe("1-based active skill within the group (default: the group's current choice)."),
-    statSet: statSetArg.optional().describe('[PoE2 only] The stat set that skill uses, as set_main_skill `statSet` (a 1-based index or a label; checked after the variant\'s gem changes).'),
+    group: groupIndex,
+    activeSkill: groupIndex.optional(),
+    statSet: statSetArg.optional().describe('[PoE2 only] Index or label.'),
   })
-  .describe(
-    'The main skill to use, as set_main_skill sets it (applied after every other change of the variant; group indices as list_skill_groups shows them now). Refused with an item or node change that may add or remove item- or passive-granted skill groups: make that change first.',
-  );
+  .describe('1-based group, and active skill within it, as in set_main_skill (default: unchanged).');
 
 export const flasksSchema = z
   .array(
     z.object({
-      slot: z.string().min(1).describe('"Flask 1" to "Flask 5".'),
-      active: z.boolean().describe('true: the flask or tincture there is in use (PoB\'s "Activate this flask" box); false: it is not.'),
+      slot: z.string().min(1),
+      active: z.boolean(),
     }),
   )
   .max(5)
-  .describe(
-    'Flask slots to turn on or off (applied after `items`), as set_flask_active does: Path of Building applies a flask or tincture only while its slot is active. ' +
-      'The slot must hold a flask or tincture once the variant\'s items are in. An item put in a flask slot that is inactive after the variant is refused (it would count for nothing): add {slot, active: true} here. ' +
-      'Not the `flasks` config alias (conditionUsingFlask), which only sets "while using a flask" conditions.',
-  );
+  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"); an item put in a slot left off is refused. Not the `flasks` buff of toggle_buffs.');
+
+export const weightsSchema = z
+  .record(z.string().min(1), z.number().finite())
+  .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= MAX_OBJECTIVE_WEIGHTS, { message: `1 to ${MAX_OBJECTIVE_WEIGHTS} weighted stats` });
 
 export const variantSchema = z.object({
-  label: z.string().max(MAX_LABEL).optional().describe('Your name for the variant, echoed back.'),
-  allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Passive nodes to allocate (names or ids), each with its path from the allocated tree.'),
-  deallocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Allocated passive nodes to remove (names or ids), each with the nodes depending on it.'),
+  label: z.string().max(MAX_LABEL).optional(),
+  allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or names, each with its shortest path; not masteries. A name several nodes share is refused with their ids.'),
+  deallocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or names; nodes that depend on them go too.'),
   items: z
     .array(
       z.object({
         slot: z.string().min(1),
-        itemText: z.string().min(1).max(MAX_ITEM_TEXT).optional(),
+        // Checked per variant (validateItemText), so one bad text refuses only its variant.
+        itemText: z.string().optional(),
         unequip: z.literal(true).optional(),
       }),
     )
     .max(MAX_VARIANT_ITEMS)
     .optional()
-    .describe('{ slot, itemText } (PoB "Copy item" text; Viscera items copied from the game, first line "Item Class: Viscera", need no Rarity line) equips as swap_item would; { slot, unequip: true } empties the slot. A jewel for a passive-tree socket that is not allocated after the variant\'s node changes is refused (it would count for nothing): allocate the socket first or in the same variant.'),
+    .describe('{slot, itemText} equips an item (text as for swap_item); {slot, unequip: true} empties the slot.'),
   gems: z
     .array(gemChange)
     .max(MAX_VARIANT_GEMS)
     .optional()
-    .describe(
-      'Gem changes in order (group/index are 1-based, as in list_skill_groups / get_skill_breakdown; an index refers to the group as it is when that change applies): ' +
-        '{op:"set",group,index,name?,level?,quality?,enabled?}, {op:"remove",group,index}, {op:"add",group,name,level?,quality?,enabled?,position?}, {op:"clear",group}.',
-    ),
+    .describe('Applied in order. group and index are 1-based, from list_skill_groups; each change sees the ones before it.'),
   config: z
     .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
     .refine((options) => Object.keys(options).length <= MAX_VARIANT_CONFIG_KEYS, {
       message: `at most ${MAX_VARIANT_CONFIG_KEYS} config keys per variant`,
     })
     .optional()
-    .describe('Config options as set_config takes them (e.g. {"enemyIsBoss":"Pinnacle"}).'),
-  masteries: masteriesSchema.optional().describe(`[PoE1 only] ${masteriesSchema.description ?? ''}`),
+    .describe('As set_config `options`, e.g. {"enemyIsBoss":"Pinnacle"}.'),
+  masteries: masteriesSchema.optional(),
   mainSkill: mainSkillSchema.optional(),
   flasks: flasksSchema.optional(),
-  weaponSet: weaponSetSchema
-    .optional()
-    .describe('[PoE2 only] The variant\'s `allocate` goes in set 1, set 2 or an unlocked set 3 (paths through the main tree and that set; keystones, jewel sockets and ascendancy nodes are refused there). Omitted: the main tree.'),
+  weaponSet: weaponSetArg.optional(),
   attribute: attributeArg.optional(),
   attributes: attributesArg(true).optional(),
 });
@@ -435,55 +450,42 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     'evaluate_changes',
     {
       description:
-        `Try up to ${MAX_PROBE_VARIANTS} what-if variants of the build in one call and get a compact table ranked by one stat. ` +
-        'Each variant may combine passive nodes to allocate/deallocate (names or ids), mastery effects (PoE1: `masteries` [{node, effect}]: allocate a mastery with that effect, or switch an allocated mastery to it), PoE2 weapon-set passives (`weaponSet`) and attribute node choices (`attribute` / `attributes`: for the attribute nodes the variant allocates, or allocated ones to switch), items to equip or unequip, flask slots to turn on or off (`flasks` [{slot, active}]), gem changes, config options, and `mainSkill` {group, activeSkill?, statSet? (PoE2)} (the stats are computed with that socket group as the main skill, e.g. "what does this tree do for my other skill?"); ' +
-        "they apply in the order config, gems, items, flasks, nodes and masteries, main skill. Every variant is evaluated through Path of Building's own calculator (a few ms each); " +
-        `variants it cannot reproduce exactly (several node or mastery changes in one variant, jewel sockets, skill-granting nodes or items) are applied, recalculated and restored instead (~0.3-0.5 s each, at most ${MAX_FALLBACK_VARIANTS} per call) and marked \`fallback\`. ` +
-        'NOTHING IS APPLIED TO THE BUILD and nothing is pushed to undo. To keep a winner, pass the same variant to apply_changes (one undoable step). ' +
-        'Returns `base` (the requested stats now), then `results` sorted by the change of `rankBy` (default CombinedDPS, `order` desc): ' +
-        'each row has `index` (position in `variants`), `label`, `value` (the variant\'s rankBy stat), `delta` (change of every requested stat, null when not a number), ' +
-        '`pointsAdded` / `pointsRemoved` for node changes, and `fallback`. A refused variant (unknown node or gem, item that does not fit, bad config) is listed after the others with its `error`; the call still succeeds. ' +
-        "A row's `ignoredMods` lists item mod lines Path of Building does not count (misspelled, unsupported, or an anoint this tree does not have): the row's numbers leave them out. " +
-        "Path of Exile 2: rows list `levelChanged` [{change, from, to}] for gem `set` changes whose kept level the new gem lacks (evaluated at its natural maximum; support gems have one level), and a variant that ends with more charms active than the build has charm slots (the belt's Charm Slots) is refused, whatever it changes (also while the build is already over that limit; e.g. a charm turned on, or a belt with fewer Charm Slots): Path of Building would leave some of those charms out (turn a charm off in the same variant, `flasks`). " +
-        'Numbers are rounded to 2 decimals (4 significant digits below 1). A node name resolves among the nodes the change can apply to (unallocated ones for allocate, allocated ones for deallocate); a name several of them share (e.g. "Strength") refuses that variant with the candidate ids, so pass ids for those. ' +
-        `Per variant: at most ${MAX_VARIANT_NODES} nodes in each of allocate / deallocate, ${MAX_VARIANT_MASTERIES} masteries, ${MAX_VARIANT_ITEMS} items, ${MAX_VARIANT_GEMS} gem changes, ${MAX_VARIANT_CONFIG_KEYS} config keys; at most ${MAX_NODE_NAMES} different node names per call. ` +
-        'Optional `objective` {weights:{stat:weight}, mode:"relative"|"absolute"} ranks by `score` = sum of weight x change instead of `rankBy` (give one, not both; rows then have `score` and no `value`). ' +
-        'Relative (default): delta/|base|, so a tiny base dominates the score; prefer "absolute" (raw delta) or small weights for those. A stat whose base is 0 or not a number counts for nothing and is listed in `objective.ignored`; a row whose own value is not a number lists it in `unscored`. Negative weights penalise. ' +
-        'Optional `constraints` [{stat, min?, max?, minDelta?, maxDelta?}] limit the variant\'s resulting value (or change): rows that break one list `violates` (e.g. "FireResist 72 < 75"; a non-number stat breaks it), come after the passing rows, and are counted in `violating`; `onlyPassing` drops them. Weighted and constrained stats are added to `stats`.',
+        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of tree, item, gem, config and main-skill changes), ranked by one stat or a weighted \`objective\`. The build is not changed; to keep a variant pass it to apply_changes. ` +
+        'To search for ideas use find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
+        'Rows: `delta` is the change of each stat, `value` the ranked stat; a variant with `mainSkill` is still compared with the current main skill: read its `value`. A refused variant comes last with its `error`. `ignoredMods`: item lines that Path of Building does not count. ' +
+        `Variants with several nodes, tree jewels or granted skills are slower (\`fallback\`): at most ${MAX_FALLBACK_VARIANTS} per call.`,
       inputSchema: {
-        variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS).describe('The variants to evaluate, each on its own against the current build.'),
+        variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS),
         stats: z
           .array(z.string().min(1))
           .min(1)
           .max(MAX_EVALUATE_STATS)
           .optional()
-          .describe(`PoB output stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}); unknown keys come back as null.`),
-        rankBy: z.string().min(1).optional().describe('Stat key to rank by (default "CombinedDPS"); added to `stats` if missing.'),
-        order: z.enum(['desc', 'asc']).optional().describe('"desc" (default): largest gain first; "asc": smallest first.'),
+          .describe(`Stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}); unknown keys give null.`),
+        rankBy: z.string().min(1).optional().describe('Default CombinedDPS.'),
+        order: z.enum(['desc', 'asc']).optional().describe('Default "desc" (largest first).'),
         objective: z
           .object({
-            weights: z
-              .record(z.string().min(1), z.number().finite())
-              .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= MAX_OBJECTIVE_WEIGHTS, { message: `1 to ${MAX_OBJECTIVE_WEIGHTS} weighted stats` })
-              .describe('Stat key -> weight (negative penalises), e.g. {"CombinedDPS":1,"TotalEHP":0.5}.'),
-            mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): weight x delta/|base|, so stats of different scale compare; "absolute": weight x raw delta.'),
+            weights: weightsSchema
+              .describe('E.g. {"CombinedDPS":1,"TotalEHP":0.5}; negative penalises.'),
+            mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): change / |current value|, so a stat near 0 dominates and one at 0 is ignored; "absolute": the plain change.'),
           })
           .optional()
-          .describe('Rank by a weighted score instead of `rankBy`.'),
+          .describe('Weighted sum of changes (`score`) instead of `rankBy`.'),
         constraints: z
           .array(
             z.object({
               stat: z.string().min(1),
-              min: z.number().finite().optional().describe('Smallest allowed resulting value.'),
-              max: z.number().finite().optional().describe('Largest allowed resulting value.'),
-              minDelta: z.number().finite().optional().describe('Smallest allowed change from the base.'),
-              maxDelta: z.number().finite().optional().describe('Largest allowed change from the base.'),
+              min: z.number().finite().optional(),
+              max: z.number().finite().optional(),
+              minDelta: z.number().finite().optional(),
+              maxDelta: z.number().finite().optional(),
             }),
           )
           .max(MAX_CONSTRAINTS)
           .optional()
-          .describe('Hard limits (at least one of min / max / minDelta / maxDelta each); a variant that breaks one is ranked after those that pass.'),
-        onlyPassing: z.boolean().optional().describe('With `constraints`: leave the violating variants out of `results` (they are still counted in `violating`).'),
+          .describe('Limits on the stat or its change (Delta). Rows that break one come later, with `violates`.'),
+        onlyPassing: z.boolean().optional().describe('Leave out rows that break a constraint.'),
       },
     },
     (args, session) => evaluateChanges(session, args),

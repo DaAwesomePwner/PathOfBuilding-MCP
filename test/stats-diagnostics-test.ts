@@ -65,7 +65,10 @@ async function main(): Promise<void> {
     await session.unequipItem('Belt');
     const sug = await session.suggestUpgrades(undefined, { modSlots: 0 });
     assert(sug.length >= 5, `expected several slots, got ${sug.length}`);
-    assert(sug[0].empty && sug[0].slot === 'Belt', `empty slot should come first, got ${sug[0].slot}`);
+    const belt = sug.find((s) => s.slot === 'Belt');
+    assert(belt?.empty && belt.benchmark?.baseChosen === true && belt.gain!.score > 0 && belt.priority! > 0, `the empty slot is ranked by its gain: ${JSON.stringify(belt)}`);
+    const scores = sug.filter((s) => s.priority !== null).map((s) => s.gain!.score);
+    assert(scores.every((v, i) => i === 0 || scores[i - 1] >= v), `not sorted by gain: ${scores.join(', ')}`);
     const measured = sug.filter((s) => !s.empty && s.error === undefined);
     assert(measured.length >= 5, 'expected several measured slots');
     for (let i = 1; i < measured.length; i++) {

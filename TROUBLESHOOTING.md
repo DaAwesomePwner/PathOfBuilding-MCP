@@ -123,6 +123,16 @@ PoB's updater replaces files in place. While `Update/manifest.xml` (or `Update/o
 
 **Fix:** Restart the MCP server process, or update Path of Building and then call `reload_engine` (a new `manifest.xml` version/mtime on disk starts a fresh count for that path pair). Calling `configure_pob_path` with the same paths does not clear it; a genuinely different PoB/LuaJIT path pair has its own count. If it recurs immediately, capture stderr (it is forwarded to the parent stderr by default) and inspect the failure. It is usually a malformed build XML or a missing data file in the loaded build.
 
+## `suggest_upgrades`: "gain not estimated", or a gain of 0 or less
+
+**"gain not estimated: ..."** in a row's `note`: the slot has no benchmark item to compare with, so it has no `gain`, its `priority` is null and it is listed after the ranked slots. Flasks, tinctures, charms, Transcendent Limbs, grafts, Viscera and cluster jewels (their worth is the passives they add to the tree) never have one. Otherwise the note names the reason:
+- *an empty jewel or abyssal socket*, *"the 20 s time budget ran out"* or *"at most 12 benchmarks that need a full recalculation are measured per call"*: pass `slot` to estimate that slot alone.
+- a message of Path of Building: the benchmark could not be made or measured there; the other slots are not affected.
+
+**`gain.score` of 0 or less** (`priority` 0): the present item is as good as the benchmark or better. The benchmark is a realistic item (third-best tiers, middle rolls), not the best possible one; use `find_best_for_slot` for uniques and `generate_trade_search` for better rares.
+
+**The gain looks too good or too bad:** it is measured on the build as it is. Read `benchmark.warnings` (for example a resistance that falls below its cap), and pass `slot` to get the `itemText`, change it, and measure it with `compare_items`.
+
 ## "Lua bridge timeout after Nms"
 
 **Cause:** A single Lua command took longer than the default 60 s budget. Most legitimately long-running operations (`find_optimal_links`, `find_best_next_nodes` on huge trees) batch internally and stay under that limit, so a timeout usually means the engine is stuck on a single calc.
@@ -165,6 +175,12 @@ The engine runs but holds no build, because nothing was loaded yet or because th
 ## "Item text must start with a `Rarity:` line"
 
 `swap_item`, `compare_items` and item variants in `evaluate_changes` require PoB item-paste format. Copy the item text from PoB itself (`Right click → Copy`) — the first line is always `Rarity: <Normal|Magic|Rare|Unique>`. The one exception is a Viscera (Wickerman) item copied from the game, whose first line is `Item Class: Viscera` and which has no `Rarity:` line; it is accepted as is.
+
+In `evaluate_changes` and `compare_items` such a text is refused for its own variant or candidate only (its row has the `error`); the others are still evaluated. `swap_item` and `apply_changes` refuse it and change nothing.
+
+## "Item text is too long" / "Item text line N is too long"
+
+An item text may have at most 100,000 characters and 1,000 per line; every unique from `get_item_text` fits. Check that only one item was pasted. In `evaluate_changes` and `compare_items` only that variant or candidate is refused.
 
 ## `build_item` / `list_item_mods` refusals
 
@@ -315,7 +331,7 @@ Path of Building's mod parser could not use the line (the same check its Custom 
 | `find_worst_allocated_nodes` | 2–3 s |
 | `compare_supports`, `swap_gem`, `evaluate_gem_levels` | milliseconds |
 | `find_optimal_links` (6-link, default topN) | 1–3 s |
-| `suggest_upgrades` (all slots incl. flasks and 3 tree jewels; suggested mods for 3) | ~3 s (`modSlots: 10` ~7 s, `modSlots: 0` ~1 s: each tree jewel socket takes a full recalculation) |
+| `suggest_upgrades` (all slots incl. flasks and 3 tree jewels; suggested mods for 3) | ~5 s (`modSlots: 10` ~9 s, `modSlots: 0` ~4 s); a level 96 PoE2 build ~10 s |
 | `stat_weights` (default 37 lines) | ~0.1 s |
 | `compare_builds` | ~5 s (a second engine boots and loads the other build; with `against` both builds load in that engine) |
 | `add_sample_builds` | a few seconds (a second engine boots; each new build loads in it) |
