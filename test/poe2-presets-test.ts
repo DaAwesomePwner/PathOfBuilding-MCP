@@ -260,6 +260,13 @@ async function test3Diagnostics(bridge: LuaBridge): Promise<void> {
     assert(/^Low critical hit chance/m.test(text) === wanted && /^Low hit chance \(87%\)/m.test(text), `poison, "${mod}": ${text}`);
   }
 
+  // Ground dropped while moving is in TotalDotDPS too, and depends on neither.
+  await session.loadBuild(poe2FixtureXml(env, ['200% increased Critical Hit Chance', 'Drops Burning Ground while moving, dealing 2000000 Fire Damage per second for 4 seconds']));
+  const burning = await offense();
+  const { base: burningStats } = await session.probe({ stats: ['CritChance', 'HitChance', 'TotalDPS', 'BurningGroundDPS', 'TotalDotDPS'], variants: [] });
+  assert(Number(burningStats.CritChance) > 5 && Number(burningStats.BurningGroundDPS) > 9 * Number(burningStats.TotalDPS), `burning ground stats: ${JSON.stringify(burningStats)}`);
+  assert(!/crit|hit chance|accuracy|Resolute Technique/i.test(burning), `burning ground: ${burning}`);
+
   // Spirit reserved past the pool: critical, category resources, under every focus.
   await session.loadBuild(poe2FixtureXml(env, ['-80 to Spirit']));
   for (const focus of [undefined, 'defense', 'offense', 'qol', 'balance']) {

@@ -72,16 +72,25 @@ interface UpgradeResp {
 
 /** diagnose_build judges crit and hit chance only by the damage that depends on them. */
 async function checkOffenseAdvice(paths: ResolvedPaths, xml: string): Promise<void> {
-  // Shares: a hit skill, a damage over time skill, a poison build whose ailments crit scales or not.
+  // By DPS part: hits, the skill's own damage over time, ailments that crits raise or not, ground effects, mirages.
   const hit = { TotalDPS: 100, CombinedDPS: 100, CritChance: 20, AccuracyHitChance: 80, HitChance: 80 };
-  const dot = { ...hit, TotalDPS: 5, TotalDot: 95, TotalDotDPS: 95 };
-  const poisoned = { ...hit, TotalDPS: 5, TotalDotDPS: 95 };
-  const judge = (stats: Record<string, number>, attack: boolean, critAilments: number) => JSON.stringify(hitChecksThatMatter(stats, attack, critAilments));
-  assert(judge(hit, true, 0) === '{"crit":true,"accuracy":true,"resolute":true}', `attack: ${judge(hit, true, 0)}`);
-  assert(judge(hit, false, 0) === '{"crit":true,"accuracy":false,"resolute":false}', `spell: ${judge(hit, false, 0)}`);
-  assert(judge(dot, true, 0) === '{"crit":false,"accuracy":false,"resolute":true}', `damage over time: ${judge(dot, true, 0)}`);
-  assert(judge(poisoned, true, 0) === '{"crit":false,"accuracy":true,"resolute":true}', `poison: ${judge(poisoned, true, 0)}`);
-  assert(judge(poisoned, true, 1) === '{"crit":true,"accuracy":true,"resolute":false}', `poison from crits: ${judge(poisoned, true, 1)}`);
+  const none = { ailments: 0, critAilments: 0, mirageHits: 0 };
+  const cases: Array<[string, Record<string, number>, boolean, Partial<typeof none>, string]> = [
+    ['attack', hit, true, {}, 'crit accuracy resolute'],
+    ['spell', hit, false, {}, 'crit'],
+    ['damage over time', { ...hit, TotalDPS: 5, TotalDot: 95, TotalDotDPS: 95 }, true, {}, 'resolute'],
+    ['poison', { ...hit, TotalDPS: 5, TotalDotDPS: 95 }, true, { ailments: 95 }, 'accuracy resolute'],
+    ['poison from crits', { ...hit, TotalDPS: 5, TotalDotDPS: 95 }, true, { ailments: 95, critAilments: 95 }, 'crit accuracy'],
+    ['caustic ground, tiny ignite from crits', { ...hit, TotalDPS: 10, TotalDot: 0, TotalDotDPS: 1000, CausticGroundDPS: 999, IgniteDPS: 1 }, true, { ailments: 1, critAilments: 1 }, 'resolute'],
+    ['ground and as much poison, few of it from crits', { ...hit, TotalDPS: 0, TotalDotDPS: 1000 }, true, { ailments: 500, critAilments: 100 }, 'accuracy'],
+    ['mirage hits', { ...hit, TotalDPS: 5, MirageDPS: 95 }, true, { mirageHits: 95 }, 'crit accuracy resolute'],
+    ['mirage damage over time', { ...hit, TotalDPS: 5, MirageDPS: 95 }, true, {}, 'resolute'],
+    ['parts above the total', { ...hit, TotalDPS: 0, TotalDotDPS: 0 }, true, { ailments: 50, critAilments: 90, mirageHits: 10 }, 'resolute'],
+  ];
+  for (const [label, stats, attack, parts, wanted] of cases) {
+    const got = Object.entries(hitChecksThatMatter(stats, attack, { ...none, ...parts })).filter(([, on]) => on).map(([key]) => key).join(' ');
+    assert(got === wanted, `${label}: ${got}`);
+  }
 
   const bridge = new LuaBridge(paths, 60_000);
   try {
@@ -121,6 +130,33 @@ async function checkOffenseAdvice(paths: ResolvedPaths, xml: string): Promise<vo
       const onlyCrits = await poison(mods);
       assert(/^Low crit chance \(/m.test(onlyCrits.text) && !/Resolute Technique/.test(onlyCrits.text), `${mods}: ${onlyCrits.text} ${JSON.stringify(onlyCrits.stats)}`);
     }
+
+    // Caustic Arrow: its ground deals nearly all the DPS (in TotalDotDPS, with TotalDot 0) however often the
+    // arrow lands or crits; only crits ignite, for next to nothing. Decay from hits (Essence of Delirium) is a fixed amount too.
+    const parts = async () => (await bridge.send<{ ok: true; hitInflicted: Record<string, number> }>({ cmd: 'diagnoseSnapshot' })).hitInflicted;
+    const arrow = async (bowMod: string, mods: string[]): Promise<{ stats: Record<string, number>; text: string; inflicted: Record<string, number> }> => {
+      await session.newBuild({ className: 'Shadow', level: 90 });
+      await session.equipItem('Weapon 1', `Rarity: RARE\nTest Bow\nShort Bow\nImplicits: 0\n${bowMod}`);
+      await session.createSocketGroup({ gems: [{ name: 'Caustic Arrow', level: 20, quality: 0 }] });
+      await session.setMainSkill(1);
+      await session.setConfigWithUndo({ customMods: ['+13% to Critical Strike Chance', '+500 to Dexterity', '+500 to Intelligence', ...mods].join('\n') });
+      const { base } = await session.probe({ stats: ['CritChance', 'HitChance', 'TotalDPS', 'TotalDot', 'TotalDotDPS', 'CausticGroundDPS', 'IgniteDPS', 'TotalPoisonDPS', 'DecayDPS'], variants: [] });
+      return { stats: base as Record<string, number>, text: (await session.diagnoseBuild('offense')).map((c) => `${c.message} -> ${c.suggestion}`).join('\n'), inflicted: await parts() };
+    };
+    for (const mods of [[], ['Your Hits inflict Decay, dealing 700 Chaos Damage per second for 8 seconds']]) {
+      const { stats, text, inflicted } = await arrow('Adds 1 to 2 Fire Damage', mods);
+      const info = JSON.stringify({ stats, inflicted });
+      assert(stats.CritChance > 5 && stats.CritChance < 40 && stats.HitChance < 95 && stats.IgniteDPS > 0 && stats.TotalDot === 0
+        && stats.CausticGroundDPS > 9 * stats.TotalDPS && (mods.length === 0 || stats.DecayDPS > 0), `Caustic Arrow stats: ${info}`);
+      assert(approxEq(inflicted.ailments, stats.IgniteDPS) && approxEq(inflicted.critAilments, stats.IgniteDPS), `only the ignite needs a hit: ${info}`);
+      assert(!ABOUT_HITS.test(text), `Caustic Arrow: ${text} ${info}`);
+    }
+    // The same skill with strong hits, or poison on every hit, depends on them again.
+    const strong = await arrow('Adds 4000 to 6000 Physical Damage', []);
+    assert(/Low crit chance/.test(strong.text) && /Low hit chance/.test(strong.text), `Caustic Arrow with strong hits: ${strong.text} ${JSON.stringify(strong.stats)}`);
+    const poisonous = await arrow('Adds 10 to 20 Physical Damage', ['100% chance to Poison on Hit', '30000% increased Damage with Poison']);
+    assert(poisonous.stats.TotalPoisonDPS > 4 * poisonous.stats.TotalDPS && approxEq(poisonous.inflicted.ailments, poisonous.stats.TotalPoisonDPS) && poisonous.inflicted.critAilments === 0
+      && !/crit/i.test(poisonous.text) && /Low hit chance/.test(poisonous.text), `Caustic Arrow with poison: ${poisonous.text} ${JSON.stringify(poisonous)}`);
   } finally {
     await bridge.dispose();
   }

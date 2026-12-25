@@ -4369,28 +4369,71 @@ function gameCompat.mainSkillAttack()
 	return (flags and flags.attack) == true
 end
 
--- Share (0 to 1) of the main skill's bleed, poison and ignite DPS that crits
--- raise, from CalcOffence's own chances and multipliers: a crit inflicts at
--- least 1.5 times what another hit does (PoB's base crit multiplier for hits).
--- True where only crits inflict ailments (Perfect Agony). PoE2: skills.lua.
-function gameCompat.critAilmentShare()
+-- Whether crits raise an ailment's DPS, from CalcOffence's own chances and
+-- multipliers in `output`: a crit inflicts at least 1.5 times what another hit
+-- does (PoB's base crit multiplier for hits). True where only crits inflict it
+-- (Perfect Agony). PoE2: skills.lua.
+function gameCompat.critsRaiseAilment(output, ailment)
+	-- Attacks keep them per weapon.
+	for _, pass in pairs({ output, output.MainHand, output.OffHand }) do
+		local onHit = (tonumber(pass[ailment .. "ChanceOnHit"]) or 0) * (tonumber(pass[ailment .. "DotMulti"]) or 1)
+		local onCrit = (tonumber(pass[ailment .. "ChanceOnCrit"]) or 0) * (tonumber(pass["Crit" .. ailment .. "DotMulti"]) or 1)
+		if onCrit > 0 and onCrit >= 1.5 * onHit then return true end
+	end
+	return false
+end
+
+-- What the main skill's hits deal besides TotalDPS and ImpaleDPS, in DPS:
+-- `ailments` (bleed, poison, ignite and the ground made from an ignite or
+-- poison, in TotalDotDPS or MirageDPS), `critAilments` (those crits raise) and
+-- `mirageHits` (the hits in MirageDPS). The rest of TotalDotDPS and MirageDPS
+-- is the same however often a hit lands or crits: the skill's own damage over
+-- time (TotalDot), its own ground (Caustic Arrow, Fire Trap) or ground dropped
+-- while moving, corrupting blood and decay. The terms follow the end of CalcOffence.
+function gameCompat.hitInflictedDPS()
 	local env = build.calcsTab and build.calcsTab.mainEnv
 	local output = env and env.player and env.player.output
-	if not output then return 0 end
-	local raised, total = 0, 0
-	for _, ailment in ipairs({ "Bleed", "Poison", "Ignite" }) do
-		local dps = tonumber(output["Total" .. ailment .. "DPS"]) or tonumber(output[ailment .. "DPS"]) or 0
-		local crits = false
-		-- Attacks keep them per weapon.
-		for _, pass in pairs({ output, output.MainHand, output.OffHand }) do
-			local onHit = (tonumber(pass[ailment .. "ChanceOnHit"]) or 0) * (tonumber(pass[ailment .. "DotMulti"]) or 1)
-			local onCrit = (tonumber(pass[ailment .. "ChanceOnCrit"]) or 0) * (tonumber(pass["Crit" .. ailment .. "DotMulti"]) or 1)
-			crits = crits or (onCrit > 0 and onCrit >= 1.5 * onHit)
-		end
-		total = total + dps
-		if crits then raised = raised + dps end
+	local parts = { ailments = 0, critAilments = 0, mirageHits = 0 }
+	if not output then return parts end
+	local function dps(from, key) return math.max(tonumber(from[key]) or 0, 0) end
+	local function add(from, ailment, amount)
+		parts.ailments = parts.ailments + amount
+		if amount > 0 and gameCompat.critsRaiseAilment(from, ailment) then parts.critAilments = parts.critAilments + amount end
 	end
-	return total > 0 and raised / total or 0
+	local mirage = env.player.mainSkill and env.player.mainSkill.mirage
+	local mirageOutput = mirage and mirage.output and mirage.output.TotalDPS and mirage.output
+
+	local all = dps(output, "TotalDot") + dps(output, "CorruptingBloodDPS") + dps(output, "DecayDPS")
+	for _, ailment in ipairs({ "Bleed", "Poison", "Ignite" }) do
+		local amount = dps(output, output["Total" .. ailment .. "DPS"] and "Total" .. ailment .. "DPS" or ailment .. "DPS")
+		all = all + amount
+		add(output, ailment, amount)
+	end
+	for ground, ailment in pairs({ CausticGround = "Poison", BurningGround = "Ignite" }) do
+		-- PoB counts the larger of the skill's and its mirage's ground.
+		local from, amount = output, dps(output, ground .. "DPS")
+		if mirageOutput and dps(mirageOutput, ground .. "DPS") > amount then
+			from, amount = mirageOutput, dps(mirageOutput, ground .. "DPS")
+		end
+		all = all + amount
+		if from[ground .. "From" .. ailment] then add(from, ailment, amount) end
+	end
+	-- PoB caps the total.
+	local total = dps(output, "TotalDotDPS")
+	if all > total then
+		parts.ailments, parts.critAilments = parts.ailments * total / all, parts.critAilments * total / all
+	end
+
+	if mirageOutput then
+		local count = mirage.count or 1
+		parts.mirageHits = (dps(mirageOutput, "TotalDPS") + dps(mirageOutput, "ImpaleDPS")) * count
+		add(mirageOutput, "Poison", dps(mirageOutput, "PoisonDPS") * count)
+		for _, ailment in ipairs({ "Bleed", "Ignite" }) do
+			-- PoB sets the skill's own to 0 where it counts the mirage's stronger one.
+			if output[ailment .. "DPS"] == 0 then add(mirageOutput, ailment, dps(mirageOutput, ailment .. "DPS")) end
+		end
+	end
+	return parts
 end
 
 local function getSocketGroups()
@@ -6984,7 +7027,7 @@ local DISPATCH = {
 				stats = getStats(),
 				-- Whether the main skill is an attack to PoB (only attacks use accuracy).
 				mainSkillAttack = gameCompat.mainSkillAttack(),
-				critAilmentShare = gameCompat.critAilmentShare(),
+				hitInflicted = gameCompat.hitInflictedDPS(),
 				items = listEquippedItems(),
 				groups = getSocketGroups(),
 				allocatedNodes = getAllocatedNodesDetailed(),

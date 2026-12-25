@@ -7,7 +7,7 @@ import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
 import {
-  HIT_CHECK_STATS, POE2_DIAGNOSTIC_EXTRA_STATS, hitChecksThatMatter, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
+  HIT_CHECK_STATS, POE2_DIAGNOSTIC_EXTRA_STATS, hitChecksThatMatter, type HitInflictedDPS, runPoE2DefenseDiagnostics, runPoE2OffenseDiagnostics, runPoE2QoLDiagnostics, runPoE2ResourceDiagnostics,
   runPoE2CampaignDiagnostics, runPoE2WeaponDiagnostics,
 } from './poe2-diagnostics.js';
 import { POE2_BUFF_KEY_MAP, POE2_SCENARIO_PRESETS, type ScenarioPreset } from './poe2-presets.js';
@@ -3210,7 +3210,7 @@ export class BuildSession {
         disabledFixed?: FixedCampaignReward[];
         stats: Stats;
         mainSkillAttack: boolean;
-        critAilmentShare: number;
+        hitInflicted: HitInflictedDPS;
         items: EquippedItem[];
         groups: SkillGroupInfo[];
         allocatedNodes: TreeNodeInfo[];
@@ -3247,11 +3247,11 @@ export class BuildSession {
         // Over-reservation (category resources) concerns every focus: the build is not one the game allows.
         checks.push(...runPoE2ResourceDiagnostics(diagStats));
         if (want('defense')) checks.push(...runPoE2DefenseDiagnostics(diagStats));
-        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.critAilmentShare));
+        if (want('offense')) checks.push(...runPoE2OffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.hitInflicted));
         if (want('qol')) checks.push(...runPoE2QoLDiagnostics(diagStats));
       } else {
         if (want('defense')) checks.push(...runDefenseDiagnostics(diagStats));
-        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.critAilmentShare));
+        if (want('offense')) checks.push(...runOffenseDiagnostics(diagStats, snap.groups, tree, snap.mainSkillAttack, snap.hitInflicted));
         if (want('qol')) checks.push(...runQoLDiagnostics(snap.groups, snap.items));
       }
 
@@ -4744,12 +4744,12 @@ function runOffenseDiagnostics(
   groups: SkillGroupInfo[],
   tree: PassiveTreeInfo,
   mainSkillAttack: boolean,
-  critAilmentShare: number,
+  inflicted: HitInflictedDPS,
 ): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  const matters = hitChecksThatMatter(stats, mainSkillAttack, critAilmentShare);
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, inflicted);
   if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',

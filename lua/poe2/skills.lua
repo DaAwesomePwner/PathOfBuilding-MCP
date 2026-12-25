@@ -34,7 +34,7 @@
 --   gameCompat.skillWarnings: PoB-PoE2's lineage and skill slot warnings.
 --   gameCompat.snapshotGem: compareSnapshot gems (compare_builds, community
 --     samples): the stat set an active gem with several uses, by its label.
---   gameCompat.critAilmentShare: whether crits raise ailments (diagnose_build).
+--   gameCompat.critsRaiseAilment: whether crits raise ailments (diagnose_build).
 --   gameCompat.BREAKDOWN_STATS: Spirit in get_skill_breakdown.
 return function(ctx)
 	local gameCompat = ctx.gameCompat
@@ -45,11 +45,10 @@ return function(ctx)
 	-- PoB-PoE2 bases an ailment on the hit that inflicts it, critical damage
 	-- bonus included, unless a mod says ailments never count as from crits.
 	-- (It parses "Non-Critical Hits cannot inflict Ailments" but does not model it.)
-	function gameCompat.critAilmentShare()
+	function gameCompat.critsRaiseAilment()
 		local env = build.calcsTab and build.calcsTab.mainEnv
 		local skill = env and env.player and env.player.mainSkill
-		if not skill or not skill.skillModList then return 0 end
-		return skill.skillModList:Flag(skill.skillCfg, "AilmentsAreNeverFromCrit") and 0 or 1
+		return skill ~= nil and skill.skillModList ~= nil and not skill.skillModList:Flag(skill.skillCfg, "AilmentsAreNeverFromCrit")
 	end
 
 	function gameCompat.isActiveEffect(effect, gem, index)

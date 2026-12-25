@@ -29,22 +29,31 @@ export const HIT_CHECK_STATS = [
 const MIN_DEPENDENT_SHARE = 0.2;
 
 /**
- * Which hit checks concern the main skill, from PoB's own DPS parts: hits
- * (TotalDPS, impales, mirages), the skill's own damage over time (TotalDot,
- * which neither crit nor accuracy changes) and the rest of TotalDotDPS
- * (ailments its hits inflict). Ailments always need the hit to land;
- * `critAilmentShare` (0 to 1, from the bridge) of them gains from crits. Only
- * attacks use accuracy (AccuracyHitChance leaves out the enemy's block chance,
- * which HitChance has). `resolute`: Resolute Technique is an option, i.e. an
- * attack whose damage is not mostly ailments its crits inflict.
+ * DPS the main skill's hits deal besides TotalDPS and ImpaleDPS, from the
+ * bridge (`gameCompat.hitInflictedDPS`): the ailments they inflict (with the
+ * ground made from an ignite or poison), those of them that crits raise, and
+ * the hits of its mirages (MirageDPS also has their damage over time).
  */
-export function hitChecksThatMatter(stats: Stats, attack: boolean, critAilmentShare: number): { crit: boolean; accuracy: boolean; resolute: boolean } {
+export interface HitInflictedDPS { ailments: number; critAilments: number; mirageHits: number }
+
+/**
+ * Which hit checks concern the main skill: each part's share of the skill's
+ * total DPS (TotalDPS + ImpaleDPS + MirageDPS + TotalDotDPS; PoB multiplies
+ * culling and the like onto all of it alike). Crit changes hits and
+ * `critAilments`; landing a hit, hits and all `ailments`. Everything else
+ * (the skill's own damage over time, ground effects, corrupting blood, decay)
+ * depends on neither. Only attacks use accuracy (AccuracyHitChance leaves out
+ * the enemy's block chance, which HitChance has). `resolute`: Resolute
+ * Technique is an option, i.e. an attack whose ailments from crits do not
+ * outweigh its hits.
+ */
+export function hitChecksThatMatter(stats: Stats, attack: boolean, inflicted: HitInflictedDPS): { crit: boolean; accuracy: boolean; resolute: boolean } {
   const n = (key: string): number => Math.max(0, toNumber(stats[key] ?? 0));
-  const hits = n('TotalDPS') + n('ImpaleDPS') + n('MirageDPS');
-  const allDot = Math.max(n('TotalDotDPS'), n('TotalDot'));
-  const ailments = allDot - n('TotalDot');
-  const critAilments = ailments * critAilmentShare;
-  const total = hits + allDot;
+  const direct = n('TotalDPS') + n('ImpaleDPS');
+  const total = direct + n('MirageDPS') + Math.max(n('TotalDotDPS'), n('TotalDot'));
+  const hits = direct + Math.min(inflicted.mirageHits, n('MirageDPS'));
+  const ailments = Math.min(inflicted.ailments, total - hits);
+  const critAilments = Math.min(inflicted.critAilments, ailments);
   const enough = (part: number): boolean => total > 0 && part / total >= MIN_DEPENDENT_SHARE;
   return {
     crit: enough(hits + critAilments),
@@ -185,11 +194,11 @@ export function runPoE2ResourceDiagnostics(stats: Stats): DiagnosticCheck[] {
   return out;
 }
 
-export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo, mainSkillAttack: boolean, critAilmentShare: number): DiagnosticCheck[] {
+export function runPoE2OffenseDiagnostics(stats: Stats, groups: SkillGroupInfo[], tree: PassiveTreeInfo, mainSkillAttack: boolean, inflicted: HitInflictedDPS): DiagnosticCheck[] {
   const out: DiagnosticCheck[] = [];
   const crit = toNumber(stats.CritChance ?? 0);
   const hasRT = tree.summary.keystones.some((k) => /Resolute Technique/i.test(k.name));
-  const matters = hitChecksThatMatter(stats, mainSkillAttack, critAilmentShare);
+  const matters = hitChecksThatMatter(stats, mainSkillAttack, inflicted);
   if (matters.crit && crit > 5 && crit < 40 && !hasRT) {
     out.push({
       category: 'offense',
