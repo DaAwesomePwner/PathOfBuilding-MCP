@@ -128,12 +128,14 @@ async function test1Keys(): Promise<void> {
   // The descriptions say what the options do: they set conditions, no flask or charm is turned on or off.
   for (const [game, on] of [['poe1', 'Flasks'], ['poe2', 'Flasks and charms']] as const) {
     for (const { name, description, options } of BuildSession.listScenarios(game)) {
-      const own = description.replace(/ ?Flasks( and charms)? turned on in the build still count.*$/, '');
+      const own = description.replace(/ ?(Flasks|Charms|Flasks and charms) turned on in the build still count.*$/, '');
       assert(!/uptime|(flask|charm)s? active/i.test(own), `${game} ${name} promises flasks: ${description}`);
       assert(options.conditionUsingFlask === undefined ? !/flask|charm/i.test(own) : /"using a flask"/.test(own) && /"using a charm"/.test(own), `${game} ${name}: ${description}`);
       for (const [key, word] of [['usePowerCharges', /power/i], ['useFrenzyCharges', /frenzy/i], ['useEnduranceCharges', /endurance/i], ['buffOnslaught', /onslaught/i], ['buffFortification', /fortif/i]] as const) {
         assert(options[key] === undefined || word.test(own), `${game} ${name} does not say what it does to ${key}: ${description}`);
       }
+      // An option left unticked is not a condition that is off: PoB sets it itself for a flask or charm that is on.
+      assert(!/\boff\b|condition/i.test(own) && (options.conditionUsingCharm !== false || /still count, also for "using a (flask|charm)"/.test(description)), `${game} ${name} says a condition is off: ${description}`);
       if (name === 'no_buffs' || name === 'uber_boss') {
         assert(description.includes(`${on} turned on in the build still count`) && /set_flask_active/.test(description) && /evaluate_changes `flasks`/.test(description), `${game} ${name}: ${description}`);
       }
@@ -221,6 +223,14 @@ async function test2Scenarios(bridge: LuaBridge): Promise<void> {
     const sim = await session.simulateScenario(name);
     assert(sim.after.FireResist === sim.before.FireResist && Number(sim.after.FireResist) === Number(charmOff.stats.FireResist) + 25, `${name} with a Ruby Charm on: ${sim.before.FireResist} -> ${sim.after.FireResist}, off ${charmOff.stats.FireResist}`);
   }
+  // A charm that is on also meets the "using a charm" condition these presets leave unticked.
+  await session.swapItemWithDiff('Ring 1', ['Rarity: RARE', 'Charm Loop', 'Ruby Ring', 'Implicits: 0', '60% increased Damage while you have an active Charm'].join('\n'));
+  for (const name of ['no_buffs', 'uber_boss', 'pinnacle_boss', 'boss_debuffed']) {
+    const config = POE2_SCENARIO_PRESETS[name].options;
+    const [on, off] = (await session.probe({ stats: ['CombinedDPS'], variants: [{ config }, { config, flasks: ['Charm 1', 'Charm 2'].map((slot) => ({ slot, active: false })) }] })).results;
+    assert(Number(off.stats.CombinedDPS) > 0 && Number(on.stats.CombinedDPS) > Number(off.stats.CombinedDPS) * 1.05, `${name}: "using a charm" with charms on ${on.stats.CombinedDPS}, off ${off.stats.CombinedDPS}`);
+  }
+  await session.undoLastChange();
   await session.undoLastChange();
   await session.undoLastChange();
 

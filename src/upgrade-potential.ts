@@ -517,14 +517,17 @@ class Potential {
     } as unknown as UpgradeGain;
     const warnings = this.warnings(base, after, f.req);
     // Weighing keeps the committed build's granted skills and tree, so the mods' own worths hold only where the weighed item gives the measured numbers.
-    const sound = Object.values(WORTHS).every((stat) => !pct(num(after[stat]) - num(f.weighed[stat]), num(base[stat])));
-    const unsound = !sound && f.mods.some((m) => Object.keys(WORTHS).some((key) => key in m));
+    const differs = (stat: string): boolean => {
+      const [now, measured, weighed] = [base, after, f.weighed].map((stats) => num(stats[stat]));
+      return !!pct(measured - weighed, now > 0 ? now : Math.max(Math.abs(measured), Math.abs(weighed)));
+    };
+    const unsound = f.mods.length > 0 && Object.values(WORTHS).some(differs);
     return {
       gain,
       benchmark: {
         base: f.plan.base!,
         ...(f.plan.chosen ? { baseChosen: true as const } : {}),
-        mods: unsound ? f.mods.map(({ mod, type, tier }) => ({ mod, type, tier })) : f.mods,
+        mods: unsound ? f.mods.map(({ mod, type, tier }): BenchmarkMod => ({ mod, type, tier })) : f.mods,
         ...(r.emptied && r.emptied.length > 0 ? { empties: r.emptied } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
         ...(unsound ? { note: NO_WORTHS } : {}),

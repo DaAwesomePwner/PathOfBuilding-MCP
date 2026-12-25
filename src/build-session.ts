@@ -3604,7 +3604,7 @@ export class BuildSession {
 
 const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
   mapping: {
-    description: 'Map clear: no boss; power, frenzy and endurance charges, Onslaught and Fortification on.',
+    description: 'Map clear: no boss; ticks power, frenzy and endurance charges, Onslaught and Fortification.',
     options: {
       enemyIsBoss: 'None',
       usePowerCharges: true,
@@ -3615,7 +3615,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   map_boss: {
-    description: 'Map boss: a standard boss; power, frenzy and endurance charges, Onslaught and Fortification on.',
+    description: 'Map boss: a standard boss; ticks power, frenzy and endurance charges, Onslaught and Fortification.',
     options: {
       enemyIsBoss: 'Boss',
       usePowerCharges: true,
@@ -3626,7 +3626,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   pinnacle_boss: {
-    description: 'Guardian or pinnacle boss: power and endurance charges and Fortification on; frenzy charges and Onslaught off.',
+    description: 'Guardian or pinnacle boss: ticks power and endurance charges and Fortification; unticks frenzy charges and Onslaught.',
     options: {
       enemyIsBoss: 'Pinnacle',
       usePowerCharges: true,
@@ -3637,7 +3637,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   uber_boss: {
-    description: `Uber pinnacle boss: power and endurance charges and Fortification on; frenzy charges and Onslaught off. ${stillCount('Flasks')}`,
+    description: `Uber pinnacle boss: ticks power and endurance charges and Fortification; unticks frenzy charges and Onslaught. ${stillCount('Flasks', '"using a flask"')}`,
     options: {
       enemyIsBoss: 'Uber',
       usePowerCharges: true,
@@ -3648,7 +3648,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   no_buffs: {
-    description: `Power, frenzy and endurance charges, Onslaught and Fortification off. The enemy stays as the build has it. ${stillCount('Flasks')}`,
+    description: `Unticks power, frenzy and endurance charges, Onslaught and Fortification. The enemy stays as the build has it. ${stillCount('Flasks', '"using a flask"')}`,
     options: {
       usePowerCharges: false,
       useFrenzyCharges: false,
@@ -3658,7 +3658,7 @@ const POE1_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   delirium: {
-    description: 'The same options as mapping (nothing of Delirium itself): no boss; power, frenzy and endurance charges, Onslaught and Fortification on.',
+    description: 'The same options as mapping (nothing of Delirium itself): no boss; ticks power, frenzy and endurance charges, Onslaught and Fortification.',
     options: {
       enemyIsBoss: 'None',
       usePowerCharges: true,

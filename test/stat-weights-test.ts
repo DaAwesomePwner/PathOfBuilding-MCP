@@ -374,9 +374,9 @@ async function test10Gains(bridge: LuaBridge, fixtureXml: string): Promise<void>
   log(`PASS: ${rows.filter((r) => r.gain).map((r) => `${r.slot} ${r.gain!.score}`).join(', ')}`);
 }
 
-/** One slot whose item weighs `weighed` DPS with its only mod and 100 without, and measures `exact` when finished. */
-async function stubbedBenchmark(weighed: number, exact: number): Promise<{ benchmark: UpgradeBenchmark; dpsPct?: number; finished: number }> {
-  const stats = (CombinedDPS: number) => ({ CombinedDPS, TotalEHP: 1000 });
+/** One slot whose item weighs `weighed` DPS (and `ehp` EHP) with its only mod and `base` (and 1000) without, and measures `exact` DPS when finished. */
+async function stubbedBenchmark(weighed: number, exact: number, base = 100, ehp = 1000): Promise<{ benchmark: UpgradeBenchmark; dpsPct?: number; finished: number }> {
+  const stats = (CombinedDPS: number, TotalEHP = 1000) => ({ CombinedDPS, TotalEHP });
   const mod = { id: 'Spell1', type: 'Prefix', group: 'Spell', tier: 3, tiers: 8, text: '50% increased Spell Damage' };
   let finished = 0;
   const deps: PotentialDeps = {
@@ -384,13 +384,13 @@ async function stubbedBenchmark(weighed: number, exact: number): Promise<{ bench
     classify: async (variants) => variants.map(() => ({ fallback: true })),
     probe: async (request) => {
       finished += request.variants.length;
-      return { base: stats(100), results: request.variants.map(() => ({ stats: stats(exact), fallback: true })) } as Awaited<ReturnType<PotentialDeps['probe']>>;
+      return { base: stats(base), results: request.variants.map(() => ({ stats: stats(exact, ehp), fallback: true })) } as Awaited<ReturnType<PotentialDeps['probe']>>;
     },
     send: async <T>(command: object): Promise<T> => {
       const c = command as { cmd: string; variants?: Array<{ items: Array<{ affixes: string[] }> }> };
       const reply = c.cmd === 'benchmarkSlots' ? { itemLevel: 82, slots: [{ slot: 'Weapon 1', base: 'Test Staff', prefixLimit: 3, suffixLimit: 3, mods: [mod] }] }
         : c.cmd === 'benchmarkText' ? { text: 'finished' }
-          : { results: c.variants!.map((v) => ({ stats: stats(v.items[0].affixes.length > 0 ? weighed : 100) })) };
+          : { results: c.variants!.map((v) => ({ stats: v.items[0].affixes.length > 0 ? stats(weighed, ehp) : stats(base) })) };
       return reply as T;
     },
   };
@@ -411,6 +411,17 @@ async function test11OwnWorth(): Promise<void> {
     const same = await stubbedBenchmark(120, exact);
     assert(same.benchmark.mods?.[0].dpsPct === 20 && same.benchmark.note === undefined, `${exact}: ${JSON.stringify(same.benchmark)}`);
   }
+  // A build without DPS has no percentage of it, but the difference still shows that the weighed numbers are not the item's.
+  const none = await stubbedBenchmark(120, 80, 0, 1100);
+  assert(JSON.stringify(none.benchmark.mods) === JSON.stringify(off.benchmark.mods) && none.benchmark.note === off.benchmark.note, `no DPS before: ${JSON.stringify(none.benchmark)}`);
+  const noneSame = await stubbedBenchmark(120, 120, 0, 1100);
+  assert(noneSame.benchmark.mods?.[0].ehpPct === 10 && noneSame.benchmark.note === undefined, `no DPS before, as weighed: ${JSON.stringify(noneSame.benchmark)}`);
+  // Noted too where the weighed worth rounds to nothing, so that the row does not stand in for a sound one.
+  const tiny = await stubbedBenchmark(100.004, 130);
+  assert(tiny.benchmark.mods?.[0].dpsPct === undefined && tiny.benchmark.note === off.benchmark.note, `a worth rounded away: ${JSON.stringify(tiny.benchmark)}`);
+  const pair = [tiny, await stubbedBenchmark(120, 120)].map(({ benchmark }, i) => ({ slot: `Ring ${i + 1}`, benchmark }));
+  foldSameMods(pair);
+  assert(pair[1].benchmark.mods?.[0].dpsPct === 20 && pair[1].benchmark.sameModsAs === undefined, `not folded: ${JSON.stringify(pair)}`);
   // A row without the worths does not stand in for one with them.
   const rows = [off, await stubbedBenchmark(120, 120), await stubbedBenchmark(120, 120)].map(({ benchmark }, i) => ({ slot: `Ring ${i + 1}`, benchmark }));
   foldSameMods(rows);

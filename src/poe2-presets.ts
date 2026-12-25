@@ -17,13 +17,16 @@ export interface ScenarioPreset {
   options: Record<string, unknown>;
 }
 
-/** What the presets without buffs do not do: they set conditions, and the flask and charm slots stay as the build has them. */
-export const stillCount = (what: string): string => `${what} turned on in the build still count: turn them off with set_flask_active or evaluate_changes \`flasks\`.`;
+/** What presets do not do: they set config options, the flask and charm slots stay as the build has them, and PoB itself meets the "using a ..." conditions for one that is on. */
+export const stillCount = (what: string, conditions: string): string =>
+  `${what} turned on in the build still count, also for ${conditions}: turn them off with set_flask_active or evaluate_changes \`flasks\`.`;
+const BOTH = stillCount('Flasks and charms', '"using a flask" and "using a charm"');
+const CHARMS = stillCount('Charms', '"using a charm"');
 
 /** The same names as PoE1 where the meaning carries over; no delirium (PoE1 content); boss_debuffed is new. */
 export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
   mapping: {
-    description: 'Map clear: no boss; power, frenzy and endurance charges, Onslaught and the "using a flask" and "using a charm" conditions on.',
+    description: 'Map clear: no boss; ticks power, frenzy and endurance charges, Onslaught, "using a flask" and "using a charm".',
     options: {
       enemyIsBoss: 'None',
       usePowerCharges: true,
@@ -35,7 +38,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   map_boss: {
-    description: 'Map boss: a standard boss; power, frenzy and endurance charges, Onslaught and the "using a flask" and "using a charm" conditions on.',
+    description: 'Map boss: a standard boss; ticks power, frenzy and endurance charges, Onslaught, "using a flask" and "using a charm".',
     options: {
       enemyIsBoss: 'Boss',
       usePowerCharges: true,
@@ -47,7 +50,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   pinnacle_boss: {
-    description: 'Pinnacle boss: power and endurance charges and the "using a flask" condition on; frenzy charges, Onslaught and the "using a charm" condition off.',
+    description: `Pinnacle boss: ticks power and endurance charges and "using a flask"; unticks frenzy charges, Onslaught and "using a charm". ${CHARMS}`,
     options: {
       enemyIsBoss: 'Pinnacle',
       usePowerCharges: true,
@@ -59,7 +62,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   uber_boss: {
-    description: `Uber pinnacle boss: power and endurance charges on; frenzy charges, Onslaught and the "using a flask" and "using a charm" conditions off. ${stillCount('Flasks and charms')}`,
+    description: `Uber pinnacle boss: ticks power and endurance charges; unticks frenzy charges, Onslaught, "using a flask" and "using a charm". ${BOTH}`,
     options: {
       enemyIsBoss: 'Uber',
       usePowerCharges: true,
@@ -71,7 +74,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   no_buffs: {
-    description: `Power, frenzy and endurance charges, Onslaught and the "using a flask" and "using a charm" conditions off. The enemy stays as the build has it. ${stillCount('Flasks and charms')}`,
+    description: `Unticks power, frenzy and endurance charges, Onslaught, "using a flask" and "using a charm". The enemy stays as the build has it. ${BOTH}`,
     options: {
       usePowerCharges: false,
       useFrenzyCharges: false,
@@ -82,7 +85,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   boss_debuffed: {
-    description: 'As pinnacle_boss (power and endurance charges and the "using a flask" condition on; frenzy charges, Onslaught and the "using a charm" condition off), with the enemy Shocked, Chilled, Armour Broken and Exposed to Fire, Cold and Lightning.',
+    description: `As pinnacle_boss (ticks power and endurance charges and "using a flask"; unticks frenzy charges, Onslaught and "using a charm"), with the enemy Shocked, Chilled, Armour Broken and Exposed to Fire, Cold and Lightning. ${CHARMS}`,
     options: {
       enemyIsBoss: 'Pinnacle',
       usePowerCharges: true,
