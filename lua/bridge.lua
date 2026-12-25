@@ -4158,7 +4158,8 @@ function gameCompat.rolledLine(modLine)
 end
 
 -- The item's mod lines of its selected variants, as often as PoB counts each
--- (Mageblood can select one twice), like PoB's item tooltip.
+-- (Mageblood can select one twice), like PoB's item tooltip. PoE2: a line
+-- switched off in PoB, which it lists but does not count, is marked.
 function gameCompat.describeModLines(item, lines)
 	local out = { }
 	if not lines then return out end
@@ -4175,6 +4176,7 @@ function gameCompat.describeModLines(item, lines)
 					fractured = modLine.fractured or false,
 					enchant = modLine.enchant or false,
 					implicit = modLine.implicit or false,
+					disabled = GAME == "poe2" and modLine.disabled and true or nil,
 				})
 			end
 		end
@@ -8853,9 +8855,19 @@ do
 		local out = { }
 		for _, key in ipairs(keys) do
 			local node, target = nodes[key].node, nodes[key].granted
-			local stats = itemData.clip(table.concat(node.sd or { }, " / "))
+			local live = target and (build.spec.nodes[target.id] or target)
+			-- PoB applies a notable a timeless jewel conquered as the jewel left it.
+			local applied = live and live.conqueredBy and live or node
+			local becomes = applied.dn ~= node.dn and applied.dn or nil
+			local lines = { }
+			for _, line in ipairs(applied.sd or { }) do
+				-- PoB sets a blank line before the stats a jewel adds.
+				if applied == node or line:find("%S") then lines[#lines + 1] = line end
+			end
+			local stats = itemData.clip(table.concat(lines, " / "))
 			local recipe = itemData.recipeText(node)
-			if needle ~= "" and not (key:find(needle, 1, true) or table.concat(node.sd or { }, "\n"):lower():find(needle, 1, true)
+			if needle ~= "" and not (key:find(needle, 1, true) or (becomes and becomes:lower():find(needle, 1, true))
+				or table.concat(lines, "\n"):lower():find(needle, 1, true)
 				or recipe:lower():find(needle, 1, true)) then
 				-- The caller's own filter: not reported.
 			elseif key == presentKey and not plan.inactive then
@@ -8867,8 +8879,7 @@ do
 			elseif build.spec.allocNodes[target.id] and not build.spec.allocNodes[target.id].isGrantedPassive then
 				leftOut.add("already allocated on the passive tree", node.dn)
 			else
-				local live = build.spec.nodes[target.id] or target
-				out[#out + 1] = { name = node.dn, recipe = recipe, stats = stats,
+				out[#out + 1] = { name = node.dn, becomes = becomes, recipe = recipe, stats = stats,
 					same = not inRadius[target.id] and not live.conqueredBy and live.type == "Notable" and live.modKey or nil }
 			end
 		end

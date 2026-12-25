@@ -111,6 +111,8 @@ async function checkKeys(game: Game, session: BuildSession): Promise<void> {
   log(`  ${game}: ${presets.length} presets and ${Object.keys(BUFF_KEY_MAPS[game]).length} aliases use real keys`);
 }
 
+const RUBY_CHARM = ['Rarity: MAGIC', 'Ruby Charm'].join('\n');
+
 async function test1Keys(): Promise<void> {
   log('Test 1: preset and alias keys per game');
   const poe1Names = BuildSession.listScenarios('poe1').map((s) => s.name);
@@ -123,6 +125,20 @@ async function test1Keys(): Promise<void> {
   assert(!poe2Names.includes('delirium') && poe2Names.includes('boss_debuffed'), `PoE2 presets: ${poe2Names}`);
   assert(['mapping', 'map_boss', 'pinnacle_boss', 'uber_boss', 'no_buffs'].every((n) => poe2Names.includes(n)), 'shared names');
   assert(Object.values(POE2_SCENARIO_PRESETS).every((p) => p.options.buffFortification === undefined), 'no Fortification on PoE2');
+  // The descriptions say what the options do: they set conditions, no flask or charm is turned on or off.
+  for (const [game, on] of [['poe1', 'Flasks'], ['poe2', 'Flasks and charms']] as const) {
+    for (const { name, description, options } of BuildSession.listScenarios(game)) {
+      const own = description.replace(/ ?Flasks( and charms)? turned on in the build still count.*$/, '');
+      assert(!/uptime|(flask|charm)s? active/i.test(own), `${game} ${name} promises flasks: ${description}`);
+      assert(options.conditionUsingFlask === undefined ? !/flask|charm/i.test(own) : /"using a flask"/.test(own) && /"using a charm"/.test(own), `${game} ${name}: ${description}`);
+      for (const [key, word] of [['usePowerCharges', /power/i], ['useFrenzyCharges', /frenzy/i], ['useEnduranceCharges', /endurance/i], ['buffOnslaught', /onslaught/i], ['buffFortification', /fortif/i]] as const) {
+        assert(options[key] === undefined || word.test(own), `${game} ${name} does not say what it does to ${key}: ${description}`);
+      }
+      if (name === 'no_buffs' || name === 'uber_boss') {
+        assert(description.includes(`${on} turned on in the build still count`) && /set_flask_active/.test(description) && /evaluate_changes `flasks`/.test(description), `${game} ${name}: ${description}`);
+      }
+    }
+  }
   assert(JSON.stringify([...SCENARIO_NAMES].sort()) === JSON.stringify([...new Set([...poe1Names, ...poe2Names])].sort()), 'the enum is the union');
   assert(BUFF_KEY_MAPS.poe1.shocked === 'conditionShocked' && POE2_BUFF_KEY_MAP.shocked === 'conditionShocked', 'shocked stays the player');
   assert(POE2_BUFF_KEY_MAP.enemyShocked === 'conditionEnemyShocked' && POE2_BUFF_KEY_MAP.fortify === undefined, 'PoE2 enemy aliases, no fortify');
@@ -196,6 +212,17 @@ async function test2Scenarios(bridge: LuaBridge): Promise<void> {
     assert(Number(sim.after.CombinedDPS) > 0 && Number(sim.after.CombinedDPS) <= Number(sim.before.CombinedDPS), `no_buffs against ${boss}: ${sim.before.CombinedDPS} -> ${sim.after.CombinedDPS}`);
     await session.undoLastChange();
   }
+
+  // As their descriptions say, a charm that is on still counts in no_buffs and uber_boss; `flasks` turns it off.
+  await session.swapItemWithDiff('Charm 2', RUBY_CHARM);
+  await session.setFlaskActive('Charm 2', true);
+  const [charmOff] = (await session.probe({ stats: ['FireResist'], variants: [{ config: POE2_SCENARIO_PRESETS.no_buffs.options, flasks: [{ slot: 'Charm 2', active: false }] }] })).results;
+  for (const name of ['no_buffs', 'uber_boss']) {
+    const sim = await session.simulateScenario(name);
+    assert(sim.after.FireResist === sim.before.FireResist && Number(sim.after.FireResist) === Number(charmOff.stats.FireResist) + 25, `${name} with a Ruby Charm on: ${sim.before.FireResist} -> ${sim.after.FireResist}, off ${charmOff.stats.FireResist}`);
+  }
+  await session.undoLastChange();
+  await session.undoLastChange();
 
   // Aliases map to their PoE2 keys: the same numbers as the raw keys.
   const aliased = await unchanged('toggle', session, bridge, () => session.toggleBuffs({

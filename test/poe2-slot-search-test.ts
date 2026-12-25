@@ -5,7 +5,7 @@
 //      two-handed weapon that empties the off-hand, skill-granting amulets, charms and flasks on and off); gear
 //      jewel sockets take none; refused past the charm limit.
 //   2. Anoints: rows equal compare_items and swap_item; rolls and corruption enchantments stay; the present
-//      anoint's worth.
+//      anoint's worth; the stats of a notable a timeless jewel conquered are the ones PoB applies.
 //   3. End to end over MCP with game: 'poe2': refused without a build, tags, compact reply.
 //   After every search the export, undo depth, crash journal and probe fingerprint are unchanged.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -27,6 +27,7 @@ const bridge = new LuaBridge(env.paths, 60_000, { game: env.game });
 const session = new BuildSession(bridge);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(testDir, '..', 'src', 'server.ts');
+const TREE_SOCKET = 60735;
 const RUBY_CHARM = ['Rarity: MAGIC', 'Ruby Charm'].join('\n');
 const SAPPHIRE_CHARM = ['Rarity: MAGIC', 'Sapphire Charm'].join('\n');
 const WAND = ['Rarity: RARE', 'Test Wand', 'Withered Wand', '50% increased Spell Damage'].join('\n');
@@ -288,6 +289,17 @@ async function testAnoints(): Promise<void> {
     assert(locked.notes?.[0].startsWith(`The equipped amulet is ${word}: `) && /cannot be given a new or different anoint/.test(locked.notes[0]), `${line}: ${JSON.stringify(locked.notes)}`);
     await session.undoLastChange();
   }
+  // Conquered notables read as PoB has them on the tree with the jewel in (this PoB changes none of their stats yet).
+  type Listed = { name: string; stats: string; same?: string; becomes?: string };
+  const listed = async (): Promise<Listed[]> => (await bridge.send<{ candidates: Listed[] }>({ cmd: 'slotCandidates', slot: 'Amulet', kind: 'anoint' })).candidates;
+  await session.allocateNodes([TREE_SOCKET]);
+  const plain = await listed();
+  await session.swapItemWithDiff(`Jewel ${TREE_SOCKET}`, ['Rarity: UNIQUE', 'Undying Hate', 'Timeless Jewel', 'Radius: Very Large', 'Implicits: 0',
+    'Glorifying the defilement of 1000 souls in tribute to Amanamu', 'Passives in radius are Conquered by the Abyssals', 'Historic'].join('\n'));
+  const conquered = await listed();
+  const alone = conquered.filter((c, i) => c.same === undefined && plain[i].same !== undefined);
+  assert(conquered.length === plain.length && alone.length > 0, `the jewel reaches ${alone.length} notables`);
+  assert(conquered.every((c, i) => c.name === plain[i].name && c.stats === plain[i].stats && c.becomes === undefined), 'names and stats');
   while (session.undoStackDepth() > 0) await session.undoLastChange();
   log('PASS');
 }

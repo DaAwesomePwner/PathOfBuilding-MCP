@@ -30,6 +30,8 @@
 //      each mod's own worth; resistance and attribute warnings; equal jewels
 //      listed once; a slot's result does not depend on the others; sockets
 //      kept, abyssal ones too; one failing slot, the time budget.
+//  11. Without an engine: the mods' own worths are left out, with a note, where
+//      the finished item measures differently from what they were weighed with.
 import { mkdtempSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -38,6 +40,7 @@ import { BuildSession, type UpgradeSuggestion } from '../src/build-session.js';
 import { evaluateChanges, roundStat } from '../src/evaluate-changes.js';
 import { EngineCommandError, LuaBridge } from '../src/lua-bridge.js';
 import { compactStatWeights, computeStatWeights, DEFAULT_STAT_WEIGHT_MODS } from '../src/stat-weights.js';
+import { foldSameMods, upgradePotential, type PotentialDeps, type UpgradeBenchmark } from '../src/upgrade-potential.js';
 import { UserError } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
 
@@ -371,8 +374,53 @@ async function test10Gains(bridge: LuaBridge, fixtureXml: string): Promise<void>
   log(`PASS: ${rows.filter((r) => r.gain).map((r) => `${r.slot} ${r.gain!.score}`).join(', ')}`);
 }
 
+/** One slot whose item weighs `weighed` DPS with its only mod and 100 without, and measures `exact` when finished. */
+async function stubbedBenchmark(weighed: number, exact: number): Promise<{ benchmark: UpgradeBenchmark; dpsPct?: number; finished: number }> {
+  const stats = (CombinedDPS: number) => ({ CombinedDPS, TotalEHP: 1000 });
+  const mod = { id: 'Spell1', type: 'Prefix', group: 'Spell', tier: 3, tiers: 8, text: '50% increased Spell Damage' };
+  let finished = 0;
+  const deps: PotentialDeps = {
+    running: () => true,
+    classify: async (variants) => variants.map(() => ({ fallback: true })),
+    probe: async (request) => {
+      finished += request.variants.length;
+      return { base: stats(100), results: request.variants.map(() => ({ stats: stats(exact), fallback: true })) } as Awaited<ReturnType<PotentialDeps['probe']>>;
+    },
+    send: async <T>(command: object): Promise<T> => {
+      const c = command as { cmd: string; variants?: Array<{ items: Array<{ affixes: string[] }> }> };
+      const reply = c.cmd === 'benchmarkSlots' ? { itemLevel: 82, slots: [{ slot: 'Weapon 1', base: 'Test Staff', prefixLimit: 3, suffixLimit: 3, mods: [mod] }] }
+        : c.cmd === 'benchmarkText' ? { text: 'finished' }
+          : { results: c.variants!.map((v) => ({ stats: stats(v.items[0].affixes.length > 0 ? weighed : 100) })) };
+      return reply as T;
+    },
+  };
+  const row = (await upgradePotential(deps, ['Weapon 1'])).slots.get('Weapon 1')!;
+  assert('gain' in row, `stubbed benchmark: ${JSON.stringify(row)}`);
+  return { benchmark: row.benchmark, dpsPct: row.gain.dpsPct, finished };
+}
+
+async function test11OwnWorth(): Promise<void> {
+  log('Test 11: a mod\'s own worth is reported only when it holds for the finished item');
+  // The skill the item grants counts only in the exact measurement: 80, with the mod or without it.
+  const off = await stubbedBenchmark(120, 80);
+  assert(off.dpsPct === -20 && off.finished === 1, `the gain is the exact one, measured once: ${JSON.stringify(off)}`);
+  assert(JSON.stringify(off.benchmark.mods) === '[{"mod":"50% increased Spell Damage","type":"Prefix","tier":"3/8"}]', `no worth of its own: ${JSON.stringify(off.benchmark)}`);
+  assert(/^what each mod is worth is left out: /.test(off.benchmark.note ?? ''), `the reason: ${off.benchmark.note}`);
+  // The same numbers, or a difference the rounding hides: as before.
+  for (const exact of [120, 120.004]) {
+    const same = await stubbedBenchmark(120, exact);
+    assert(same.benchmark.mods?.[0].dpsPct === 20 && same.benchmark.note === undefined, `${exact}: ${JSON.stringify(same.benchmark)}`);
+  }
+  // A row without the worths does not stand in for one with them.
+  const rows = [off, await stubbedBenchmark(120, 120), await stubbedBenchmark(120, 120)].map(({ benchmark }, i) => ({ slot: `Ring ${i + 1}`, benchmark }));
+  foldSameMods(rows);
+  assert(rows[1].benchmark.mods?.[0].dpsPct === 20 && rows[2].benchmark.sameModsAs === 'Ring 2', `folded: ${JSON.stringify(rows)}`);
+  log('PASS');
+}
+
 async function main(): Promise<void> {
   const { paths, fixturePath } = setupTestEnv();
+  await test11OwnWorth();
   const bridge = new LuaBridge(paths, 120_000);
   const session = new BuildSession(bridge);
   const fixtureXml = readFileSync(fixturePath, 'utf8');

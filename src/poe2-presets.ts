@@ -17,10 +17,13 @@ export interface ScenarioPreset {
   options: Record<string, unknown>;
 }
 
+/** What the presets without buffs do not do: they set conditions, and the flask and charm slots stay as the build has them. */
+export const stillCount = (what: string): string => `${what} turned on in the build still count: turn them off with set_flask_active or evaluate_changes \`flasks\`.`;
+
 /** The same names as PoE1 where the meaning carries over; no delirium (PoE1 content); boss_debuffed is new. */
 export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
   mapping: {
-    description: 'Standard map-clear: all charges, onslaught, a flask and a charm active.',
+    description: 'Map clear: no boss; power, frenzy and endurance charges, Onslaught and the "using a flask" and "using a charm" conditions on.',
     options: {
       enemyIsBoss: 'None',
       usePowerCharges: true,
@@ -32,7 +35,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   map_boss: {
-    description: 'Map boss tier: charges and onslaught up, a flask and a charm active.',
+    description: 'Map boss: a standard boss; power, frenzy and endurance charges, Onslaught and the "using a flask" and "using a charm" conditions on.',
     options: {
       enemyIsBoss: 'Boss',
       usePowerCharges: true,
@@ -44,7 +47,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   pinnacle_boss: {
-    description: 'Pinnacle boss: frenzy and onslaught harder to sustain, a flask active, no charm.',
+    description: 'Pinnacle boss: power and endurance charges and the "using a flask" condition on; frenzy charges, Onslaught and the "using a charm" condition off.',
     options: {
       enemyIsBoss: 'Pinnacle',
       usePowerCharges: true,
@@ -56,7 +59,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   uber_boss: {
-    description: 'Uber pinnacle boss: maximum incoming damage, no flask or charm uptime, no onslaught.',
+    description: `Uber pinnacle boss: power and endurance charges on; frenzy charges, Onslaught and the "using a flask" and "using a charm" conditions off. ${stillCount('Flasks and charms')}`,
     options: {
       enemyIsBoss: 'Uber',
       usePowerCharges: true,
@@ -68,7 +71,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   no_buffs: {
-    description: 'Worst-case buffs: no charges, no onslaught, no flask or charm uptime. The enemy stays as the build has it.',
+    description: `Power, frenzy and endurance charges, Onslaught and the "using a flask" and "using a charm" conditions off. The enemy stays as the build has it. ${stillCount('Flasks and charms')}`,
     options: {
       usePowerCharges: false,
       useFrenzyCharges: false,
@@ -79,7 +82,7 @@ export const POE2_SCENARIO_PRESETS: Record<string, ScenarioPreset> = {
     },
   },
   boss_debuffed: {
-    description: 'Pinnacle boss as pinnacle_boss, with the enemy Shocked, Chilled, Armour Broken and Exposed to Fire, Cold and Lightning.',
+    description: 'As pinnacle_boss (power and endurance charges and the "using a flask" condition on; frenzy charges, Onslaught and the "using a charm" condition off), with the enemy Shocked, Chilled, Armour Broken and Exposed to Fire, Cold and Lightning.',
     options: {
       enemyIsBoss: 'Pinnacle',
       usePowerCharges: true,
