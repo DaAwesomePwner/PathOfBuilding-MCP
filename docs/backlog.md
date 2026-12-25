@@ -257,5 +257,9 @@ merged up to `8ac5a8a4` plus T10). None gives wrong numbers today unless it says
   and stat set but not its corruption level, so the numbers can differ from
   the group as it is. The reply's `note` says so; carry `corruptLevel` into the
   rebuilt gem instead.
+- **`suggest_upgrades` gives cluster jewels no gain** (PoE1). Their worth is the
+  passives they add to the tree, so a benchmark needs its own design (which
+  notables, sockets and small passives a realistic one has); the row is listed
+  unranked with a note.
 - **PoE2 Charm Socket tree nodes are untested.** The `0_5` tree has none, so
   the `treeCharmSocket` slot kind and its refusal reasons have no fixture.

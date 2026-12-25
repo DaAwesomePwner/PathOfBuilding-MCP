@@ -1196,13 +1196,13 @@ tools.engine<{ slot?: string; modSlots?: number }>(
   'suggest_upgrades',
   {
     description:
-      "Rank item slots by upgrade priority: gear of the weapon set in use (Ring 3 while Path of Building shows it), flask slots, allocated passive-tree jewel sockets, abyssal sockets the item in their slot has, and the tree-gated slots (Wickerman, grafts) while shown. Each equipped slot's DPS/EHP contribution is measured by emptying it as unequip_item would, through Path of Building's own calculator without changing the build; lowest contributors are flagged for replacement. " +
-      `An inactive flask slot, or a flask that adds nothing to DPS or EHP (recovery and movement speed are part of neither), is listed unranked (priority null, with a note); at most ${MAX_SUGGEST_TREE_JEWELS} passive-tree jewel sockets are measured per call (each takes a full recalculation, ~0.3-0.5 s), the others are listed unmeasured (priority and contributions null, with a note). Empty jewel and abyssal sockets and empty Wickerman slots are listed unranked after the measured slots (priority null, with a note) and get suggestedMods / suggestedViscera only when asked for with \`slot\`; empty gear and flask slots lead the ranking. ` +
-      `The first modSlots slots Path of Building's trade query generator supports (default ${DEFAULT_MOD_SLOTS}; the given slot when \`slot\` is set) get suggestedMods: the mods it weighs highest for that slot on this build ({mod, weight}: weight = stat-score gain per 1 point of the mod, FullDPS 1 + TotalEHP 0.5; listed by a typical roll's gain), about 0.5-1 s a slot. ` +
+      "Rank item slots by what a realistic better item would add: gear of the weapon set in use (Ring 3 while Path of Building shows it), flask slots, allocated passive-tree jewel sockets, abyssal sockets the item in their slot has, and the tree-gated slots (Wickerman, grafts) while shown. For gear, weapons and jewels, `gain` is what a benchmark rare on the present item's base adds over that item (score, dps / ehp with percentages); `benchmark` lists its mods with their own worth (or sameModsAs an earlier slot), warnings (a resistance cap lost, attributes missing) and, with `slot`, its itemText for compare_items / evaluate_changes; the reply's top-level `benchmark` states the rule (tier, roll, item level). An empty gear slot is ranked on a base chosen for the build. The build is not changed. " +
+      `Other slots have no estimate and are listed after the ranked ones (priority null, with a note): flasks, tinctures, grafts, Viscera, empty jewel / abyssal sockets and empty Wickerman slots (\`slot\` estimates an empty socket), passive-tree jewel sockets past ${MAX_SUGGEST_TREE_JEWELS}, and slots past the call's bounds. ` +
+      `The first modSlots slots Path of Building's trade query generator supports (default ${DEFAULT_MOD_SLOTS}; the given slot when \`slot\` is set) also get suggestedMods: the mods it weighs highest for that slot on this build ({mod, weight}: weight = stat-score gain per 1 point of the mod, FullDPS 1 + TotalEHP 0.5; listed by a typical roll's gain), about 0.5-1 s a slot. ` +
       'Grafts and tinctures are weighed from Path of Building\'s graft / tincture mods (its trade data has no category for them); Wickerman slots get suggestedViscera instead ({name, score}: the best Viscera parts for the slot, as generate_trade_search ranks them, about 2 s). Empty flask and graft slots get a modsError instead. ' +
-      'A slot that cannot be measured is listed last with an `error`. Returns `suggestions` (ranked slots first, highest priority first, empty gear / flask slots before equipped ones; then unranked equipped slots; then empty jewel / abyssal sockets; then errors): slot, kind (gear / flask / treeJewel / abyssal / treeGated; PoE2 also charm / jewel / limb), parentSlot (abyssal, jewel), active (flask, charm), currentItemName, empty, dpsContribution, ehpContribution, priority (0-100), note, suggestedMods / suggestedViscera / modsError; ' +
+      'A slot that cannot be measured is listed last with an `error`. Each of `suggestions` has slot, kind (gear / flask / treeJewel / abyssal / treeGated; PoE2 also charm / jewel / limb), parentSlot (abyssal, jewel), active (flask, charm), currentItemName, empty, dpsContribution and ehpContribution (what the present item gives, measured by emptying the slot), priority (0-100, from gain.score), gain, benchmark, note, suggestedMods / suggestedViscera / modsError; ' +
       'list_equipped_items / get_item_in_slot give the items themselves, generate_trade_search the full weighted search, stat_weights the worth of any mod line. ' +
-      'Path of Exile 2: charm slots are kind charm (an inactive one is not measured, as flasks; an empty one past the free charm slots is unranked with a note), gear jewel sockets kind jewel (like abyssal sockets), Transcendent Limb slots kind limb (an empty one unranked; no mods to weigh); emptying an item that gives charm slots (the belt) is measured with the active charms past the slots left turned off (noted); suggested mods come from the PoE2 trade query generator of Path of Building, and flask and charm slots get a modsError (their mods move none of the weighed stats on most builds) unless asked for with `slot`. ' +
+      'Path of Exile 2: charm slots are kind charm (an inactive one is not measured, as flasks), gear jewel sockets kind jewel (like abyssal sockets), Transcendent Limb slots kind limb (no mods); charms and limbs have no estimate; emptying an item that gives charm slots (the belt) is measured with the active charms past the slots left turned off (noted); flask and charm slots get a modsError (their mods move none of the weighed stats on most builds) unless asked for with `slot`. ' +
       CHARM_LIMIT_REFUSAL_NOTE,
     inputSchema: {
       slot: z.string().optional().describe('Focus on one slot (e.g. "Body Armour", "Flask 2", "Jewel 26725", "Belt Abyssal Socket 1"). Omit for all slots.'),
@@ -1211,7 +1211,7 @@ tools.engine<{ slot?: string; modSlots?: number }>(
     },
   },
   async ({ slot, modSlots }, session) => {
-    const suggestions = await session.suggestUpgrades(slot, { modSlots });
+    const { suggestions, benchmark } = await session.suggestUpgradesReport(slot, { modSlots });
     // Slots the trade generator was run for, and supported slots it was not
     // (unsupported ones carry their modsError without a query): the ones a
     // larger modSlots reaches, and empty or unmeasured jewel / abyssal sockets
@@ -1236,7 +1236,10 @@ tools.engine<{ slot?: string; modSlots?: number }>(
       modsNote = `${modsNote ? `${modsNote}; ` : ''}suggestedMods were computed for ${queried} supported slot(s) only; ${how.join('; ')}`;
     }
     return {
+      benchmark,
       suggestions: suggestions.map(({ currentItem: _item, modsQueried: _queried, ...rest }) => rest),
+      ...(suggestions.some((s) => s.suggestedMods !== undefined)
+        ? { suggestedModsFrom: "Path of Building's trade search weights (per point of the mod), not the benchmark; benchmark.mods are the mods each gain was measured with" } : {}),
       ...(modsNote ? { modsNote } : {}),
     };
   },

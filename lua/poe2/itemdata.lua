@@ -214,6 +214,29 @@ return function(ctx)
 		expect.runeLines = #(item.runeModLines or { })
 	end
 
+	-- The benchmark item also keeps the runes, the jewel sockets (`sockets`
+	-- holds rune sockets only) and the number of charm slots
+	-- (fewer would switch charms off, which is not the item's own worth).
+	local benchmarkKeep = itemData.benchmarkKeep
+	function itemData.benchmarkKeep(item, equipped)
+		benchmarkKeep(item, equipped)
+		if equipped.charmLimit then
+			for _, ml in ipairs(item.implicitModLines) do
+				if ml.line:lower():find("charm slot", 1, true) then
+					ml.line = "Has " .. equipped.charmLimit .. " Charm Slot" .. (equipped.charmLimit == 1 and "" or "s")
+					ml.range = nil
+				end
+			end
+		end
+		item.jewelSocketCount = equipped.jewelSocketCount
+		item.itemSocketCount = equipped.itemSocketCount
+		if (item.itemSocketCount or 0) > 0 then
+			item.runes = copyTable(equipped.runes or { })
+			for i = 1, item.itemSocketCount do item.runes[i] = item.runes[i] or "None" end
+			item:UpdateRunes()
+		end
+	end
+
 	-- ------------------------------------------------------------------
 	-- Item text checks
 	-- ------------------------------------------------------------------
@@ -332,6 +355,8 @@ return function(ctx)
 		if s:match("^arm %d+$") or s == "arm" then return function(b) return b.subType == "Transcendent Arm" end end
 		if s:match("^leg %d+$") or s == "leg" then return function(b) return b.subType == "Transcendent Leg" end end
 		if s == "shield" then return isShield end
+		-- Wands, staves and sceptres have no weapon stats here.
+		if s == "weapon 1" or s == "weapon" then return function(b) return itemData.primarySlot(b) == "Weapon 1" end end
 		if s == "weapon 2" then
 			return function(b)
 				local info = data.weaponTypeInfo and data.weaponTypeInfo[b.type]

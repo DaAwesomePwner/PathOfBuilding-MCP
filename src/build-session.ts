@@ -44,6 +44,9 @@ import { findBestForSlot, validateSlotSearch, type ProbeClass, type SlotSearchLi
 import type { TradeModsResult, TradeQueryRaw } from './trade-search.js';
 import { DEFAULT_STAT_WEIGHTS, WICKERMAN_SLOTS, type VisceraCandidate, type VisceraRanking } from './trade-search-schema.js';
 import { tradeQueryCommand } from './trade-search-command.js';
+import {
+  foldSameMods, upgradePotential, type PotentialLimits, type PotentialResult, type UpgradeBenchmark, type UpgradeGain,
+} from './upgrade-potential.js';
 import { UserError, normalizeItemText } from './validation.js';
 
 /**
@@ -996,15 +999,17 @@ export class BuildSession {
     });
   }
 
-  private probeUnlocked(request: ProbeRequest): Promise<ProbeResponse> {
+  /** `itemMode` "plain" (lua/probe.lua): plain tree jewels and same-base weapons go through the calculator; suggest_upgrades only. */
+  private probeUnlocked(request: ProbeRequest, itemMode?: 'plain'): Promise<ProbeResponse> {
     // A full-snapshot fallback runs snapshot -> probeCommit -> restore: the
     // probeCommit carries the snapshot's config token (see ConfigSnapshot).
     let fallbackToken: string | undefined;
     return runProbe(
       {
         send: (command) => {
-          const isCommit = (command as { cmd?: string }).cmd === 'probeCommit';
-          return this.bridge.send(isCommit && fallbackToken !== undefined ? { ...command, configToken: fallbackToken } : command);
+          const { cmd, variants } = command as { cmd?: string; variants?: unknown };
+          if (cmd === 'probe' && variants !== undefined && itemMode !== undefined) return this.bridge.send({ ...command, itemMode });
+          return this.bridge.send(cmd === 'probeCommit' && fallbackToken !== undefined ? { ...command, configToken: fallbackToken } : command);
         },
         validateConfig: (options) => this.validateConfigOptionsUnlocked(options),
         snapshot: async () => {
@@ -1076,7 +1081,7 @@ export class BuildSession {
     return this.withLock(() => this.classifyProbeUnlocked(variants));
   }
 
-  private async classifyProbeUnlocked(variants: NamedProbeVariant[]): Promise<ProbeClass[]> {
+  private async classifyProbeUnlocked(variants: NamedProbeVariant[], itemMode?: 'plain'): Promise<ProbeClass[]> {
     const resolver = new NodeNameResolver((command) => this.bridge.send(command));
     const out: ProbeClass[] = new Array(variants.length);
     const toEngine: number[] = [];
@@ -1094,6 +1099,7 @@ export class BuildSession {
     for (const chunk of variantChunks(toEngine, checked)) {
       const res = await this.bridge.send<{ ok: true; results: Array<{ fallback?: boolean; error?: string; userError?: boolean }> }>({
         cmd: 'probe',
+        ...(itemMode !== undefined ? { itemMode } : {}),
         classifyOnly: true,
         stats: [],
         variants: chunk.map((i) => checked[i]),
@@ -3283,30 +3289,33 @@ export class BuildSession {
    * PoB shows it, flask slots, allocated passive-tree jewel sockets, abyssal
    * sockets the parent's item has, tree-gated slots while shown); each
    * occupied one's DPS / EHP contribution is measured by emptying it as
-   * unequip_item would (one probe variant per slot). An inactive flask slot
-   * contributes nothing in PoB and is not measured or ranked (listed after the
-   * ranked slots with a note), nor is a flask that adds nothing to DPS or EHP
-   * (priority null, a note); passive-tree jewel sockets take the probe's
-   * full-recalculation fallback (~0.3-0.5 s each), so at most
-   * MAX_SUGGEST_TREE_JEWELS of them are measured, the rest listed unmeasured
-   * with a note. The first `modSlots` slots the trade generator supports (the
-   * target slot when one is given) get `suggestedMods`: the mods Path of
-   * Building's own weighted trade query generator weighs highest for that slot
-   * (topTradeMods; ~0.4-1 s a slot on the OccVortex fixture, so not every slot
-   * by default; grafts and tinctures from the bridge's own mod lists), and
-   * Wickerman slots get `suggestedViscera` instead (the best Viscera parts by
-   * rankViscera, FullDPS 1 + TotalEHP 0.5; ~2 s); slots it cannot weigh (empty
-   * flask and graft slots) get a `modsError` instead. Order: ranked slots (empty gear
-   * and flask slots first, then by priority), unranked occupied ones, empty
-   * jewel / abyssal sockets (unranked, no suggestedMods unless asked for with
-   * `slot`), then slots that could not be measured (error). An engine error
-   * saying the build may differ ("call reset_build") fails the call. Changes
-   * nothing.
+   * unequip_item would (one probe variant per slot; an inactive flask slot is
+   * not measured, nor are passive-tree jewel sockets past
+   * MAX_SUGGEST_TREE_JEWELS). Gear, weapons and jewels are ranked by the gain
+   * of a benchmark item over the present one (rankByPotentialUnlocked,
+   * src/upgrade-potential.ts); every other slot, and one whose gain could not
+   * be estimated, has priority null and a note. The first `modSlots` slots
+   * the trade generator supports (the target slot when one is given) get
+   * `suggestedMods`: the mods Path of Building's own weighted trade query
+   * generator weighs highest for that slot (topTradeMods; ~0.4-1 s a slot on
+   * the OccVortex fixture, so not every slot by default; grafts and tinctures
+   * from the bridge's own mod lists), and Wickerman slots get
+   * `suggestedViscera` instead (the best Viscera parts by rankViscera,
+   * FullDPS 1 + TotalEHP 0.5; ~2 s); slots it cannot weigh (empty flask and
+   * graft slots) get a `modsError` instead. Order: ranked slots by gain,
+   * unranked occupied ones, empty ones without a rank, then slots that could
+   * not be measured (error). An engine error saying the build may differ
+   * ("call reset_build") fails the call. Changes nothing.
    */
-  async suggestUpgrades(
+  async suggestUpgrades(targetSlot?: string, options: SuggestUpgradesOptions = {}): Promise<UpgradeSuggestion[]> {
+    return (await this.suggestUpgradesReport(targetSlot, options)).suggestions;
+  }
+
+  /** suggestUpgrades with the rule its gains follow (`benchmark`, for the tool's reply). */
+  async suggestUpgradesReport(
     targetSlot?: string,
-    options: { modSlots?: number; modsPerSlot?: number } = {},
-  ): Promise<UpgradeSuggestion[]> {
+    options: SuggestUpgradesOptions = {},
+  ): Promise<{ suggestions: UpgradeSuggestion[]; benchmark: string }> {
     return this.withLock(async () => {
       // PoE2: every measurement is a what-if, none reproducible while more charms are active than the build counts.
       await this.refuseUnreproducibleWhatIfsUnlocked('suggest_upgrades');
@@ -3340,7 +3349,7 @@ export class BuildSession {
             'there (it contributes nothing and is not ranked); set_flask_active turns it on');
         } else if (r.kind === 'treeJewel' && !targetSlot && ++treeJewels > MAX_SUGGEST_TREE_JEWELS) {
           skipped.set(r.slot, `not measured: only the first ${MAX_SUGGEST_TREE_JEWELS} passive-tree jewel sockets are measured ` +
-            'per call (each takes a full recalculation); pass slot to measure this one');
+            'per call; pass slot to measure this one');
         }
       }
 
@@ -3353,6 +3362,9 @@ export class BuildSession {
       // the probe refuses (PoB would count only the first ones by slot, or empty the slots): the charms past the slots left are
       // turned off in the same variant (the last active charm slots first), and the row says so.
       const charmsOff = poe2 ? charmsTurnedOff(rows, slotsRes.slots, slotsRes.charms) : new Map<string, string[]>();
+      // Over all slots, plain tree jewels are measured by the calculator (exact, and a hundred times faster); one
+      // slot asked for goes the ordinary way, which gives the same numbers.
+      const itemMode = targetSlot ? undefined : 'plain' as const;
       const probed = equipped.length > 0
         ? await this.probeUnlocked({
           variants: equipped.map((slot) => {
@@ -3362,7 +3374,7 @@ export class BuildSession {
               ...(off.length > 0 ? { flasks: off.map((charm) => ({ slot: charm, active: false })) } : {}),
             };
           }),
-        })
+        }, itemMode)
         : { base: {}, results: [] };
       // PoE2: empty charm slots past the free charm slots (limit - active) cannot hold a charm that counts.
       let freeCharmSlots = slotsRes.charms ? Math.max(0, slotsRes.charms.limit - slotsRes.charms.active) : 0;
@@ -3376,14 +3388,12 @@ export class BuildSession {
           ...(row.active !== undefined ? { active: row.active } : {}),
         };
         if (!item) {
-          // Empty gear and flask slots lead the ranking; an empty jewel or
-          // abyssal socket or Wickerman slot is listed unranked, after the
-          // measured slots, and gets suggestedMods / suggestedViscera only
-          // when asked for with `slot` (none spends the default budget).
+          // An empty jewel or abyssal socket or Wickerman slot is listed
+          // unranked, after the measured slots, and gets a gain, suggestedMods
+          // or suggestedViscera only when asked for with `slot`.
           const wickerman = WICKERMAN_SLOTS.has(slot) && row.kind === 'treeGated';
           const socket = row.kind === 'treeJewel' || row.kind === 'abyssal' || row.kind === 'jewel' || wickerman;
           const noFreeCharm = row.kind === 'charm' && freeCharmSlots-- <= 0;
-          const unranked = socket || row.kind === 'limb' || noFreeCharm;
           let note: string | undefined;
           if (wickerman) note = 'empty Wickerman slot: listed after the measured slots, not ranked; pass slot for its suggestedViscera';
           else if (socket) note = 'empty socket: listed after the measured slots, not ranked; pass slot for its suggestedMods';
@@ -3402,7 +3412,7 @@ export class BuildSession {
             empty: true,
             dpsContribution: 0,
             ehpContribution: 0,
-            priority: unranked ? null : 100,
+            priority: null,
             ...(note !== undefined ? { note } : {}),
           });
           continue;
@@ -3446,7 +3456,7 @@ export class BuildSession {
           empty: false,
           dpsContribution: dpsLoss,
           ehpContribution: ehpLoss,
-          priority: flaskWithoutEffect ? null : without ? computeUpgradePriority(dpsLoss, ehpLoss, baseline) : 0,
+          priority: without ? null : 0,
           ...(flaskWithoutEffect ? {
             note: `the ${activeSlotWord(row)} adds nothing to DPS or EHP in Path of Building's calculations ` +
               '(recovery and movement speed are part of neither), so it is not ranked',
@@ -3455,18 +3465,15 @@ export class BuildSession {
         });
       }
 
-      // Ranked slots first (empty gear / flask slots first, then by priority),
-      // then the unranked occupied ones (priority null), then empty jewel and
-      // abyssal sockets, then the ones that failed (error).
+      const potential = await this.rankByPotentialUnlocked(out, targetSlot, itemMode, options.limits);
+
+      // Ranked slots first (by gain), then the unranked occupied ones
+      // (priority null), then empty ones without a gain, then the ones that
+      // failed (error).
       const group = (s: UpgradeSuggestion): number =>
         (s.error !== undefined ? 3 : s.priority !== null ? 0 : s.empty ? 2 : 1);
-      out.sort((a, b) => {
-        if (group(a) !== group(b)) return group(a) - group(b);
-        if (a.empty && !b.empty) return -1;
-        if (!a.empty && b.empty) return 1;
-        // Higher priority = the slot matters less relative to the build (upgrade it first).
-        return (b.priority ?? 0) - (a.priority ?? 0);
-      });
+      out.sort((a, b) => group(a) - group(b) || (b.gain?.score ?? 0) - (a.gain?.score ?? 0));
+      foldSameMods(out);
 
       // Slots PoB's trade query generator cannot weigh get that as modsError
       // and use none of the modSlots budget; unmeasured and empty jewel /
@@ -3522,8 +3529,49 @@ export class BuildSession {
           } else throw e;
         }
       }
-      return out;
+      return { suggestions: out, benchmark: potential.rule };
     });
+  }
+
+  /**
+   * suggest_upgrades' ranking (src/upgrade-potential.ts): each row gets the
+   * gain of a benchmark item over its present one, and the priority that
+   * follows from it, or a note saying why there is none. Gear first, then
+   * jewels, so the bounds never cost a gear slot its gain for a jewel's.
+   */
+  private async rankByPotentialUnlocked(
+    rows: UpgradeSuggestion[], targetSlot: string | undefined, itemMode: 'plain' | undefined, limits: PotentialLimits | undefined,
+  ): Promise<PotentialResult> {
+    const slots: string[] = [];
+    const addNote = (s: UpgradeSuggestion, note: string): void => {
+      s.note = s.note === undefined ? note : `${s.note}; ${note}`;
+    };
+    for (const s of rows) {
+      if (s.error !== undefined) continue;
+      const why = noBenchmark(s, targetSlot !== undefined);
+      if (why === undefined) slots.push(s.slot);
+      else addNote(s, `gain not estimated${why && `: ${why}`}`);
+    }
+    const kind = new Map(rows.map((s) => [s.slot, s.kind]));
+    slots.sort((a, b) => Number(kind.get(a) !== 'gear') - Number(kind.get(b) !== 'gear'));
+    const potential = await upgradePotential({
+      send: (command) => this.bridge.send(command),
+      probe: (request) => this.probeUnlocked(request, itemMode),
+      classify: (variants) => this.classifyProbeUnlocked(variants, itemMode),
+      running: () => this.bridge.isRunning(),
+    }, slots, { itemText: targetSlot !== undefined }, limits);
+    for (const s of rows) {
+      const p = potential.slots.get(s.slot);
+      if (!p) continue;
+      if ('note' in p) {
+        addNote(s, p.note);
+        continue;
+      }
+      Object.assign(s, p);
+      // An empty socket stays unranked (its note says so), asked for or not.
+      if (!s.empty || s.kind === 'gear') s.priority = gainPriority(p.gain.score);
+    }
+    return potential;
   }
 
   async exportBuild(format: 'summary' | 'xml' | 'code' = 'summary'): Promise<string> {
@@ -4594,9 +4642,13 @@ export interface UpgradeSuggestion {
   /** null: not measured (see note). */
   dpsContribution: number | null;
   ehpContribution: number | null;
-  /** 0-100, higher = upgrade first; null for a slot that is not ranked (an inactive flask slot, a flask adding nothing to DPS or EHP, an unmeasured or empty jewel / abyssal socket; see note). */
+  /** The gain's score rounded (0-100, 0 = the present item is as good), higher = upgrade first; null for a slot that is not ranked (see note). */
   priority: number | null;
-  /** Why the slot is not ranked (an inactive flask slot, a flask adding nothing to DPS or EHP, an unmeasured or empty jewel / abyssal socket). */
+  /** What the benchmark item would add over the present one. */
+  gain?: UpgradeGain;
+  /** The benchmark item: its base and mods with their own worth. */
+  benchmark?: UpgradeBenchmark;
+  /** Why the slot has no gain or is not ranked (no benchmark item for its kind, an inactive flask slot, an unmeasured or empty socket), and what the measurement left out. */
   note?: string;
   /** Only on the slots mods were computed for (see suggestUpgrades): PoB's highest-weighted trade mods. */
   suggestedMods?: SuggestedMod[];
@@ -4610,18 +4662,39 @@ export interface UpgradeSuggestion {
   error?: string;
 }
 
+export interface SuggestUpgradesOptions {
+  modSlots?: number;
+  modsPerSlot?: number;
+  /** Tests: bounds of the gain estimates. */
+  limits?: PotentialLimits;
+}
+
 /** Slots that get suggested mods by default (PoB's trade query takes ~0.4-1 s a slot). */
 export const DEFAULT_MOD_SLOTS = 3;
 export const DEFAULT_MODS_PER_SLOT = 6;
-/** Passive-tree jewel sockets suggest_upgrades measures per call (each is a probe fallback, ~0.3-0.5 s). */
+/** Passive-tree jewel sockets suggest_upgrades measures per call (radius and cluster jewels are probe fallbacks, ~0.3-0.5 s each). */
 export const MAX_SUGGEST_TREE_JEWELS = 16;
 
 /**
  * A suggest_upgrades row the default modSlots budget skips (suggestedMods / suggestedViscera only with `slot`):
  * an empty or unmeasured jewel / abyssal socket, or an empty Wickerman slot.
  */
-export function unrankedSlotOnly(s: Pick<UpgradeSuggestion, 'priority' | 'kind' | 'empty'>): boolean {
-  return s.priority === null && (s.kind === 'treeJewel' || s.kind === 'abyssal' || s.kind === 'jewel' || (s.kind === 'treeGated' && s.empty));
+export function unrankedSlotOnly(s: Pick<UpgradeSuggestion, 'dpsContribution' | 'kind' | 'empty'>): boolean {
+  return (s.empty || s.dpsContribution === null) && (s.kind === 'treeJewel' || s.kind === 'abyssal' || s.kind === 'jewel' || (s.kind === 'treeGated' && s.empty));
+}
+
+/** Why suggest_upgrades makes no benchmark item for a row, or undefined when it does. */
+function noBenchmark(s: UpgradeSuggestion, targeted: boolean): string | undefined {
+  switch (s.kind) {
+    case 'flask': return 'flasks and tinctures have no benchmark item';
+    case 'charm': return 'charms have no benchmark item';
+    case 'limb': return 'Transcendent Limbs have no mods';
+    case 'treeGated': return WICKERMAN_SLOTS.has(s.slot) ? 'Viscera parts have no mods' : 'grafts have no benchmark item';
+    default:
+      // The row's note says why already.
+      if ((s.empty && s.kind !== 'gear' && !targeted) || s.dpsContribution === null) return '';
+      return undefined;
+  }
 }
 
 /** PoE2: why a flask or charm slot gets no suggested mods (its mods move few or none of the stats PoB weighs). */
@@ -4679,14 +4752,9 @@ function modsUnsupported(row: UpgradeSlot, empty: boolean, poe2 = false, targete
   return undefined;
 }
 
-function computeUpgradePriority(dpsLoss: number, ehpLoss: number, baseline: Stats): number {
-  const dpsBase = toNumber(baseline.CombinedDPS) || 1;
-  const ehpBase = toNumber(baseline.TotalEHP) || 1;
-  const dpsRatio = Math.max(0, dpsLoss) / dpsBase;
-  const ehpRatio = Math.max(0, ehpLoss) / ehpBase;
-  // Lower contribution = higher upgrade priority. Scale to 0-100.
-  const score = (dpsRatio + ehpRatio) * 100;
-  return Math.round(Math.max(0, 100 - score));
+/** 0-100: the gain's score rounded, at least 1 for any gain. */
+function gainPriority(score: number): number {
+  return score > 0 ? Math.min(100, Math.max(1, Math.round(score))) : 0;
 }
 
 /** PoB output keys the diagnostics read that the bridge's default stat list does not return. */

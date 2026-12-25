@@ -222,7 +222,7 @@ async function main(): Promise<void> {
     const up327 = await session.suggestUpgrades(undefined, { modSlots: 0 });
     const g1 = up327.find((s) => s.slot === 'Graft 1');
     const g2 = up327.find((s) => s.slot === 'Graft 2');
-    assert(g1?.kind === 'treeGated' && !g1.empty && typeof g1.priority === 'number' && g1.modsError === undefined
+    assert(g1?.kind === 'treeGated' && !g1.empty && typeof g1.dpsContribution === 'number' && g1.priority === null && /gain not estimated: grafts/.test(g1.note ?? '') && g1.modsError === undefined
       && g2?.empty === true && /Empty graft slot/.test(g2.modsError ?? ''),
     `suggest_upgrades grafts on 3_27: ${JSON.stringify([g1 && { ...g1, currentItem: undefined }, g2])}`);
     const g1Mods = (await session.suggestUpgrades('Graft 1'))[0];
@@ -293,7 +293,7 @@ async function main(): Promise<void> {
     const up330 = await session.suggestUpgrades(undefined, { modSlots: 0 });
     const headRow = up330.find((s) => s.slot === 'Head');
     assert(WICKERMAN.every((w) => up330.find((s) => s.slot === w)?.kind === 'treeGated') && headRow && !headRow.empty
-      && typeof headRow.priority === 'number' && headRow.modsError === undefined,
+      && typeof headRow.ehpContribution === 'number' && headRow.priority === null && /gain not estimated: Viscera/.test(headRow.note ?? '') && headRow.modsError === undefined,
     `suggest_upgrades Wickerman rows on 3.30: ${JSON.stringify(headRow && { ...headRow, currentItem: undefined })}`);
     log('PASS: listed, Viscera equipped from game text, stats recomputed, wrong slot refused, suggest_upgrades rows');
 

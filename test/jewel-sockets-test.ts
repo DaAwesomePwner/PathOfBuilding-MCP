@@ -253,6 +253,11 @@ async function main(): Promise<void> {
     const forJewel = upgrades.suggestions.find((s) => s.slot === ALLOCATED);
     assert(forJewel && forJewel.modsError === undefined && (forJewel.suggestedMods?.length ?? 0) > 0 && forJewel.suggestedMods!.every((m) => m.weight > 0),
       `suggestedMods for ${ALLOCATED}: ${JSON.stringify(forJewel)?.slice(0, 300)}`);
+    // A cluster jewel has no benchmark: its row is listed unranked and says why.
+    const cluster = (await ok<{ suggestions: { slot: string; currentItemName: string; priority: number | null; gain?: unknown; note?: string }[] }>(
+      'suggest_upgrades', { slot: `Jewel ${LARGE_SOCKET}`, modSlots: 0 })).suggestions[0];
+    assert(/Large Cluster Jewel/.test(cluster.currentItemName) && cluster.priority === null && cluster.gain === undefined
+      && /gain not estimated: a cluster jewel is worth the passives it adds to the tree/.test(cluster.note ?? ''), `cluster jewel: ${JSON.stringify(cluster)}`);
     log('PASS');
     log('ALL JEWEL SOCKET TESTS PASSED');
   } finally {
