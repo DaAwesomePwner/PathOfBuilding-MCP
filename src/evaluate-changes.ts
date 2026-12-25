@@ -74,6 +74,8 @@ export interface EvaluateChangesRow {
   pointsRemoved?: number;
   /** PoE2: gem `set` changes whose kept level the new gem lacks (evaluated at its natural maximum). */
   levelChanged?: Array<{ change: number; from: number; to: number }>;
+  /** "<slot>: <line>" for item mod lines Path of Building does not count: the row leaves them out. */
+  ignoredMods?: string[];
   fallback?: true;
   error?: string;
   userError?: boolean;
@@ -248,6 +250,7 @@ function toRow(
     ...(r.pointsAdded ? { pointsAdded: r.pointsAdded } : {}),
     ...(r.pointsRemoved ? { pointsRemoved: r.pointsRemoved } : {}),
     ...(r.levelChanged && r.levelChanged.length > 0 ? { levelChanged: r.levelChanged } : {}),
+    ...(r.ignoredMods ? { ignoredMods: r.ignoredMods } : {}),
     ...(r.fallback ? { fallback: true as const } : {}),
   };
 }
@@ -440,6 +443,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
         'Returns `base` (the requested stats now), then `results` sorted by the change of `rankBy` (default CombinedDPS, `order` desc): ' +
         'each row has `index` (position in `variants`), `label`, `value` (the variant\'s rankBy stat), `delta` (change of every requested stat, null when not a number), ' +
         '`pointsAdded` / `pointsRemoved` for node changes, and `fallback`. A refused variant (unknown node or gem, item that does not fit, bad config) is listed after the others with its `error`; the call still succeeds. ' +
+        "A row's `ignoredMods` lists item mod lines Path of Building does not count (misspelled, unsupported, or an anoint this tree does not have): the row's numbers leave them out. " +
         "Path of Exile 2: rows list `levelChanged` [{change, from, to}] for gem `set` changes whose kept level the new gem lacks (evaluated at its natural maximum; support gems have one level), and a variant that ends with more charms active than the build has charm slots (the belt's Charm Slots) is refused, whatever it changes (also while the build is already over that limit; e.g. a charm turned on, or a belt with fewer Charm Slots): Path of Building would leave some of those charms out (turn a charm off in the same variant, `flasks`). " +
         'Numbers are rounded to 2 decimals (4 significant digits below 1). A node name resolves among the nodes the change can apply to (unallocated ones for allocate, allocated ones for deallocate); a name several of them share (e.g. "Strength") refuses that variant with the candidate ids, so pass ids for those. ' +
         `Per variant: at most ${MAX_VARIANT_NODES} nodes in each of allocate / deallocate, ${MAX_VARIANT_MASTERIES} masteries, ${MAX_VARIANT_ITEMS} items, ${MAX_VARIANT_GEMS} gem changes, ${MAX_VARIANT_CONFIG_KEYS} config keys; at most ${MAX_NODE_NAMES} different node names per call. ` +

@@ -136,6 +136,30 @@ async function main(): Promise<void> {
     assert(emptyResp.empty === true && emptyResp.item === null, 'Weapon 1 Swap should be empty');
     log('PASS: empty slot reported correctly');
 
+    log('Test 3b: ignoredMods names the item lines PoB does not count');
+    const typoRing = (...mods: string[]) => ['Rarity: RARE', 'Typo Loop', 'Ruby Ring', ...mods].join('\n');
+    const compared = JSON.parse(extractText(await call(client, 'compare_items', {
+      slot: 'Ring 1',
+      // PoB 1 drops an unparsed line before the first one it can parse; after one it keeps it uncounted.
+      items: [typoRing('+30 to maximum Lief'), typoRing('+40 to maximum Life', '20% increased Banana Damage'), typoRing('+40 to maximum Life', '+20% to Fire Resistance'), itemResp.item!.raw],
+    }))) as { candidates: Array<{ ignoredMods?: string[] }> };
+    assert(JSON.stringify(compared.candidates.map((c) => c.ignoredMods ?? null)) ===
+      JSON.stringify([['+30 to maximum Lief'], ['20% increased Banana Damage'], null, null]), `ignoredMods: ${JSON.stringify(compared.candidates.map((c) => c.ignoredMods))}`);
+    // Markers the parser strips from a line are not part of the mod.
+    const marked = JSON.parse(extractText(await call(client, 'compare_items', {
+      slot: 'Ring 1',
+      items: [typoRing('+40 to maximum Life (crafted)', '+20% to Fire Resistance (fractured)'), typoRing('+40 to maximum Lief (crafted)')],
+    }))) as { candidates: Array<{ ignoredMods?: string[] }> };
+    assert(JSON.stringify(marked.candidates.map((c) => c.ignoredMods ?? null)) === '[null,["+40 to maximum Lief"]]', `marked lines: ${JSON.stringify(marked.candidates.map((c) => c.ignoredMods))}`);
+    const amulet = (anoint: string) => ['Rarity: RARE', 'Oiled Charm', 'Onyx Amulet', `Allocates ${anoint}`, '+20 to maximum Life'].join('\n');
+    const anoints = JSON.parse(extractText(await call(client, 'evaluate_changes', {
+      variants: [{ label: 'made up', items: [{ slot: 'Amulet', itemText: amulet('Nonexistent Notable') }] }, { label: 'real', items: [{ slot: 'Amulet', itemText: amulet('Heart of Ice') }] }],
+    }))) as { results: Array<{ label: string; ignoredMods?: string[] }> };
+    const byLabel = (l: string) => anoints.results.find((r) => r.label === l)?.ignoredMods;
+    assert(byLabel('made up')?.length === 1 && /^Amulet: Allocates Nonexistent Notable \(/.test(byLabel('made up')![0]) && byLabel('real') === undefined,
+      `anoints: ${JSON.stringify(anoints.results.map((r) => r.ignoredMods))}`);
+    log('PASS: typos and a made-up anoint named, real mods not');
+
     log('Test 4: swap_item + undo round-trip');
     const swapResp = JSON.parse(extractText(await call(client, 'swap_item', { slot: 'Ring 1', itemText: ALT_RING_RAW }))) as {
       keyDeltas: { Life: number };

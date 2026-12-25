@@ -20,10 +20,17 @@ export interface EngineRegistryOptions {
   managers?: Partial<Record<Game, Omit<EngineManagerOptions, 'game' | 'ledger'>>>;
 }
 
+/** A load_build / new_build / reset_build that failed. */
+export interface FailedLoad {
+  tool: string;
+  message: string;
+}
+
 export class EngineRegistry {
   private readonly managers: Record<Game, EngineManager>;
   private readonly env: NodeJS.ProcessEnv;
   private active: Game | null = null;
+  private lastFailedLoad: FailedLoad | null = null;
 
   constructor(opts: EngineRegistryOptions = {}) {
     this.env = opts.env ?? process.env;
@@ -62,6 +69,15 @@ export class EngineRegistry {
 
   setActive(game: Game): void {
     this.active = game;
+  }
+
+  /** The last load_build / new_build / reset_build when it failed (null once one succeeds). */
+  failedLoad(): FailedLoad | null {
+    return this.lastFailedLoad;
+  }
+
+  setFailedLoad(failed: FailedLoad | null): void {
+    this.lastFailedLoad = failed;
   }
 
   /** Each game's elicitation prompt (asked once per game, on that game's first call while unconfigured). */

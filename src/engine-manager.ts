@@ -343,6 +343,11 @@ export class EngineManager {
     }
   }
 
+  /** Whether the running engine holds a loaded build (false before it has started). */
+  hasBuild(): boolean {
+    return this.session?.hasBuild() ?? false;
+  }
+
   /** Readiness check without running anything (tests, diagnostics). */
   async ensureReady(): Promise<BuildSession> {
     return this.run(async (session) => session);

@@ -10,7 +10,7 @@
  *   replies) over an in-memory MCP transport.
  * Part 2 (needs POB2_PATH and LuaJIT, else SKIPPED; fails under REQUIRE_POB=1):
  *   the BUILT server routes get_stats with game: 'poe2' to a PoE2 engine on
- *   PoB-PoE2's blank boot build. Before the Lua side reports `game` in its
+ *   PoB-PoE2, refused until a build is loaded. Before the Lua side reports `game` in its
  *   ready line (task T2) that engine is refused as a failed startup instead,
  *   and the test checks that refusal.
  *
@@ -35,7 +35,7 @@ import { EngineRegistry } from '../src/engine-registry.js';
 import { gameOfBuildXML, rootElementName } from '../src/game.js';
 import { LuaBridge } from '../src/lua-bridge.js';
 import { resolveLuaJIT, resolvePoB } from '../src/paths.js';
-import { createToolRegistrar, TOOL_ANNOTATIONS, TOOL_GAMES } from '../src/tool-registry.js';
+import { createToolRegistrar, TOOL_ANNOTATIONS, TOOL_GAMES, WORKS_WITHOUT_BUILD } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
 import { skipOrFail } from './_skip.js';
 
@@ -113,7 +113,9 @@ class FakeBridge {
   isCircuitOpen() {
     return this.crashCount >= 3;
   }
+  lostError: string | null = null;
   async loadBuildXML(xml: string) {
+    this.lostError = null;
     this.xml = xml;
     return { class: 'Ranger', level: 1 };
   }
@@ -144,7 +146,7 @@ class FakeBridge {
     return this.xml;
   }
   getRecoveryState() {
-    return { xml: this.xml, committed: 0, lostError: null };
+    return { xml: this.xml, committed: 0, lostError: this.lostError };
   }
 }
 
@@ -377,6 +379,7 @@ async function part1Registrar(luajit: string): Promise<void> {
     },
     { route: routeLoadBuild },
   );
+  tools.engine('diagnose_build', { description: 'Diagnose.', inputSchema: {} }, async (_args, session) => ({ xml: await session.exportXML() }));
   tools.plain('list_scenarios', { description: 'Scenarios.', inputSchema: {} }, async () => ({ scenarios: [] }));
 
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
@@ -399,8 +402,104 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.ok(!(listed.get('test_poe1_edit')!.inputSchema.required ?? []).includes('game'));
   assert.equal((listed.get('list_scenarios')!.inputSchema.properties as Record<string, unknown> | undefined)?.game, undefined, 'plain tools do not');
 
+  // No build loaded: a tool that reads the build is refused before its handler, naming the last failed load
+  // (a source refused before any engine work too) and the other game when that one has a build.
+  let r = await call('get_stats', { game: 'poe2' });
+  assert.equal((r as ToolResult).isError, true);
+  assert.equal(textOf(r), "No build loaded in the PoE2 engine: get_stats has nothing to work on. Load one with load_build, or start a blank one with new_build (game: 'poe2').");
+  assert.equal(seen.length, 0, 'the handler did not run');
+  r = await call('load_build', { source: POE1_XML, game: 'poe2' });
+  assert.equal((r as ToolResult).isError, true);
+  r = await call('get_stats', { game: 'poe2' });
+  assert.match(textOf(r), /^No build loaded in the PoE2 engine: .* The last load_build failed: This is a Path of Exile 1 build.*Load one with load_build/s);
+  await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  r = await call('get_stats', { game: 'poe2' });
+  assert.match(textOf(r), /A PoE1 build is loaded: pass game: 'poe1' to use it\.$/);
+  await reg.get('poe2').run((session) => session.loadBuild(POE2_XML));
+  assert.equal(seen.length, 0, 'no handler ran');
+  assert.equal(reg.activeGame(), null);
+
+  // A failed load that also lost the build it replaced (the engine could not put it back): no build any more.
+  const poe1Bridge = FakeBridge.instances.filter((b) => b.game === 'poe1').at(-1)!;
+  const loadXML = poe1Bridge.loadBuildXML;
+  poe1Bridge.loadBuildXML = async () => {
+    // As LuaBridge.loadBuildXML records it (crash-recovery-test covers the real one).
+    poe1Bridge.lostError = 'Path of Building rejected it (the engine now has no build loaded; load a build before continuing)';
+    throw new Error(poe1Bridge.lostError);
+  };
+  await assert.rejects(reg.get('poe1').run((session) => session.loadBuild(POE1_XML)));
+  assert.equal(reg.get('poe1').hasBuild(), false, 'the lost build is not reported as loaded');
+  assert.match(textOf(await call('get_stats')), /^No build loaded in the PoE1 engine/);
+  // Calls sent together: one that waits behind a load sees the build that load leaves, not the one before it.
+  poe1Bridge.loadBuildXML = async (xml: string) => {
+    await sleep(80);
+    return loadXML.call(poe1Bridge, xml);
+  };
+  let loading = reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  let reading = call('diagnose_build');
+  await loading;
+  assert.notEqual((await reading as ToolResult).isError, true, `a read sent with the first load waits for it: ${textOf(await reading)}`);
+  poe1Bridge.loadBuildXML = async () => {
+    await sleep(80);
+    poe1Bridge.lostError = 'Path of Building rejected it (the engine now has no build loaded; load a build before continuing)';
+    throw new Error(poe1Bridge.lostError);
+  };
+  loading = reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  reading = call('diagnose_build');
+  await assert.rejects(loading);
+  assert.match(textOf(await reading), /^No build loaded in the PoE1 engine/, 'a read queued behind a load that loses the build');
+  // The load starts only once the read is under way: checked again when each of its operations gets its turn.
+  poe1Bridge.loadBuildXML = loadXML;
+  await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  await reg.get('poe1').run(async (session) => {
+    const between = session.requireBuild(async () => {
+      poe1Bridge.loadBuildXML = async () => {
+        poe1Bridge.lostError = 'the engine now has no build loaded';
+        throw new Error(poe1Bridge.lostError);
+      };
+      await assert.rejects(session.loadBuild(POE1_XML));
+      return session.exportXML();
+    });
+    await assert.rejects(between, /^NoBuildLoadedError|No build loaded/);
+  });
+  // A call keeps its place: a load sent after it does not overtake it, so an edit never lands on the later build.
+  poe1Bridge.loadBuildXML = loadXML;
+  await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  await reg.get('poe1').run(async (session) => {
+    const order: string[] = [];
+    const note = (what: string) => () => order.push(what);
+    await Promise.all([
+      session.exportXML().then(note('first')),
+      session.requireBuild(() => session.exportXML()).then(note('queued call')),
+      session.loadBuild(POE1_XML).then(note('later load')),
+    ]);
+    assert.deepEqual(order, ['first', 'queued call', 'later load']);
+    // One that does other work before its first operation does not hold up the others, and still runs.
+    let go = () => {};
+    const slow = session.requireBuild(async () => {
+      await new Promise<void>((resolve) => { go = resolve; });
+      return session.exportXML();
+    });
+    await session.exportXML();
+    go();
+    assert.ok(await slow);
+    // One that never uses its turn, or fails before it, gives it back.
+    assert.equal(await session.requireBuild(async () => 'no operation'), 'no operation');
+    await assert.rejects(session.requireBuild(async () => { throw new Error('early'); }), /early/);
+    assert.ok(await session.exportXML());
+  });
+  // A failed load that kept the build changes nothing.
+  poe1Bridge.loadBuildXML = loadXML;
+  await reg.get('poe1').run((session) => session.loadBuild(POE1_XML));
+  poe1Bridge.loadBuildXML = async () => {
+    throw new Error('Path of Building rejected it (the previously loaded build is still active)');
+  };
+  await assert.rejects(reg.get('poe1').run((session) => session.loadBuild(POE1_XML)));
+  assert.equal(reg.get('poe1').hasBuild(), true);
+  poe1Bridge.loadBuildXML = loadXML;
+
   // Default: PoE1. `game` is stripped before the handler; read-only replies carry no game.
-  let r = await call('get_stats');
+  r = await call('get_stats');
   assert.ok(!(r as ToolResult).isError, textOf(r));
   assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok' });
   assert.deepEqual(seen.at(-1), { tool: 'get_stats', game: 'poe1', args: {} });
@@ -467,6 +566,10 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.equal(reg.activeGame(), 'poe2');
   r = await call('get_stats');
   assert.equal(seen.at(-1)?.game, 'poe2', 'calls without game follow the active game');
+
+  // The tools allowed without a build are real ones, and none of them is a what-if or build edit.
+  for (const t of WORKS_WITHOUT_BUILD) assert.ok(t in TOOL_GAMES, `${t} is a tool`);
+  for (const t of ['get_stats', 'swap_item', 'compare_items', 'evaluate_changes', 'suggest_upgrades', 'export_build']) assert.ok(!WORKS_WITHOUT_BUILD.has(t), t);
 
   // Static checks on the real maps: every annotated tool has a game tag, and the interim tags.
   assert.deepEqual(Object.keys(TOOL_GAMES).sort(), Object.keys(TOOL_ANNOTATIONS).sort());
@@ -550,6 +653,21 @@ async function part2(): Promise<void> {
     assert.match(textOf(r), /Path of Building for Path of Exile 2 is configured: .*pass game: 'poe2'/);
     // (A game-only tool refusing the other game before any engine work, on an unconfigured server: part 1d, with a fake tool.)
 
+    if (bridgeReportsGame) {
+      // A booted engine without a build gives no blank character's stats; a refused load is named.
+      r = await client.callTool({ name: 'load_build', arguments: { source: '<PathOfBuilding2><Build', game: 'poe2' } });
+      assert.equal((r as ToolResult).isError, true);
+      r = await client.callTool({ name: 'get_stats', arguments: { game: 'poe2' } });
+      assert.equal((r as ToolResult).isError, true);
+      assert.match(textOf(r), /^No build loaded in the PoE2 engine: get_stats has nothing to work on\. The last load_build failed: /);
+      // compare_builds needs the loaded build too, unless `against` names the other side.
+      r = await client.callTool({ name: 'compare_builds', arguments: { game: 'poe2', source: POE2_XML } });
+      assert.match(textOf(r), /^No build loaded in the PoE2 engine: compare_builds has nothing to work on\. The last load_build failed: .*pass `against`/s);
+      r = await client.callTool({ name: 'compare_builds', arguments: { game: 'poe2', source: 'x', against: 'x' } });
+      assert.doesNotMatch(textOf(r), /No build loaded/);
+      r = await client.callTool({ name: 'new_build', arguments: { className: 'Ranger', game: 'poe2' } });
+      assert.ok(!(r as ToolResult).isError, textOf(r));
+    }
     r = await client.callTool({ name: 'get_stats', arguments: { game: 'poe2', categories: ['defense', 'attributes'] } });
     if (bridgeReportsGame) {
       assert.ok(!(r as ToolResult).isError, textOf(r));
@@ -565,7 +683,7 @@ async function part2(): Promise<void> {
     const info = JSON.parse(textOf(await client.callTool({ name: 'get_engine_info', arguments: { game: 'poe2' } })));
     assert.equal(info.game, 'poe2');
     assert.equal(info.pobPath, poe2.dir);
-    assert.equal(info.activeGame, null, 'a read-only call with game does not change the active game');
+    assert.equal(info.activeGame, bridgeReportsGame ? 'poe2' : null, 'new_build made PoE2 the active game');
     assert.equal(info.otherEngine.game, 'poe1');
     assert.equal(info.otherEngine.status, 'unconfigured');
     if (bridgeReportsGame) assert.equal(info.status, 'ready');
