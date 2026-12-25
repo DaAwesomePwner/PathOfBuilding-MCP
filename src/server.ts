@@ -579,7 +579,7 @@ tools.engine<{
   'simulate_passive_change',
   {
     description:
-      'Stat change of allocating and deallocating passive nodes, all as one change. The build is not changed. To keep it pass the same arguments as `variant` to apply_changes. To compare several alternatives use evaluate_changes; to search for nodes use find_best_next_nodes.',
+      'Stat change of allocating and deallocating passive nodes, all as one change. The build is not changed. To keep it pass the same node arguments as `variant` to apply_changes (`game` stays outside `variant`). To compare several alternatives use evaluate_changes; to search for nodes use find_best_next_nodes.',
     inputSchema: {
       allocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
@@ -717,7 +717,7 @@ tools.engine<{
   'find_best_next_nodes',
   {
     description:
-      'Rank unallocated passive nodes by what one stat gains from each, path included. The build is not changed. Keep one with allocate_nodes (PoE2: with the same `weaponSet`, and the `attribute` of the row for that node in `attributes`). To spend several points use plan_passive_points: gains of separate nodes do not add up. ' +
+      'Rank unallocated passive nodes by what one stat gains from each, path included. The build is not changed. Keep one with allocate_nodes (PoE2: with the same `weaponSet` and `attribute`; if the row has an `attribute`, give it for that node in `attributes`). To spend several points use plan_passive_points: gains of separate nodes do not add up. ' +
       '`tradeoffs` are losses in other stats. Ascendancy nodes and masteries are left out, and nodes in `skipped` were not measured.',
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Default 10.'),

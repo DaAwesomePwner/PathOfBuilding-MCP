@@ -40,7 +40,7 @@ const oneLine = (max: number) =>
 /** A mod id or mod text; " / " (or a newline) separates the lines of a multi-line mod. */
 const modSpec = z.string().trim().min(1).max(300);
 const rollSchema = z.enum(ROLLS).optional()
-  .describe('Where ranged values roll (default "max", the highest number).');
+  .describe('Where ranged values roll (default "max", the last number of each range as written, usually the best roll).');
 const influencesSchema = z.array(z.enum(INFLUENCES)).max(2).optional()
   .describe('[PoE1 only] Influences on the item; they unlock more mods.');
 const itemLevelSchema = z.number().int().min(1).max(100).optional().describe(`Default ${DEFAULT_ITEM_LEVEL}. Mods above it cannot roll.`);
@@ -249,7 +249,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     {
       description:
         "Item text to pass to swap_item, compare_items, evaluate_changes or apply_changes: of a `unique`, of a plain normal `base`, or of the build's item in `slot` with another `anoint`. The build is not changed. " +
-        'Ranged mods of a unique are at their maximum unless `roll` says otherwise, usually better than a real item.',
+        'Ranged mods of a unique take the last number of their range unless `roll` says otherwise, usually better than a real item.',
       inputSchema: itemTextSchema,
     },
     (args, session) => getItemText(session, args),

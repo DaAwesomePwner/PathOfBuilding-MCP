@@ -262,7 +262,7 @@ const SETS_ACTIVE_ON_SUCCESS = new Set(['load_build', 'new_build', 'reset_build'
 export const gameArgument = z
   .enum(['poe1', 'poe2'])
   .optional()
-  .describe('Default: the active game (last loaded, created or reset, or last given as `game` in a build-changing call), else PoE1.');
+  .describe('Default: the active game (last loaded, created or reset, or given as `game` in an accepted build-changing call), else PoE1.');
 
 /** True when the tool changes a build: an explicit `game` on it makes that game active. */
 export function changesBuild(name: string): boolean {
