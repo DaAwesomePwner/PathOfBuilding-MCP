@@ -26,7 +26,7 @@
 //      50-build cap: one is added, the other is refused ("Nothing was added");
 //      a sample file that would pass 8 MB is refused before any engine start.
 //      Two temporary engines are never alive at once, and engine tools run
-//      while one is up.
+//      to their end while one is up, just started or about to read a build.
 //   6. remove_sample_builds: unknown id refused with nothing changed, ids
 //      removed, deleteSample removes the file.
 //   7. Over MCP: the three tools are reachable and reply compact JSON.
@@ -591,6 +591,14 @@ async function main(): Promise<void> {
     const strikesBefore = await strikes();
     assert(strikesBefore === '[0,0]', `strikes before: ${strikesBefore}`);
     const fileBefore = readFileSync(sampleFile, 'utf8');
+    const liveStats = (): Promise<string> => run(async (s) => JSON.stringify(await s.getStats()));
+    const statsBefore = await liveStats();
+    const liveUnchanged = async (label: string): Promise<void> => {
+      await allTempDead(label);
+      assert((await strikes()) === strikesBefore, `${label}: live strikes changed: ${await strikes()}`);
+      assert((await liveState()) === stateBefore, `${label}: the live build changed`);
+      assert((await liveStats()) === statsBefore, `${label}: the live engine's stats changed`);
+    };
     const temporaryOnly = (e: Error, label: string): void => {
       assert(!/strike|next tool call|restarts the engine|comparison/i.test(e.message), `${label}: wrong wording: ${e.message}`);
       assert(/not a crash of the main engine/.test(e.message), `${label}: does not say the main engine is unaffected: ${e.message}`);
@@ -599,19 +607,17 @@ async function main(): Promise<void> {
       /temporary Path of Building engine started for the sample builds stopped while reading the builds\[0\] build/, 'crash'), 'crash');
     await expectError(add({ sample: 'Crash Sample', builds: [{ source: itemSetsXml }] }, { testFaults: 'exitOn_loadXML' }), TemporaryEngineError,
       /stopped while loading the builds\[0\] build/, 'crash on load, new sample');
-    await allTempDead('after crash');
+    await liveUnchanged('after crash');
     t0 = Date.now();
     temporaryOnly(await expectError(add({ sample: SAMPLE, builds: [{ source: itemSetsXml }] }, { testFaults: 'hangOn_compareSnapshot', timeoutMs: 8_000 }), TemporaryEngineError,
       /Lua bridge timeout after 8000ms on cmd "compareSnapshot" \(its process was killed\)/, 'timeout'), 'timeout');
     assert(Date.now() - t0 < 30_000, 'timeout took too long');
-    await allTempDead('after timeout');
+    await liveUnchanged('after timeout');
     temporaryOnly(await expectError(add({ sample: SAMPLE, builds: [{ source: itemSetsXml }] }, { testFaults: 'failOnStart' }), TemporaryEngineError,
       /could not start/, 'startup failure'), 'startup failure');
-    await allTempDead('after startup failure');
+    await liveUnchanged('after startup failure');
     assert(readFileSync(sampleFile, 'utf8') === fileBefore, 'a failed add changed the sample file');
     assert(!existsSync(path.join(store.dir, 'crash-sample.json')), 'a failed add created a sample');
-    assert((await strikes()) === strikesBefore, `live strikes changed: ${await strikes()}`);
-    assert((await liveState()) === stateBefore, 'temporary engine failures changed the live build');
     const createdBefore = temp.length;
     await run(async (s) => {
       const b = liveBridge(s);
@@ -643,18 +649,40 @@ async function main(): Promise<void> {
         file: { version: 2 as const, game: 'poe1' as const, name, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', builds },
         result: null,
       }), { create: true });
-    const done: string[] = [];
-    const reads = Promise.all([
-      run((s) => s.getStats()).then(() => done.push('get_stats')),
-      run((s) => s.probe({ stats: ['Life'], variants: [{ config: { usePowerCharges: true } }] })).then(() => done.push('probe')),
-    ]);
-    const adds = Promise.all([add({ sample: 'Race', builds: [{ source: fixtureXml }] }), add({ sample: 'Race', builds: [{ source: codeB }] })]);
-    const racing = await adds.then((r) => {
-      done.push('adds');
-      return r;
-    });
-    await reads;
-    assert(done.at(-1) === 'adds', `engine tools waited for the temporary engines: ${done.join(', ')}`);
+    // Reads of the live engine, issued and finished while the first add's temporary engine is alive: it waits for them.
+    const readsDone: string[] = [];
+    const readsNow = async (when: string): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      const blocked = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${when}: engine tools wait for the temporary engine`)), 20_000);
+      });
+      const reads = Promise.all([
+        run((s) => s.getStats()),
+        run((s) => s.probe({ stats: ['Life'], variants: [{ config: { usePowerCharges: true } }] })),
+      ]);
+      try {
+        await Promise.race([reads, blocked]);
+      } finally {
+        clearTimeout(timer);
+      }
+      assert(count.alive === 1 && temp.at(-1)!.isRunning(), `${when}: the temporary engine is gone`);
+      readsDone.push(when);
+    };
+    onTemporaryStart = async () => {
+      const bridge = temp.at(-1)!;
+      const send = bridge.send.bind(bridge);
+      let first = true;
+      bridge.send = (async (cmd: { cmd?: string }, timeoutMs?: number) => {
+        if (first && cmd.cmd === 'compareSnapshot') {
+          first = false;
+          await readsNow('about to read');
+        }
+        return send(cmd, timeoutMs);
+      }) as typeof bridge.send;
+      await readsNow('just started');
+    };
+    const racing = await Promise.all([add({ sample: 'Race', builds: [{ source: fixtureXml }] }), add({ sample: 'Race', builds: [{ source: codeB }] })]);
+    assert(readsDone.join() === 'just started,about to read', `reads while a temporary engine is alive: ${readsDone.join()}`);
     assert(racing.every((r) => r.added.length === 1 && r.failed.length === 0) && racing.map((r) => r.count).sort().join() === '1,2', `racing adds: ${JSON.stringify(racing)}`);
     const raceIds = ((await list({ sample: 'Race' })) as { builds: BuildRow[] }).builds.map((b) => b.id).sort();
     assert(raceIds.join() === [rowA.id, rowB.id].sort().join(), `racing adds lost a build: ${raceIds}`);
@@ -673,6 +701,7 @@ async function main(): Promise<void> {
     await expectError(add({ sample: 'Big', builds: [{ source: codeB }] }), UserError, /would grow past its 8 MB file limit.*Nothing was added/, 'file size estimate');
     assert(temp.length === beforeBig, 'the size estimate refusal started a temporary engine');
     for (const name of ['Race', 'Cap Race', 'Big']) await removeSampleBuilds(store, { sample: name, deleteSample: true });
+    await allTempDead('after concurrent adds');
     assert(count.max === 1 && count.alive === 0, `${count.max} temporary engines were alive at once (${count.alive} now)`);
     assert((await liveState()) === stateBefore, 'concurrent adds changed the live build');
     log('PASS');

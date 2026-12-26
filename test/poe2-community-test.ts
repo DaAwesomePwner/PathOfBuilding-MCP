@@ -31,9 +31,10 @@
 //      a real load in an engine of its own gives it: both fixtures, A, B, C
 //      and X, a build with a limb, one with choice nodes, a Weapon Mastery
 //      and a campaign reward, and variants of the fixtures (automatic level,
-//      party tab, weapon set 2 in use, another tree version, two trees, quest
-//      options, missing sections, saved views); what a real load refuses is
-//      refused. The loaded build and PoB's own state stay as they are, and 20
+//      party tab, weapon set 2 in use, another tree version, two trees, two
+//      skill sets, new_build requests on an older tree, quest options,
+//      missing sections, saved views); what a real load refuses is refused.
+//      The loaded build and PoB's own state stay as they are, and 20
 //      comparisons do not grow the engine's memory.
 //   3. add_sample_builds + community_gap_report: every planted gap (gear,
 //      charm, jewel, support, other skill, main-tree and weapon-set
@@ -151,9 +152,12 @@ function otherBuilds(core: string, release: string): Record<string, string> {
     mainGroupOutOfRange: attr(core, 'Build', 'mainSocketGroup', '99'),
     party: drop(core, 'Party').replace(/<\/PathOfBuilding2>\s*$/, `${party}\n</PathOfBuilding2>`),
     twoTrees: attr(core.replace(/<\/Spec>/, `</Spec>${/<Spec [^>]*\/>|<Spec [\s\S]*?<\/Spec>/.exec(release)![0]}`), 'Tree', 'activeSpec', '2'),
+    secondSkillSet: attr(core.replace('</Skills>', `<SkillSet id="2" title="Two">${/<SkillSet [^>]*>([\s\S]*?)<\/SkillSet>/.exec(release)![1]}</SkillSet></Skills>`), 'Skills', 'activeSkillSet', '2'),
     viewItems: attr(core, 'Build', 'viewMode', 'ITEMS'),
     newBuild: '<PathOfBuilding><MCPNewBuild className="Witch" ascendancy="Lich" level="30"/></PathOfBuilding>',
+    newBuildOlderTree: '<PathOfBuilding><MCPNewBuild className="Witch" treeVersion="0_4"/></PathOfBuilding>',
     // Refused, as a real load does.
+    newBuildNoClass: '<PathOfBuilding><MCPNewBuild className="Wizard" treeVersion="0_3"/></PathOfBuilding>',
     unknownTree: attr(core, 'Spec', 'treeVersion', '9_9'),
     notClosed: core.replace('</Skills>', ''),
   };
@@ -443,10 +447,12 @@ async function main(): Promise<void> {
         } else {
           const diff = differences(real.value, read.value);
           assert(diff.length === 0, `${name}: a real load | compareBuild\n  ${diff.join('\n  ')}`);
+          const gems = (read.value as { groups: Array<{ gems: Array<{ name: string }> }> }).groups.flatMap((g) => g.gems.map((gem) => gem.name));
+          if (name === 'secondSkillSet') assert(gems.includes('Spark') && !gems.includes('Lightning Arrow'), `the second skill set is not the one read: ${gems.join()}`);
         }
         assert((await fingerprint()) === fingerprintBefore, `${name}: the loaded build changed`);
       }
-      assert(refused.includes('unknownTree') && refused.includes('notClosed'), `refused: ${refused.join(', ')}`);
+      assert(['unknownTree', 'notClosed', 'newBuildNoClass'].every((n) => refused.includes(n)), `refused: ${refused.join(', ')}`);
       log(`  ${Object.keys(builds).length} builds; refused on both sides: ${refused.join(', ')}`);
       const sharedDiff = differences({ ...sharedBefore, heapMB: 0 }, { ...(await sharedState()), heapMB: 0 });
       assert(sharedDiff.length === 0, `PoB's shared state changed:\n  ${sharedDiff.join('\n  ')}`);

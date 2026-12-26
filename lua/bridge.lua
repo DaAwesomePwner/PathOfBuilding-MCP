@@ -7632,17 +7632,20 @@ do
 	DISPATCH.compareBuild = {
 		handler = function(cmd)
 			local label = tostring(cmd.label)
-			local body
-			local ok, err = pcall(DISPATCH.loadXML.handler, { xml = cmd.xml, compare = function(xmlText)
-				body = entries.read(xmlText, label .. " build", function()
-					return DISPATCH.compareSnapshot.handler({ stats = cmd.stats })
-				end)
-				return { info = { } } -- what loadXML's wrappers add to
-			end })
-			if ok then return body end
-			local refusal = entries.userErrorText(err)
+			local ok, res = pcall(entries.run, function()
+				local body
+				DISPATCH.loadXML.handler({ xml = cmd.xml, compare = function(xmlText)
+					body = entries.read(xmlText, label .. " build", function()
+						return DISPATCH.compareSnapshot.handler({ stats = cmd.stats })
+					end)
+					return { info = { } } -- what loadXML's wrappers add to
+				end })
+				return body
+			end)
+			if ok then return res end
+			local refusal = entries.userErrorText(res)
 			if refusal then userError("Path of Building could not load the " .. label .. " build: " .. refusal:match("^([^\n]*)"):gsub("%s+$", "")) end
-			error(err, 0)
+			error(res, 0)
 		end,
 	}
 end

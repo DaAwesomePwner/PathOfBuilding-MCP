@@ -3,7 +3,8 @@
 --
 -- PoB's own Compare tab loads the other build as a CompareEntry: a second set
 -- of tabs with its own calculations, next to the open build. `read` loads one,
--- hands it to the snapshot code as the global `build`, and drops it again.
+-- hands it to the snapshot code as the global `build`, and drops it again;
+-- `run` goes around it and around the checks and XML fixes before it.
 --
 -- The snapshot must equal a real load of the same XML (Build:Init and the
 -- frames loadBuildFromXML in bridge.lua runs). CompareEntry differs from that
@@ -212,46 +213,29 @@ return function(ctx)
 
 	-- PoB makes some functions anew for each calculation (its breakdowns), and
 	-- LuaJIT code compiled for one keeps that calculation's whole build in
-	-- memory, some 20 MB. So only the first comparison compiles code (what this
-	-- build needs and the loaded one did not); the others run what there is.
+	-- memory, some 20 MB. So only the first build read compiles code (what it
+	-- needs and the loaded one did not); the others run what there is.
 	-- Speed and memory only. Returns a function that puts the setting back.
 	local compiled = false
 	local function holdCompiler()
 		local jitLib = rawget(_G, "jit")
 		local held = compiled and type(jitLib) == "table" and jitLib.status and jitLib.status() == true
-		compiled = true
 		if held then jitLib.off() end
 		return function()
 			if held then jitLib.on() end
 		end
 	end
 
-	-- Loads `xmlText` (its root element already checked), returns what `read()`
-	-- returns with that build as the global `build`. A build PoB does not load
-	-- is a user error.
-	function M.read(xmlText, label, read)
+	-- Runs `fn` (everything a comparison does, from preparing the XML on: a
+	-- new_build request reads a passive tree for that) and puts PoB's shared
+	-- state back, whether it raises or not. Returns what `fn` returns.
+	function M.run(fn)
 		settledKB = settledKB or collectgarbage("count")
 		local before = ctx.fingerprint()
 		local output = build.calcsTab.mainOutput
 		local restore = shieldSharedState()
 		local releaseCompiler = holdCompiler()
-		local popupsBefore = ctx.currentPopups()
-		local entry
-		local ok, err = pcall(function()
-			entry = newEntry(xmlText, label, popupsBefore)
-			settle(entry)
-		end)
-		local refused = not ok and ctx.userErrorText(err) or failure(popupsBefore, ok, err, entry)
-		local readOk, result
-		if not refused then
-			readOk, result = pcall(function()
-				if ctx.testFault("compareExits") then os.exit(3) end
-				if ctx.testFault("compareHangs") then ctx.testFaultStall() end
-				if ctx.testFault("compareFails") then error("test fault: reading the other build failed", 0) end
-				return ctx.withBuild(entry, read)
-			end)
-		end
-		entry = nil
+		local ok, result = pcall(fn)
 		releaseCompiler()
 		restore()
 		collect()
@@ -261,9 +245,27 @@ return function(ctx)
 			error("reading the build to compare with changed the loaded build (" .. tostring(difference or "it was recalculated")
 				.. "); call reset_build before relying on it", 0)
 		end
-		if refused then userError(refused) end
-		if not readOk then error(result, 0) end
+		if not ok then error(result, 0) end
 		return result
+	end
+
+	-- Within `run`: loads `xmlText` (its root element already checked), returns
+	-- what `read()` returns with that build as the global `build`. A build PoB
+	-- does not load is a user error.
+	function M.read(xmlText, label, read)
+		local popupsBefore = ctx.currentPopups()
+		local entry
+		local ok, err = pcall(function()
+			entry = newEntry(xmlText, label, popupsBefore)
+			settle(entry)
+		end)
+		local refused = not ok and ctx.userErrorText(err) or failure(popupsBefore, ok, err, entry)
+		if refused then userError(refused) end
+		compiled = true
+		if ctx.testFault("compareExits") then os.exit(3) end
+		if ctx.testFault("compareHangs") then ctx.testFaultStall() end
+		if ctx.testFault("compareFails") then error("test fault: reading the other build failed", 0) end
+		return ctx.withBuild(entry, read)
 	end
 
 	return M

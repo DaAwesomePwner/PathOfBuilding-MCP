@@ -26,10 +26,13 @@
 //   6. Concurrency: comparisons and other engine tools sent together take
 //      turns and give the same results as one by one.
 //   6b. No build loaded: refused without `against`, works with it.
+//   6b2. A new_build request on a tree PoB has not read yet, refused or
+//      accepted, leaves PoB's shared state (its trees, jewel radii) alone.
 //   6c. The other build is read exactly as a real load in an engine of its own
 //      gives it, for every fixture and for variants of them: automatic level,
 //      party tab, bandit and pantheon, config defaults and placeholders, Calcs
-//      tab selection, tree versions, several specs / item sets / config sets,
+//      tab selection, tree versions, several specs / item sets / skill sets /
+//      config sets,
 //      missing sections, saved views. After each one the loaded build has its
 //      fingerprint; after all of them its export, stats, what-ifs, a
 //      recalculation and PoB's own state (caches, jewel radii, trees, mode,
@@ -188,6 +191,9 @@ const PARTY = `<Party destination="All" append="false" ShowAdvanceTools="false">
 /** Builds PoB loads, each different in something CompareEntry treats differently from a real load. */
 function variants(vortex: string, sets: string, masteries: string): Record<string, string> {
   const party = append(drop(masteries, 'Party'), PARTY);
+  // A second skill set unlike the first: the Vortex group without one support, then the Storm Brand group.
+  const groups = masteries.match(/<Skill [\s\S]*?<\/Skill>/g)!;
+  const secondSet = groups[MAIN_GROUP - 1].replace(/<Gem [^>]*nameSpec="Concentrated Effect"[^>]*\/>/, '') + groups[1];
   return {
     vortex, sets, masteries,
     autoLevel: attr(attr(masteries, 'Build', 'characterLevelAutoMode', 'true'), 'Build', 'level', '1'),
@@ -203,6 +209,7 @@ function variants(vortex: string, sets: string, masteries: string): Record<strin
     treeOutOfRange: attr(masteries, 'Tree', 'activeSpec', '7'),
     secondItemSet: attr(sets, 'Items', 'activeItemSet', '2'),
     secondWeapons: attr(attr(sets, 'ItemSet', 'useSecondWeaponSet', 'true'), 'Items', 'useSecondWeaponSet', 'true'),
+    secondSkillSet: attr(masteries.replace('</Skills>', `<SkillSet id="2" title="Two">${secondSet}</SkillSet></Skills>`), 'Skills', 'activeSkillSet', '2'),
     secondConfig: attr(masteries.replace(/<\/Config>/, '<ConfigSet id="2" title="Two"><Input name="enemyIsBoss" string="Pinnacle"/>' +
       '<Input name="usePowerCharges" boolean="true"/><Placeholder name="enemyLevel" number="80"/></ConfigSet></Config>'), 'Config', 'activeConfigSet', '2'),
     noItems: drop(vortex, 'Items'),
@@ -419,6 +426,20 @@ async function main(): Promise<void> {
     assert(!(await empty.run(async (s) => s.hasBuild())), 'a comparison loaded a build');
     log('PASS');
 
+    log('Test 6b2: new_build requests on an older tree');
+    const sharedAtFirst = withoutHeap(await sharedState());
+    const older = (className: string): string => `<PathOfBuilding><MCPNewBuild className="${className}" treeVersion="3_25"/></PathOfBuilding>`;
+    const sameShared = async (label: string): Promise<void> => {
+      const diff = differences(sharedAtFirst, withoutHeap(await sharedState()));
+      assert(diff.length === 0, `${label}: PoB's shared state changed:\n  ${diff.join('\n  ')}`);
+      assert((await liveState()) === stateBefore, `${label}: the live build changed`);
+    };
+    await expectError(compare({ source: older('Wizard') }), UserError, /Wizard/, 'older tree refusal');
+    await sameShared('a refused request');
+    assert((await compare({ source: older('Witch') })).meta.b.class === 'Witch', 'an accepted request');
+    await sameShared('an accepted request');
+    log('PASS');
+
     log('Test 6c: every build reads as a real load of it in an engine of its own');
     const reference = new LuaBridge(paths, 60_000);
     spare.push(reference);
@@ -435,6 +456,7 @@ async function main(): Promise<void> {
     const liveExport = await run((s) => s.exportXML());
     const all: Record<string, string> = { ...variants(fixtureXml, itemSetsXml, masteriesXml), liveBuild: liveExport };
     const refusedByBoth: string[] = [];
+    const gemsOf: Record<string, string> = {};
     for (const [name, xml] of Object.entries(all)) {
       const [real, read] = await Promise.allSettled([
         reference.loadBuildXML(xml, name).then(() => reference.send({ cmd: 'compareSnapshot', stats: statKeys })),
@@ -447,6 +469,7 @@ async function main(): Promise<void> {
       } else {
         const diff = differences(real.value, read.value);
         assert(diff.length === 0, `${name}: a real load | compareBuild\n  ${diff.join('\n  ')}`);
+        gemsOf[name] = (read.value as { groups: Array<{ gems: Array<{ name: string }> }> }).groups.map((g) => g.gems.map((gem) => gem.name).join()).join(' | ');
       }
       assert((await fingerprint()) === fingerprintBefore, `${name}: the loaded build changed`);
     }
@@ -459,6 +482,8 @@ async function main(): Promise<void> {
       await s.undoLastChange();
     });
     assert(JSON.stringify(await liveStats()) === JSON.stringify(statsA), 'a recalculation after the comparisons gives other numbers');
+    assert(gemsOf.secondSkillSet.startsWith('Hypothermia,Controlled Destruction,Swift Affliction,Efficacy,Vortex | Storm Brand,Increased Critical Strikes,Cold Snap'),
+      `the second skill set is not the one read: ${gemsOf.secondSkillSet}`);
     // PoB fails on a jewel in the tree whose item is missing.
     assert(refusedByBoth.join() === 'noItems', `refused: ${refusedByBoth.join(', ')}`);
     log(`PASS: ${Object.keys(all).length} builds`);
