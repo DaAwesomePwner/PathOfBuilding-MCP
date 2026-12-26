@@ -17,6 +17,9 @@
 //   8. The weapon set a skill uses.
 //   9. Reading changes nothing: export, undo stack, probe fingerprint.
 //   10. A sparse level table, and a build without a socket group.
+//   11. convertedFrom names what really added damage: gains come from what a
+//      type has after conversion. PoB's rounding is its own factor.
+//   12. Affinity slots on weapon sets 2 and 3.
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { BuildSession, type SkillBreakdown } from '../src/build-session.js';
@@ -40,9 +43,59 @@ function same(got: unknown, want: unknown, label: string): void {
 /** The entry's factors multiply to `result` within 0.5%. */
 function multiplies(e: CalcsDamageEntry | undefined, result: unknown, label: string): void {
   assert(e && e.base !== undefined && e.incPct !== undefined && e.moreMult !== undefined && e.effMult !== undefined, `${label}: ${JSON.stringify(e)}`);
-  const product = e.base * (1 + e.incPct / 100) * e.moreMult * (e.dotMulti ?? 1) * (e.auraMult ?? 1) * (e.conversionMult ?? 1) * (e.hitMult ?? 1) * (e.rollMult ?? 1) * e.effMult;
+  const product = e.base * (1 + e.incPct / 100) * e.moreMult * (e.dotMulti ?? 1) * (e.auraMult ?? 1) * (e.conversionMult ?? 1) * (e.hitMult ?? 1) * (e.rollMult ?? 1) * (e.roundingMult ?? 1) * e.effMult;
   assert(typeof result === 'number' && result > 0 && Math.abs(product / result - 1) <= 0.005 && Math.abs(e.result / result - 1) <= 0.0001,
     `${label}: product ${product}, entry ${e.result}, PoB ${String(result)}: ${JSON.stringify(e)}`);
+}
+
+interface Live {
+  session: BuildSession;
+  read: () => Promise<SkillBreakdown & { calcs: SkillCalcs }>;
+}
+const fixtureXml = readFileSync(env.fixturePath, 'utf8');
+
+async function testGainSources({ session, read }: Live): Promise<void> {
+  log('Test 11: where converted and gained damage comes from');
+  await session.loadBuild(fixtureXml);
+  await session.createSocketGroup({ gems: [{ name: 'Spark' }], setAsMain: true });
+  const sources = async (...mods: string[]): Promise<Record<string, string[] | undefined>> => {
+    await session.setConfigWithUndo({ customMods: mods.join('\n') });
+    const { types } = (await read()).calcs.damage!.hit!;
+    for (const [type, entry] of Object.entries(types)) multiplies(entry, entry.result, `${mods.join(', ')}: ${type}`);
+    return Object.fromEntries(Object.entries(types).map(([type, entry]) => [type, entry.convertedFrom]));
+  };
+  const gains = ['Gain 8% of Cold Damage as Extra Chaos Damage', 'Gain 8% of Lightning Damage as Extra Chaos Damage'];
+  same(await sources('100% of Lightning Damage Converted to Cold Damage', ...gains), { Cold: ['Lightning'], Chaos: ['Cold'] }, 'all lightning converted');
+  same(await sources('50% of Lightning Damage Converted to Cold Damage', ...gains), { Lightning: undefined, Cold: ['Lightning'], Chaos: ['Lightning', 'Cold'] }, 'half of the lightning converted');
+  same(await sources(...gains), { Lightning: undefined, Chaos: ['Lightning'] }, 'no cold damage');
+  await session.setConfigWithUndo({ customMods: '' });
+  const plain = (await read()).calcs.damage!.hit!.types.Lightning;
+  assert(plain.rollMult === undefined && plain.roundingMult !== undefined && Math.abs(plain.roundingMult - 1) < 0.01, `rounding: ${JSON.stringify(plain)}`);
+  log('PASS');
+}
+
+async function testAffinitySlots({ session, read }: Live): Promise<void> {
+  log('Test 12: Affinity slots by weapon set');
+  await session.loadBuild(fixtureXml);
+  const { latestTreeVersion } = await session.getBuildInfo();
+  const exported = await session.exportXML();
+  // An older PoB-PoE2 has two weapon sets and saves the one in use as a flag.
+  const numeric = /<ItemSet [^>]*weaponSet="/.test(exported);
+  const latest = exported.replace(/treeVersion="[^"]+"/g, `treeVersion="${latestTreeVersion}"`);
+  const plain = ['Rarity: RARE', 'Kin Loop', 'Ruby Ring', 'Item Level: 70', 'Grants Moderate Vitae Affinity'].join('\n');
+  const tagged = ['Rarity: RARE', 'Kin Bow', 'Recurve Bow', 'Item Level: 70', '{tags:life}+40 to maximum Life'].join('\n');
+  for (const set of numeric ? [1, 2, 3] : [1, 2]) {
+    const slot = ['Weapon 1', 'Weapon 1 Swap', 'Weapon 1 Set 3'][set - 1];
+    const selected = numeric ? latest.replaceAll('weaponSet="1"', `weaponSet="${set}"`) : latest.replaceAll('useSecondWeaponSet="false"', `useSecondWeaponSet="${set === 2}"`);
+    // The fixture's bow in the slot on load, so that PoB keeps Lightning Arrow in that set.
+    await session.loadBuild(selected.replace(/<Slot [^>]*\/>/g, (tag) => (tag.includes(`name="${slot}"`) ? tag.replace('itemId="0"', 'itemId="1"') : tag)));
+    await session.swapItemWithDiff(slot, tagged);
+    await session.swapItemWithDiff('Ring 1', plain);
+    const { calcs } = await read();
+    assert(calcs.skill?.weaponSet === set, `weapon set ${set}: ${JSON.stringify(calcs.skill)}`);
+    assert(calcs.affinities?.length === 4 && calcs.affinities.every((a) => a.count === 1 && isDeepStrictEqual(a.slots, [slot])), `weapon set ${set}: ${JSON.stringify(calcs.affinities)}`);
+  }
+  log(`PASS (${numeric ? 3 : 2} weapon sets)`);
 }
 
 async function main(): Promise<void> {
@@ -222,6 +275,9 @@ async function main(): Promise<void> {
     const blank = await read();
     assert(blank.gems.length === 0 && /no enabled active skill/.test(blank.calcs.note ?? ''), `no group: ${JSON.stringify(blank)}`);
     log('PASS');
+
+    await testGainSources({ session, read });
+    await testAffinitySlots({ session, read });
 
     console.log('\nALL POE2 CALCS TESTS PASSED');
   } finally {

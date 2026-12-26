@@ -37,6 +37,17 @@ return function(ctx)
 
 	function calcs.uncappedLevel(output, sum) return output.GemLevel or sum("GemLevel") end
 
+	local function typeBase(out, damageType) return (out[damageType .. "MinBase"] or 0) + (out[damageType .. "MaxBase"] or 0) end
+	-- What damage is gained from (PoB's calcGainedDamage): what conversion left
+	-- of the type and what was converted into it.
+	local function convertedBase(skill, out, damageType)
+		local base = typeBase(out, damageType) * skill.conversionTable[damageType].mult
+		for _, other in ipairs(calcs.TYPES) do
+			base = base + typeBase(out, other) * (skill.conversionTable[other][damageType] or 0)
+		end
+		return base
+	end
+
 	function calcs.rolledHit(hit, damageType)
 		local mods, cfg, out, skill = hit.skill.skillModList, hit.cfg, hit.output, hit.skill
 		if skill.skillData.unscalableDamage then
@@ -48,8 +59,8 @@ return function(ctx)
 		local row = { base = (baseMin + baseMax) / 2, incPct = mods:Sum("INC", cfg, unpack(names)), moreMult = mods:More(cfg, unpack(names)) }
 		local from = { }
 		for _, other in ipairs(calcs.TYPES) do
-			local otherBase = (out[other .. "MinBase"] or 0) ~= 0 or (out[other .. "MaxBase"] or 0) ~= 0
-			if other ~= damageType and otherBase and ((skill.conversionTable[other][damageType] or 0) > 0 or (skill.gainTable[other][damageType] or 0) > 0) then
+			if other ~= damageType and ((skill.conversionTable[other][damageType] or 0) > 0 and typeBase(out, other) > 0
+				or (skill.gainTable[other][damageType] or 0) > 0 and convertedBase(skill, out, other) > 0) then
 				from[#from + 1] = other
 			end
 		end
@@ -57,7 +68,7 @@ return function(ctx)
 		local mult = (1 + row.incPct / 100) * row.moreMult
 		local min = baseMin * mult * mods:More(cfg, "Min" .. damageType .. "Damage")
 		local max = baseMax * mult * mods:More(cfg, "Max" .. damageType .. "Damage")
-		return math.floor(min + 0.5), math.floor(max + 0.5), row
+		return min, max, row
 	end
 
 	function calcs.hitMult(hit)
@@ -146,13 +157,19 @@ return function(ctx)
 	-- Affinities
 	-- ------------------------------------------------------------------
 
+	-- The slot an item PoB lists is in: PoB lists the weapons it uses under the
+	-- names of the first weapon set's slots.
+	local function equippedSlotName(env, slotName)
+		if rawget(_G, "weaponSetSlotName") then return weaponSetSlotName(slotName, env.weaponSet or 1) end
+		return (slotName:gsub("^Weapon %d", env.weaponSet == 2 and "%0 Swap" or "%0"))
+	end
 	-- The slots of the equipped items PoB counts for `tag`; nil when they are
 	-- not as many as it counted.
 	local function affinitySlots(env, tag, count)
 		local slots = { }
 		for slotName, item in pairs(env.player.itemList or { }) do
 			for _, itemTag in ipairs(gameCompat.affinityTags(item)) do
-				if itemTag == tag then slots[#slots + 1] = slotName end
+				if itemTag == tag then slots[#slots + 1] = equippedSlotName(env, slotName) end
 			end
 		end
 		table.sort(slots)

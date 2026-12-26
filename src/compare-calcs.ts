@@ -16,8 +16,10 @@ export interface CalcsDamageEntry {
   conversionMult?: number;
   /** Double and triple damage, warcries and the like. */
   hitMult?: number;
-  /** Lucky rolls, modifiers of only the minimum or maximum, rounding. */
+  /** Lucky rolls, modifiers of only the minimum or maximum. */
   rollMult?: number;
+  /** Path of Building's rounding of the minimum and maximum to whole numbers. */
+  roundingMult?: number;
   effMult?: number;
   /** Types this damage was partly converted or gained from. */
   convertedFrom?: string[];
@@ -87,7 +89,8 @@ export interface SkillCalcs {
     dot?: { instanceDps?: number; dps?: number; types: CalcsDamageTypes };
     ailments?: Record<string, { dps: number; effMult?: number }>;
   };
-  enemy?: { curses: string[]; hit?: Record<string, CalcsEnemyRow>; dot?: Record<string, CalcsEnemyRow> };
+  /** `hit` belongs to the hit channel's `types`, `offHandHit` to its `offHandTypes`. */
+  enemy?: { curses: string[]; hit?: Record<string, CalcsEnemyRow>; offHandHit?: Record<string, CalcsEnemyRow>; dot?: Record<string, CalcsEnemyRow> };
   buffs?: CalcsNames;
   debuffs?: CalcsNames;
   affinities?: CalcsAffinity[];
@@ -120,14 +123,14 @@ type Row = Record<string, unknown>;
 const DEFAULTS: Record<string, number> = {
   conversionMult: 1, hitMult: 1, rollMult: 1, auraMult: 1, takenMoreMult: 1, penetration: 0, hitChance: 100,
 };
-/** Path of Building's rounding alone moves rollMult by this much. */
-const ROLL_NOISE = 0.01;
+/** Never a difference: why factors are left out, and rounding. */
+const NOT_COMPARED = ['note', 'roundingMult'];
 
 /** The fields of two rows that differ, as { a, b }; null when none does. `skip`: fields compared elsewhere. */
 function diffRow(a: Row, b: Row, skip: readonly string[] = []): Row | null {
   const out: Row = {};
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-    if (skip.includes(key) || key === 'note') continue;
+    if (skip.includes(key) || NOT_COMPARED.includes(key)) continue;
     // An entry without factors (`note`) says nothing about the ones it leaves out.
     const value = (row: Row): unknown => {
       if (row[key] !== undefined) return row[key];
@@ -136,7 +139,6 @@ function diffRow(a: Row, b: Row, skip: readonly string[] = []): Row | null {
     };
     const [va, vb] = [value(a), value(b)];
     if (JSON.stringify(va) === JSON.stringify(vb)) continue;
-    if (key === 'rollMult' && typeof va === 'number' && typeof vb === 'number' && Math.abs(va - vb) < ROLL_NOISE) continue;
     out[key] = { a: va, b: vb };
   }
   if (Object.keys(out).length === 0) return null;
@@ -248,7 +250,7 @@ export function diffCalcs(a: SkillCalcs, b: SkillCalcs): Row {
   const sameSkill = a.skill?.id === b.skill?.id;
   const block = (cap: number, omitted: string[]): Row => {
     const damage = sameSkill ? diffDamage(a.damage, b.damage) : null;
-    const enemy = sameSkill ? { hit: diffRows(a.enemy?.hit, b.enemy?.hit), dot: diffRows(a.enemy?.dot, b.enemy?.dot) } : {};
+    const enemy = sameSkill ? { hit: diffRows(a.enemy?.hit, b.enemy?.hit), offHandHit: diffRows(a.enemy?.offHandHit, b.enemy?.offHandHit), dot: diffRows(a.enemy?.dot, b.enemy?.dot) } : {};
     const parts: Row = {
       damage,
       enemy: present(enemy),

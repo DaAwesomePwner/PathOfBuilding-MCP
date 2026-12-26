@@ -5,6 +5,7 @@
 //
 //   0. diffCalcs / normalizeCalcs (no PoB): only what differs, defaults,
 //      one-sided channels and lists, other main skills, the size limit.
+//   0b. A small change of rollMult is reported, PoB's rounding never.
 //   1. Vortex: skill, level, the cold damage over time entry multiplies to
 //      PoB's own ColdDot, enemy, curses (a condition of the config is none),
 //      buffs; no Affinities.
@@ -19,6 +20,9 @@
 //   7. The Calcs tab's own selection does not matter.
 //   8. Reading changes nothing: export, undo stack, probe fingerprint.
 //   9. A skill with one level, and a build without a socket group.
+//   10. A level below 1 before the limit.
+//   11. Two weapons: the enemy's values of each hand's hit, and a comparison
+//      where only the second weapon differs.
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { BuildSession, type SkillBreakdown } from '../src/build-session.js';
@@ -41,7 +45,7 @@ function same(got: unknown, want: unknown, label: string): void {
 /** The entry's factors multiply to `result` within 0.5%. */
 function multiplies(e: CalcsDamageEntry | undefined, result: unknown, label: string): void {
   assert(e && e.base !== undefined && e.incPct !== undefined && e.moreMult !== undefined && e.effMult !== undefined, `${label}: ${JSON.stringify(e)}`);
-  const product = e.base * (1 + e.incPct / 100) * e.moreMult * (e.dotMulti ?? 1) * (e.auraMult ?? 1) * (e.conversionMult ?? 1) * (e.hitMult ?? 1) * (e.rollMult ?? 1) * e.effMult;
+  const product = e.base * (1 + e.incPct / 100) * e.moreMult * (e.dotMulti ?? 1) * (e.auraMult ?? 1) * (e.conversionMult ?? 1) * (e.hitMult ?? 1) * (e.rollMult ?? 1) * (e.roundingMult ?? 1) * e.effMult;
   assert(typeof result === 'number' && result > 0 && Math.abs(product / result - 1) <= 0.005 && Math.abs(e.result / result - 1) <= 0.0001,
     `${label}: product ${product}, entry ${e.result}, PoB ${String(result)}: ${JSON.stringify(e)}`);
 }
@@ -81,14 +85,14 @@ function testDiff(): void {
   const TYPES = ['Physical', 'Lightning', 'Cold', 'Fire', 'Chaos'];
   const huge = (n: number): SkillCalcs => {
     const byType = <T>(make: (i: number) => T): Record<string, T> => Object.fromEntries(TYPES.map((t, i) => [t, make(i)]));
-    const entry = (i: number) => ({ base: n + i + 0.12345, incPct: n + 100 + i, moreMult: n + 1.23456, conversionMult: n + 0.5, hitMult: n + 2.34567, rollMult: n + 3, effMult: n + 0.87654, result: 123456.7 * n + i });
+    const entry = (i: number) => ({ base: n + i + 0.12345, incPct: n + 100 + i, moreMult: n + 1.23456, conversionMult: n + 0.5, hitMult: n + 2.34567, rollMult: n + 3, roundingMult: 1.00123, effMult: n + 0.87654, result: 123456.7 * n + i });
     const row = (i: number) => ({ resist: n + i, penetration: n + 7, effectiveResist: n + 9, takenIncPct: n + 11, takenMoreMult: n + 1.5, effMult: n + 0.98765 });
     const names = Array.from({ length: 30 }, (_, i) => `${n} ${i} ${'x'.repeat(200)}`).sort();
     return {
       note: `note ${n}`, skill: { id: 'Huge', name: 'y'.repeat(300), part: 'z'.repeat(300), group: n, activeSkill: 1, statSet: { index: 1, label: 'w'.repeat(300) }, weaponSet: 1 }, level: side().level,
       damage: { hit: { speed: n, critChance: n, critMultiplier: n, hitChance: n, averageDamage: n, dps: n, types: byType(entry), offHandTypes: byType(entry) },
         dot: { dps: n, instanceDps: n, types: byType((i) => ({ ...entry(i), dotMulti: n + 1.5, auraMult: n + 1.1 })) }, ailments: { Bleed: { dps: n, effMult: n }, Poison: { dps: n, effMult: n }, Ignite: { dps: n, effMult: n } } },
-      enemy: { curses: names, hit: byType(row), dot: byType(row) }, buffs: { names, more: 5 }, debuffs: { names, more: 5 },
+      enemy: { curses: names, hit: byType(row), offHandHit: byType(row), dot: byType(row) }, buffs: { names, more: 5 }, debuffs: { names, more: 5 },
       affinities: Array.from({ length: 40 }, (_, i) => ({ ...affinity(n), tag: `tag${i}`, value: n })),
     };
   };
@@ -107,8 +111,58 @@ function testDiff(): void {
   log('PASS');
 }
 
+function testRollChange(): void {
+  log('Test 0b: rollMult and roundingMult in a difference');
+  const side = (entry: Partial<CalcsDamageEntry>): SkillCalcs => ({
+    skill: { id: 'Fireball', name: 'Fireball' },
+    damage: { hit: { types: { Fire: { base: 150, incPct: 0, moreMult: 1, effMult: 1, result: 160, ...entry } } } },
+  });
+  same(diffCalcs(side({ rollMult: 1.06667 }), side({ rollMult: 1.07333, result: 161 })).damage,
+    { hit: { types: { Fire: { rollMult: { a: 1.06667, b: 1.07333 }, result: { a: 160, b: 161 } } } } }, 'a small change of rollMult');
+  same(diffCalcs(side({ rollMult: 1.06667, roundingMult: 1.002 }), side({ rollMult: 1.06667 })).damage, undefined, 'rounding alone');
+  log('PASS');
+}
+
+interface Live {
+  session: BuildSession;
+  read: () => Promise<SkillBreakdown & { calcs: SkillCalcs }>;
+}
+
+async function testLevelBelowOne({ session, read }: Live): Promise<void> {
+  log('Test 10: a level below 1');
+  await session.newBuild({ className: 'Witch' });
+  await session.createSocketGroup({ gems: [{ name: 'Fireball', level: 1 }], setAsMain: true });
+  await session.setConfigWithUndo({ customMods: '-2 to Level of all Spell Skill Gems' });
+  same((await read()).calcs.level, { baseLevel: 1, effectiveLevel: 1, uncappedLevel: -1, maxLevel: 40, atLevelCap: false }, 'level');
+  log('PASS');
+}
+
+async function testTwoWeapons({ session, read }: Live): Promise<void> {
+  log('Test 11: two weapons');
+  await session.newBuild({ className: 'Duelist' });
+  const sword = (added: string): string => ['Rarity: RARE', 'Edge', 'Rusted Sword', added].join('\n');
+  await session.swapItemWithDiff('Weapon 1', sword('+1 to Strength'));
+  await session.swapItemWithDiff('Weapon 2', sword('Adds 100 to 150 Physical Damage'));
+  await session.createSocketGroup({ gems: [{ name: 'Cyclone' }], setAsMain: true });
+  await session.setConfigWithUndo({ enemyArmour: 500 });
+  const { calcs } = await read();
+  const [hit, enemy] = [calcs.damage!.hit!, calcs.enemy!];
+  for (const [label, entry, row] of [['first', hit.types.Physical, enemy.hit?.Physical], ['second', hit.offHandTypes?.Physical, enemy.offHandHit?.Physical]] as const) {
+    multiplies(entry, entry?.result, `${label} hand`);
+    assert(row?.resist !== undefined && row.effMult === entry!.effMult && Math.abs((1 - row.resist / 100) * (1 + row.takenIncPct! / 100) * (row.takenMoreMult ?? 1) / row.effMult! - 1) < 0.0001,
+      `${label} hand: ${JSON.stringify([entry, row])}`);
+  }
+  assert(enemy.hit!.Physical.resist! > enemy.offHandHit!.Physical.resist!, `armour helps less against the bigger hit: ${JSON.stringify(enemy)}`);
+  await session.swapItemWithDiff('Weapon 2', sword('Adds 200 to 250 Physical Damage'));
+  const diff = diffCalcs(calcs, (await read()).calcs) as { damage: { hit: { types?: object; offHandTypes?: object } }; enemy?: { hit?: object; offHandHit?: { Physical?: { resist?: { a: number; b: number } } } } };
+  const resist = diff.enemy?.offHandHit?.Physical?.resist;
+  assert(resist && resist.a > resist.b && diff.enemy!.hit === undefined && diff.damage.hit.offHandTypes && diff.damage.hit.types === undefined, `only the second weapon differs: ${JSON.stringify(diff)}`);
+  log('PASS');
+}
+
 async function main(): Promise<void> {
   testDiff();
+  testRollChange();
   const { paths, fixturePath } = setupTestEnv();
   const bridge = new LuaBridge(paths, 60_000);
   const session = new BuildSession(bridge);
@@ -238,6 +292,9 @@ async function main(): Promise<void> {
     assert(blank.gems.length === 0 && /no enabled active skill/.test(blank.calcs.note ?? ''), `no group: ${JSON.stringify(blank)}`);
     await session.getSkillBreakdown(1).then(() => assert(false, 'group 1 of none'), (e: unknown) => assert(e instanceof UserError && /No socket group at index 1/.test(e.message), String(e)));
     log('PASS');
+
+    await testLevelBelowOne({ session, read });
+    await testTwoWeapons({ session, read });
 
     console.log('\nALL CALCS SUMMARY TESTS PASSED');
   } finally {

@@ -11,7 +11,9 @@
 -- configs PoB's CalcOffence uses, multiplied, and compared with PoB's result.
 -- Factors that do not reproduce it (PoB changes some conditions after the hit
 -- calculation) are left out, and the entry says so. PoB's breakdown lines are
--- display text and never read.
+-- display text and never read. (Reading a mod with a `divVar` tag lets PoB's
+-- EvalMod store `tag.div` on it, which PoB sets again before every use, so no
+-- number changes.)
 --
 -- `gameCompat.calcs` holds what differs per game. The functions here are PoB
 -- 1's (its CalcOffence); lua/poe2/calcs.lua replaces them for PoB-PoE2:
@@ -184,12 +186,13 @@ return function(ctx)
 		if not top then return min, max end
 		if #from > 0 then row.convertedFrom, row.note = from, CONVERTED end
 		row.conversionMult = conversion[damageType].mult
-		return roundInt(min), roundInt(max), row
+		return min, max, row
 	end
 
-	-- The non-critical damage range of a type before the enemy, and the entry's
-	-- `base`, `incPct`, `moreMult` and, where they apply, `conversionMult` (the
-	-- part not converted away), `convertedFrom` and `note`.
+	-- The non-critical damage range of a type before the enemy, not yet rounded
+	-- (PoB rounds both ends unless `unscalable`), and the entry's `base`,
+	-- `incPct`, `moreMult` and, where they apply, `conversionMult` (the part not
+	-- converted away), `convertedFrom` and `note`.
 	function calcs.rolledHit(hit, damageType) return scaled(hit, damageType, { }, true) end
 
 	-- PoB's multipliers of every hit: double and triple damage, warcries, ....
@@ -294,7 +297,8 @@ return function(ctx)
 		local entry = { result = num(result), effMult = num(hit.output[damageType .. "EffMult"]) }
 		local min, max, row = calcs.rolledHit(hit, damageType)
 		local weight = calcs.luck(hit, damageType)
-		local rolled, hitMult = min * (1 - weight) + max * weight, row.unscalable and 1 or calcs.hitMult(hit)
+		local exact, hitMult = min * (1 - weight) + max * weight, row.unscalable and 1 or calcs.hitMult(hit)
+		local rolled = row.unscalable and exact or roundInt(min) * (1 - weight) + roundInt(max) * weight
 		local before = rolled * hitMult * (row.conversionMult or 1)
 		local enemy = hit.env.mode_effective and calcs.mitigation(hit, damageType, before) or { effMult = 1 }
 		if not near(before * enemy.effMult, result) or entry.effMult and not near(enemy.effMult, entry.effMult) then
@@ -307,10 +311,10 @@ return function(ctx)
 			entry.base = num(row.base)
 			entry.incPct, entry.moreMult = num(row.incPct), num(row.moreMult)
 			entry.conversionMult, entry.hitMult = factor(row.conversionMult), factor(hitMult)
-			-- Lucky rolls, modifiers of only the minimum or maximum, and PoB's
-			-- rounding of both to whole numbers.
-			local plain = row.base * (1 + row.incPct / 100) * row.moreMult
-			if math.abs(rolled / plain - 1) >= 0.0005 then entry.rollMult = num(rolled / plain) end
+			-- Lucky rolls and modifiers of only the minimum or maximum; then
+			-- PoB's rounding of both to whole numbers.
+			entry.rollMult = factor(exact / (row.base * (1 + row.incPct / 100) * row.moreMult))
+			if math.abs(rolled / exact - 1) >= 0.0005 then entry.roundingMult = num(rolled / exact) end
 		end
 		return entry, hit.env.mode_effective and enemyRow(enemy) or nil
 	end
@@ -324,33 +328,41 @@ return function(ctx)
 		return copy
 	end
 
-	local function hitTypes(hit, enemy)
-		local types
+	-- The entries of one pass by type, and the enemy's rows for them.
+	local function hitTypes(hit)
+		local types, rows
 		for _, damageType in ipairs(TYPES) do
 			local entry, row = hitEntry(hit, damageType)
 			if entry then
-				types = types or { }
-				types[damageType] = entry
-				enemy[damageType] = enemy[damageType] or row
+				types, rows = types or { }, rows or { }
+				types[damageType], rows[damageType] = entry, row
 			end
 		end
-		return types
+		return types, rows
 	end
 
+	-- Sets `enemy.hit` to the rows of `types`, `enemy.offHandHit` to those of
+	-- `offHandTypes`: the enemy's armour counts against each hand's own hit.
 	local function hitChannel(env, skill, flags, enemy)
 		if flags.fakeHit then return nil end -- counts for its ailments only
 		local out = env.player.output
 		local function pass(output, cfg)
-			return type(output) == "table" and cfg and hitTypes({ env = env, skill = skill, flags = flags, cfg = nonCritical(cfg), output = output, global = out }, enemy) or nil
+			if type(output) ~= "table" or not cfg then return nil end
+			return hitTypes({ env = env, skill = skill, flags = flags, cfg = nonCritical(cfg), output = output, global = out })
 		end
 		local channel = { }
 		if type(out.MainHand) == "table" or type(out.OffHand) == "table" then
-			local main, off = pass(out.MainHand, skill.weapon1Cfg), pass(out.OffHand, skill.weapon2Cfg)
-			channel.types, channel.offHandTypes = main or off, main and off or nil
+			local main, mainRows = pass(out.MainHand, skill.weapon1Cfg)
+			local off, offRows = pass(out.OffHand, skill.weapon2Cfg)
+			channel.types, enemy.hit = main or off, main and mainRows or offRows
+			if main then channel.offHandTypes, enemy.offHandHit = off, offRows end
 		else
-			channel.types = pass(out, skill.skillCfg)
+			channel.types, enemy.hit = pass(out, skill.skillCfg)
 		end
 		if not channel.types then return nil end
+		for _, key in ipairs({ "hit", "offHandHit" }) do
+			if enemy[key] and not next(enemy[key]) then enemy[key] = nil end
+		end
 		channel.speed = num(out.HitSpeed or out.Speed)
 		channel.critChance = num(out.CritChance)
 		channel.critMultiplier = positive(out.CritChance) and num(out.CritMultiplier) or nil
@@ -447,7 +459,7 @@ return function(ctx)
 		-- PoB adds the level mods to a skill it calculates only.
 		if mods and sum("GemLevel") > 0 then
 			row.baseLevel = sum("GemLevel")
-			row.uncappedLevel = math.max(calcs.uncappedLevel(env.player.output, sum), 1)
+			row.uncappedLevel = calcs.uncappedLevel(env.player.output, sum)
 			if maxLevel and row.uncappedLevel > maxLevel then row.excessLevels = row.uncappedLevel - maxLevel end
 		end
 		return row
@@ -492,14 +504,13 @@ return function(ctx)
 		if flags.disable then
 			notes[#notes + 1] = "Path of Building does not calculate this skill: " .. tostring(skill.disableReason or "it is disabled")
 		else
-			local hitEnemy, dotEnemy = { }, { }
+			local dotEnemy = { }
 			local damage = {
-				hit = hitChannel(env, skill, flags, hitEnemy),
+				hit = hitChannel(env, skill, flags, enemy),
 				dot = dotChannel(env, skill, dotEnemy),
 				ailments = ailmentChannel(env.player.output),
 			}
 			if next(damage) then result.damage = damage end
-			if next(hitEnemy) then enemy.hit = hitEnemy end
 			if next(dotEnemy) then enemy.dot = dotEnemy end
 			if skill.minion or env.minion then
 				notes[#notes + 1] = "the skill's minion deals its damage, which `damage` does not cover"
