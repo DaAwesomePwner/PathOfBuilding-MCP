@@ -301,8 +301,14 @@ async function test4TreeRestore(bridge: LuaBridge): Promise<void> {
   const report = await bridge.send<{ exact: boolean }>({ cmd: 'verifyTreeState', state: snap.state });
   assert(report.exact, 'verifyTreeState is exact after the restore');
 
-  // A probe fallback (several node changes) restores exactly too.
-  const res = await session.probe({ variants: [{ deallocate: [SET1[0], 6772] }] });
+  // A probe fallback (a jewel in a passive-tree socket, with several node changes) restores exactly too.
+  const { nodes } = await bridge.send<{ nodes: Array<{ id: number; type: string; points: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 20 });
+  const socket = nodes.filter((n) => n.type === 'Socket').sort((a, b) => a.points - b.points || a.id - b.id)[0];
+  const jewel = (await session.listEquippedItems()).find((i) => i.slot === 'Body Armour Jewel Socket 1');
+  assert(socket && jewel?.raw, 'a tree socket in reach and a jewel to put in it');
+  const res = await session.probe({
+    variants: [{ deallocate: [SET1[0], 6772], allocate: [socket.id], items: [{ slot: `Jewel ${socket.id}`, itemText: jewel.raw }] }],
+  });
   assert(res.results[0].fallback === true && !res.results[0].error, `fallback variant: ${JSON.stringify(res.results[0])}`);
   assertSameState('probe fallback', await state(session, bridge), base);
   log('  ok');

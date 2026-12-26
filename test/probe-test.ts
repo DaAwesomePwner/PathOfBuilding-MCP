@@ -9,12 +9,12 @@
 //      nodesRemoved), an item swap, two items at once, a support swap, an
 //      active gem swap, gem level changes, a support removal, a support add,
 //      config changes, one combined variant (node + item + gem + config), and
-//      a multi-node variant (which takes the full-recalc fallback).
+//      a variant with two nodes (on the probe's copy of the tree, see 18).
 //   2. Interleaving: gem/config variants, then node/item variants, then the
 //      base give the same numbers as each run alone and as one mixed call.
 //   3. Build unchanged: export byte-identical, get_stats identical and the
 //      undo stack depth unchanged after a 50-variant mixed probe; fallback
-//      variants (several node changes at once) leave the same stats and node
+//      variants (a tree jewel with several node changes) leave the same stats and node
 //      set (PoB 2.67.2's restore may reorder the exported node list) and
 //      equal the mutate path.
 //   4. Per-variant errors (unknown node, mastery, unparseable item, item that
@@ -49,7 +49,8 @@
 //      holds a multi-point node whose path, cost and delta match allocNode;
 //      find_worst_allocated_nodes ranks a notable refunding several points
 //      whose removed nodes and loss match deallocNode, and evaluates the
-//      full-recalculation candidates refunding the most points (the skipped
+//      full-recalculation candidates (with a skill-granting jewel in the tree
+//      socket) refunding the most points (the skipped
 //      ones refund no more than any evaluated one; the largest is ranked with
 //      deallocNode's loss); compare_items, suggest_upgrades, evaluate_keystone
 //      and a one-node simulate_passive_change match equipItem / unequipItem /
@@ -87,12 +88,24 @@
 //      setMainSkill + full recalc; refusals (a mastery in `allocate`, an
 //      effect not offered or chosen elsewhere, not a mastery, a bad group or
 //      active skill) are per variant; the export stays byte-identical.
-import { mkdtempSync, readFileSync } from 'fs';
+//  18. The copy of the tree (lua/tree-copy.lua), over PoB's whole main output:
+//      seeded random variants (several nodes added, removed and swapped, whole
+//      other trees, each also with items, gems, config, flasks and another
+//      main skill) on a build with radius, Intuitive Leap and timeless jewels,
+//      and with allocated masteries, equal the same variant applied for real +
+//      full recalc: every stat, the nodes, points and connection to the start.
+//      What must not take it still falls back, with its reason. The export,
+//      fingerprint, undo stack and journal are unchanged; a variant that stops
+//      half-way leaves the next ones exact; copies do not count as fallbacks.
+//      (test/poe2-tree-test.ts runs the random variants on PoE2.)
+import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { BuildSession, type TreeNodeInfo } from '../src/build-session.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
 import type { ProbeResponse, ProbeVariant, ProbeVariantResult } from '../src/probe.js';
+import { MAX_PLAN_FALLBACKS } from '../src/tree-plan.js';
 import { MAX_SEARCH_FALLBACKS } from '../src/tree-search.js';
 import { setupTestEnv } from './_skip.js';
 
@@ -195,6 +208,16 @@ Item Level: 84
 /** OccVortex's passive-tree socket holding a jewel. */
 const TREE_JEWEL_SOCKET = 36634;
 
+/** Emptying it takes a full recalculation, whatever else the variant does. */
+const SLOW_ITEMS: ProbeVariant = { items: [{ slot: `Jewel ${TREE_JEWEL_SOCKET}`, unequip: true }] };
+
+const SKILL_JEWEL = `Rarity: RARE
+Probe Skill Jewel
+Cobalt Jewel
+Item Level: 84
+Grants Level 10 Frostblink Skill
++20 to maximum Life`;
+
 const BAD_ITEM ='Rarity: RARE\nUnknown Base Ring\nNot A Real Base\n+80 to maximum Life';
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -214,6 +237,448 @@ function statDiffs(a: Stats, b: Stats, keys: string[]): string[] {
 
 function changesStats(r: ProbeVariantResult, base: Stats, keys: string[]): boolean {
   return statDiffs(r.stats, base, keys).length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Parity over the whole main output (18, and test/poe2-tree-test.ts)
+// ---------------------------------------------------------------------------
+
+/** Stat names a variant on the copy of the tree cannot have (lua/probe.lua FULL_RECALC_STATS). */
+const FULL_RECALC_STATS = ['Warning$', '^Req%a+String$', '^SplitCountString$', 'DotMulti$', '^%a*FlaskCharge%a+$', '^FlaskEffect$', '^CharmEffect$',
+  '^TinctureEffect$', '^TinctureLimit$', '^HazardRearmChance$', 'WeaponSetP%a*oints$', '^EnergyShieldProtectsMana$'];
+
+/**
+ * For the test engine's LUA_INIT: the stat name "@all" stands for every other name in the main output
+ * (and its Minion table) so far, "@fullRecalc" for the names FULL_RECALC_STATS matches.
+ */
+const ALL_STATS_LUA = `
+local function fullRecalc(key)
+  key = key:gsub("^Minion:", "")
+  for _, p in ipairs({ ${FULL_RECALC_STATS.map((p) => `"${p}"`).join(', ')} }) do if key:match(p) then return true end end
+  return false
+end
+local load = dofile
+function dofile(file, ...)
+  local res = load(file, ...)
+  if not tostring(file):match("[/\\\\]probe%.lua$") then return res end
+  return function(...)
+    local probe = res(...)
+    probe.MAX_STAT_KEYS = 1e6
+    return probe
+  end
+end
+package.preload["dkjson"] = function()
+  local mod = assert(loadfile(assert(package.searchpath("dkjson", package.path))))("dkjson")
+  local decode, names = mod.decode, { }
+  mod.decode = function(...)
+    local cmd, pos, err = decode(...)
+    local output = type(cmd) == "table" and cmd.cmd and type(build) == "table" and build.calcsTab and build.calcsTab.mainOutput
+    if output then
+      for k in pairs(output) do if type(k) == "string" then names[k] = true end end
+      for k in pairs(type(output.Minion) == "table" and output.Minion or { }) do if type(k) == "string" then names["Minion:" .. k] = true end end
+      local wanted = type(cmd.stats) == "table" and cmd.stats[1]
+      if wanted == "@all" or wanted == "@fullRecalc" then
+        cmd.stats = { }
+        for k in pairs(names) do if fullRecalc(k) == (wanted == "@fullRecalc") then cmd.stats[#cmd.stats + 1] = k end end
+        table.sort(cmd.stats)
+      end
+    end
+    return cmd, pos, err
+  end
+  return mod
+end
+`;
+
+/** A started engine that knows the stat name "@all" (ALL_STATS_LUA). */
+export async function wholeOutputBridge(paths: ConstructorParameters<typeof LuaBridge>[0], game: 'poe1' | 'poe2'): Promise<LuaBridge> {
+  const hook = path.join(mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-all-stats-')), 'all-stats.lua');
+  writeFileSync(hook, ALL_STATS_LUA);
+  const saved = process.env.LUA_INIT;
+  process.env.LUA_INIT = `@${hook}`;
+  try {
+    const bridge = new LuaBridge(paths, 120_000, { game });
+    await bridge.start();
+    return bridge;
+  } finally {
+    if (saved === undefined) delete process.env.LUA_INIT;
+    else process.env.LUA_INIT = saved;
+  }
+}
+
+/** Seeded random numbers: `pick` from a list, the same on every run. */
+export function seededPick(seed: number): <T>(list: T[]) => T {
+  let state = seed;
+  return (list) => {
+    state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+    return list[Math.floor((state / 0x80000000) * list.length)];
+  };
+}
+
+/** Random node changes of a kind: `near` and `far` unallocated nodes, `own` allocated ones. */
+export function randomTreeChange(kind: 'two' | 'three' | 'swap' | 'remove' | 'whole', pick: <T>(list: T[]) => T, near: number[], far: number[], own: number[]): ProbeVariant {
+  const some = (n: number, list: number[]): number[] => [...new Set(Array.from({ length: n }, () => pick(list)))];
+  switch (kind) {
+    case 'two': return { allocate: some(2, near) };
+    case 'three': return { allocate: some(3, far) };
+    case 'swap': return { deallocate: some(1, own), allocate: some(1, far) };
+    case 'remove': return { deallocate: some(2, own) };
+    case 'whole': return { deallocate: some(8, own), allocate: some(8, near) };
+  }
+}
+
+type Outcome = ProbeVariantResult & { emptied?: string[] };
+
+/** Differences between two whole outputs, over the names of either; a name only one of them has is one. */
+function wholeOutputDiffs(a: Stats, b: Stats): string[] {
+  const names = [...new Set([...Object.keys(a), ...Object.keys(b)])];
+  return names.filter((k) => !(k in a) || !(k in b) || norm(a[k]) !== norm(b[k]))
+    .map((k) => `${k}: ${k in a ? a[k] : '(missing)'} vs ${k in b ? b[k] : '(missing)'}`);
+}
+
+/**
+ * `variant` through the probe, then the same applied for real + full recalc
+ * (`reference` when it is given) and restored: every reported field is equal.
+ * The result's stats are the names compared: all of the committed output and
+ * all that only the variant has.
+ */
+export async function assertWholeOutputParity(session: BuildSession, label: string, variant: ProbeVariant, reference: ProbeVariant = variant): Promise<ProbeVariantResult> {
+  const viaCommit = (): Promise<Outcome> => session.withTemporaryChange((b) =>
+    b.send<Outcome>({ cmd: 'probeCommit', variant: reference, stats: ['@all'], connectivity: true })).catch((e: unknown) => ({ stats: {}, error: (e as Error).message }));
+  const viaProbe = async (): Promise<Outcome> => (await session.probe({ stats: ['@all'], connectivity: true, variants: [variant] })).results[0];
+  let got = await viaProbe();
+  let want = await viaCommit();
+  // A stat only the variant has: its name is known once the variant was calculated for real. Both are read again with it.
+  const known = async (): Promise<number> => Object.keys((await session.probe({ stats: ['@all'], variants: [] })).base).length;
+  for (let i = 0; i < 3 && got.error === undefined && want.error === undefined && (await known()) > Object.keys(got.stats).length; i++) {
+    got = await viaProbe();
+    want = await viaCommit();
+  }
+  const what = `${label} ${JSON.stringify(variant).slice(0, 300)}`;
+  assert(got.error === want.error, `${what}: error ${got.error} vs ${want.error}`);
+  const count = Object.keys(got.stats).length;
+  assert(got.error !== undefined || count > 500 && count === (await known()), `${what}: only ${count} of ${await known()} stats compared`);
+  const d = wholeOutputDiffs(got.stats, want.stats);
+  assert(d.length === 0, `${what}: ${d.length} stats differ from the full recalculation: ${d.slice(0, 6).join('; ')}`);
+  for (const field of ['nodesAdded', 'nodesRemoved', 'pointsAdded', 'pointsRemoved', 'levelChanged', 'emptied', 'orphans'] as const) {
+    assert(JSON.stringify(got[field]) === JSON.stringify(want[field]), `${what}: ${field} ${JSON.stringify(got[field])} vs ${JSON.stringify(want[field])}`);
+  }
+  return got;
+}
+
+/** `variant` (on the copy of the tree) gives the output a stat the committed one lacks, `stat`, which is compared too. Needs an engine that has not seen it. */
+export async function assertNewStatParity(session: BuildSession, label: string, variant: ProbeVariant, stat: string): Promise<void> {
+  const { base } = await session.probe({ stats: ['@all'], variants: [] });
+  assert(!(stat in base), `${label}: the committed output has ${stat} already`);
+  const r = await assertWholeOutputParity(session, label, variant);
+  assert(r.error === undefined && r.fallback === undefined, `${label}: must run on the copy of the tree: ${r.error ?? r.fallbackReason}`);
+  assert(typeof r.stats[stat] === 'number' && Object.keys(r.stats).length > Object.keys(base).length, `${label}: ${stat} was not compared (${r.stats[stat]})`);
+}
+
+/**
+ * The stats assertWholeOutputParity leaves out (FULL_RECALC_STATS): asking for
+ * one sends a variant on the copy of the tree to the full recalculation, known
+ * when it is classified, and gives what `commit` (the same change, undone
+ * afterwards) gives. One stat per pattern the build's output has.
+ */
+export async function assertFullRecalcStats(session: BuildSession, variant: ProbeVariant, commit: () => Promise<unknown>): Promise<number> {
+  const committed = async (): Promise<Stats> => (await session.probe({ stats: ['@fullRecalc'], variants: [] })).base;
+  const base = await committed();
+  await commit();
+  const want = await committed();
+  await session.undoLastChange();
+  const present = Object.keys(want).filter((k) => norm(want[k]) !== null).sort();
+  const picked = FULL_RECALC_STATS.map((p) => new RegExp(p.replaceAll('%a', '[A-Za-z]')))
+    .map((re) => present.filter((k) => re.test(k.replace(/^Minion:/, ''))))
+    .flatMap((keys) => keys.find((k) => norm(want[k]) !== norm(base[k])) ?? keys[0] ?? []);
+  assert(picked.length >= 4, `only ${picked.length} full-recalculation stats in the output: ${picked}`);
+  assert((await session.probe({ stats: ['Life'], variants: [variant] })).results[0].fallback === undefined, 'the variant must run on the copy of the tree');
+  for (const key of picked) {
+    const [known] = await session.classifyProbe([variant], [key]);
+    assert(known.fallback, `${key}: not classified as a full recalculation`);
+    const r = (await session.probe({ stats: [key], variants: [variant] })).results[0];
+    assert(r.error === undefined && r.fallback === true && r.fallbackReason!.includes(` ${key} `), `${key}: fallback ${r.fallback} (${r.error ?? r.fallbackReason})`);
+    assert(norm(r.stats[key]) === norm(want[key]), `${key}: ${r.stats[key]} vs ${want[key]} committed`);
+  }
+  return picked.length;
+}
+
+/**
+ * Runs `fn` with an engine that finds only when it runs them that variants
+ * need a full recalculation (`late` says which), as lua/tree-copy.lua's checks
+ * do. Returns how many full recalculations ran.
+ */
+export async function withLateFallbacks(bridge: LuaBridge, late: (variant: ProbeVariant) => boolean, fn: () => Promise<void>): Promise<number> {
+  const send = bridge.send.bind(bridge) as (command: object, ...rest: unknown[]) => Promise<unknown>;
+  let recalculations = 0;
+  (bridge as unknown as { send: typeof send }).send = async (command, ...rest) => {
+    const cmd = command as { cmd: string; classifyOnly?: boolean; variants?: ProbeVariant[] };
+    if (cmd.cmd === 'probeCommit') recalculations++;
+    const res = await send(command, ...rest);
+    if (cmd.cmd !== 'probe' || cmd.classifyOnly || !cmd.variants?.length) return res;
+    const { results } = res as { results: unknown[] };
+    return { ...(res as object), results: results.map((r, i) => (late(cmd.variants![i]) ? { fallback: true, reason: LATE_REASON } : r)) };
+  };
+  try {
+    await fn();
+  } finally {
+    delete (bridge as unknown as { send?: unknown }).send;
+  }
+  return recalculations;
+}
+export const LATE_REASON = 'test: known only once it was calculated';
+
+/** The build's export and by-value fingerprint, the undo depth and the journal's length. */
+export async function untouchedState(session: BuildSession, bridge: LuaBridge): Promise<string> {
+  const { fingerprint } = await bridge.send<{ fingerprint: string[] }>({ cmd: 'probe', fingerprint: true });
+  const { undoStack } = session as unknown as { undoStack: unknown[] };
+  return JSON.stringify([await session.exportXML(), fingerprint, undoStack.length, bridge.committedCount()]);
+}
+
+export const treeCandidates = async (bridge: LuaBridge, candidates: string, maxPoints: number): Promise<Array<{ id: number; type: string; points: number; fallback?: string }>> =>
+  (await bridge.send<{ nodes: Array<{ id: number; type: string; points: number; fallback?: string }> }>({ cmd: 'probe', candidates, maxPoints })).nodes;
+
+/** 18. */
+/**
+ * compare_builds reads `otherXml` inside the engine that holds the copy of the
+ * tree: variants on the copy (`variants`) and comparisons give the same
+ * results in any order as apart. The build is loaded again to start without a copy.
+ */
+export async function assertComparisonsApart(session: BuildSession, bridge: LuaBridge, otherXml: string, variants: ProbeVariant[]): Promise<void> {
+  const xml = await session.exportXML();
+  const measure = async (variant: ProbeVariant): Promise<string> => {
+    const r = (await session.probe({ stats: ['@all'], variants: [variant] })).results[0];
+    assert(r.error === undefined && r.fallback === undefined, `comparison: the variant must run on the copy of the tree: ${r.error ?? r.fallbackReason}`);
+    return JSON.stringify(r.stats);
+  };
+  const compare = async (): Promise<string> =>
+    JSON.stringify(await session.readCompareBuild<Record<string, unknown>>({ cmd: 'compareBuild', xml: otherXml, label: 'source', stats: ['Life', 'CombinedDPS', 'TotalEHP'] }));
+  await session.loadBuild(xml);
+  const want: string[] = [];
+  for (const v of variants) want.push(await measure(v));
+  assert(new Set(want).size === variants.length, 'comparison: the variants must differ from each other');
+  const before = await untouchedState(session, bridge);
+  const withCopy = await compare();
+  for (const [i, v] of variants.entries()) {
+    assert((await measure(v)) === want[i], `variant ${i} on the copy differs after a comparison`);
+    assert((await compare()) === withCopy, `the comparison after variant ${i} differs`);
+  }
+  assert((await untouchedState(session, bridge)) === before, 'comparisons between variants changed the build');
+  // A comparison first, then the copy.
+  await session.loadBuild(xml);
+  assert((await compare()) === withCopy, 'the comparison differs while there is no copy of the tree');
+  for (const [i, v] of variants.entries()) assert((await measure(v)) === want[i], `variant ${i} differs when the copy is made after a comparison`);
+}
+
+export async function treeCopyTests(paths: ConstructorParameters<typeof LuaBridge>[0], fixtureXml: string): Promise<void> {
+  log('18. Variants on the copy of the tree, over the whole main output');
+  const bridge = await wholeOutputBridge(paths, 'poe1');
+  const session = new BuildSession(bridge);
+  const probe1 = async (variant: ProbeVariant, stats: string[] = ['@all']): Promise<ProbeVariantResult> => (await session.probe({ stats, variants: [variant] })).results[0];
+  const unique = async (name: string): Promise<string> => (await session.readItemData<{ text: string }>({ cmd: 'itemText', unique: name })).text;
+  const own = async (): Promise<Array<{ id: number; type: string }>> =>
+    (await bridge.send<{ nodes: Array<{ id: number; type: string }> }>({ cmd: 'getAllocatedNodesDetailed' })).nodes.filter((n) => !/ClassStart/.test(n.type));
+  try {
+    await session.loadBuild(fixtureXml);
+    {
+      // A minion skill in place of the main one: the output gets a Minion table.
+      const two = (await treeCandidates(bridge, 'allocate', 1)).filter((n) => n.fallback === undefined && n.type !== 'Socket').slice(0, 2).map((n) => n.id);
+      await assertNewStatParity(session, 'a minion appears', { allocate: two, gems: [{ op: 'clear', group: MAIN_GROUP }, { op: 'add', group: MAIN_GROUP, name: 'Summon Raging Spirit' }] }, 'Minion:Life');
+      const left = await assertFullRecalcStats(session, { allocate: two }, () => session.allocateNodes(two));
+      log(`   a stat only the variant has is compared; ${left} stats only a full recalculation gives take one`);
+    }
+    // Three more tree jewels: Might of the Meek and Intuitive Leap (radius jewels), Glorious Vanity (timeless).
+    const sockets: number[] = [];
+    for (const jewel of ['Might of the Meek', 'Intuitive Leap', 'Glorious Vanity']) {
+      const free = (await treeCandidates(bridge, 'allocate', 25)).filter((n) => n.type === 'Socket' && n.fallback === undefined).sort((a, b) => a.points - b.points || a.id - b.id);
+      await session.allocateNodes([free[0].id]);
+      await session.swapItemWithDiff(`Jewel ${free[0].id}`, await unique(jewel));
+      sockets.push(free[0].id);
+    }
+    await session.loadBuild(await session.exportXML());
+    const [meek, leap, timeless] = sockets;
+    const all = await treeCandidates(bridge, 'allocate', 20);
+    const usable = all.filter((n) => n.fallback === undefined && n.type !== 'Socket');
+    const near = usable.filter((n) => n.points <= 2).map((n) => n.id);
+    const far = usable.map((n) => n.id);
+    const nodes = await own();
+    const ownIds = nodes.filter((n) => n.type !== 'Socket').map((n) => n.id);
+    const leaf = (await treeCandidates(bridge, 'deallocate', 1)).find((n) => n.points === 1 && n.fallback === undefined && !sockets.includes(n.id))!.id;
+    const group = MAIN_GROUP;
+    const parts: ProbeVariant[] = [
+      { items: [{ slot: 'Ring 1', itemText: RING_A }] },
+      { items: [{ slot: 'Helmet', itemText: HELMET }, { slot: 'Amulet', unequip: true }] },
+      { gems: [{ op: 'remove', group, index: 2 }] },
+      { gems: [{ op: 'set', group, index: VORTEX, level: 12, quality: 3 }] },
+      { config: { enemyIsBoss: 'Pinnacle', conditionLowLife: true } },
+      { flasks: [{ slot: 'Flask 1', active: false }, { slot: 'Flask 3', active: false }] },
+      { mainSkill: { group: 2 } },
+      { items: [{ slot: 'Ring 2', itemText: RING_B }], gems: [{ op: 'set', group, index: 3, name: NEW_SUPPORT }], config: { enemyIsBoss: 'None' }, flasks: [{ slot: 'Flask 2', active: false }] },
+    ];
+    const kinds = ['two', 'swap', 'remove', 'whole', 'three'] as const;
+    const pick = seededPick(1812);
+    const variants = Array.from({ length: 21 }, (_, i): ProbeVariant => ({ ...randomTreeChange(kinds[i % kinds.length], pick, near, far, ownIds), ...(i < 5 ? {} : parts[i % parts.length]) }));
+
+    // Nothing the build consists of changes (one call, before anything is applied for real).
+    const before = await untouchedState(session, bridge);
+    const batch = await session.probe({ variants });
+    assert((await untouchedState(session, bridge)) === before || batch.results.some((r) => r.fallback), 'the random variants changed the build');
+    const copies = variants.filter((_, i) => !batch.results[i].fallback);
+    await session.loadBuild(await session.exportXML());
+    const clean = await untouchedState(session, bridge);
+    await session.probe({ variants: copies });
+    assert((await untouchedState(session, bridge)) === clean, 'variants on the copy changed the export, fingerprint, undo stack or journal');
+
+    let onCopy = 0;
+    for (const [i, v] of variants.entries()) {
+      const r = await assertWholeOutputParity(session, `random ${i}`, v);
+      if (!r.fallback) onCopy++;
+    }
+    assert(onCopy >= 10, `only ${onCopy} of ${variants.length} random variants ran on the copy`);
+    log(`   ${variants.length} random variants equal the full recalculation (${onCopy} on the copy)`);
+
+    // A comparison with a build on another tree version between them (compare_builds uses this engine).
+    const apart = [{ deallocate: [meek, leaf] }, { allocate: near.slice(0, 2) }, { deallocate: [leap] }];
+    await assertComparisonsApart(session, bridge, readFileSync(new URL('./fixtures/ConvertTreeMasteries.xml', import.meta.url), 'utf8'), apart);
+    log('   comparisons between variants on the copy change neither');
+
+    // Each kind on its own: on the copy (no `slow`), or a full recalculation with its reason.
+    const pair = near.slice(0, 2);
+    const expansion = all.find((n) => /cluster jewel expansion socket/.test(n.fallback ?? ''))!.id;
+    const customMods = String((await bridge.send<{ input: Record<string, unknown> }>({ cmd: 'getFullConfig' })).input.customMods ?? '');
+    const line = '37% increased maximum Life';
+    const kindCases: Array<{ name: string; variant: ProbeVariant & { modLines?: string[] }; slow?: RegExp; reference?: ProbeVariant }> = [
+      { name: 'a radius jewel\'s socket removed', variant: { deallocate: [meek] } },
+      { name: 'a radius jewel\'s socket and another node removed', variant: { deallocate: [meek, leaf] } },
+      { name: 'Intuitive Leap\'s socket removed', variant: { deallocate: [leap] } },
+      { name: 'a socket and a node allocated', variant: { allocate: [all.find((n) => n.type === 'Socket' && n.fallback === undefined)!.id, pair[0]] } },
+      { name: 'custom modifier lines', variant: { allocate: pair, modLines: [line] }, reference: { allocate: pair, config: { customMods: `${customMods}\n${line}` } } },
+      { name: 'a timeless jewel\'s socket removed', variant: { deallocate: [timeless, leaf] }, slow: /timeless jewel/ },
+      { name: 'a cluster jewel expansion socket', variant: { allocate: [expansion, pair[0]] }, slow: /cluster jewel expansion socket/ },
+      { name: 'an item in a tree socket', variant: { allocate: pair, ...SLOW_ITEMS }, slow: /passive tree jewel socket|jewel socket/ },
+    ];
+    for (const c of kindCases) {
+      const r = await assertWholeOutputParity(session, c.name, c.variant, c.reference);
+      assert(r.error === undefined, `${c.name}: ${r.error}`);
+      assert(c.slow ? r.fallback && c.slow.test(r.fallbackReason ?? '') : !r.fallback, `${c.name}: fallback ${r.fallback} (${r.fallbackReason})`);
+    }
+    // simulate_passive_change gives what its commands give: stats, valid and validationErrors.
+    for (const [allocate, deallocate] of [[pair, []], [[], [meek, leaf]], [pair, [leaf]], [[], [leap]]]) {
+      const sim = await session.simulatePassiveChange(allocate, deallocate);
+      const real = await session.withTemporaryChange(async (b) => {
+        if (deallocate.length > 0) await b.send({ cmd: 'deallocNodes', nodeIds: deallocate });
+        if (allocate.length > 0) await b.send({ cmd: 'allocNodes', nodeIds: allocate });
+        const stats = await b.getStats();
+        return { stats, tree: (await b.send<{ result: { connected: boolean; orphanedNodes: number[] } }>({ cmd: 'isTreeConnected' })).result };
+      });
+      const what = `simulate_passive_change +${allocate} -${deallocate}`;
+      assert(JSON.stringify(Object.entries(sim.after).sort()) === JSON.stringify(Object.entries(real.stats).sort()), `${what}: ${statDiffs(sim.after, real.stats, Object.keys(real.stats))}`);
+      assert(sim.valid === real.tree.connected && sim.validationErrors.length === (real.tree.connected ? 0 : 1), `${what}: valid ${sim.valid}, connected ${real.tree.connected}`);
+    }
+    // Every stat only a full recalculation gives sends the variant there.
+    const texts = await probe1({ allocate: pair }, ['Life', 'IgniteDotMulti']);
+    assert(texts.fallback && /IgniteDotMulti/.test(texts.fallbackReason ?? ''), `IgniteDotMulti: ${texts.fallbackReason}`);
+
+    // A variant that stops half-way (two equally short ways to its second node) leaves the next ones exact.
+    const alone = await probe1({ allocate: pair });
+    let tied: ProbeVariant | undefined;
+    for (let i = 0; i < 60 && !tied; i++) {
+      const v = randomTreeChange('three', pick, near, far, ownIds);
+      const r = await session.probe({ stats: ['Life'], variants: [v, { allocate: pair }] });
+      if (/equally short/.test(r.results[0].fallbackReason ?? '')) tied = v;
+    }
+    assert(tied, 'no random variant with several equally short paths');
+    const next = await session.probe({ stats: ['@all'], variants: [tied, { allocate: pair }, tied, { deallocate: [meek] }] });
+    assert(statDiffs(next.results[1].stats, alone.stats, Object.keys(alone.stats)).length === 0, 'the variant after one that stopped half-way differs');
+    assert(!next.results[1].fallback && !next.results[3].fallback, 'the variants after it fell back');
+
+    // They do not count as full recalculations, however many there are.
+    const many = Array.from({ length: 60 }, (_, i) => ({ allocate: [near[i % near.length], near[(i + 1) % near.length]] }));
+    const lots = await session.probe({ stats: ['Life'], variants: many });
+    assert(lots.results.filter((r) => !r.fallback && !r.error).length > 50, `only ${lots.results.filter((r) => !r.fallback).length} of 60 ran on the copy`);
+
+    // PoB sets an automatic level from the points a recalculation finds, which its calculator does not.
+    const auto = (await session.exportXML()).replace(/characterLevelAutoMode="false"/, 'characterLevelAutoMode="true"');
+    await session.loadBuild(auto);
+    const level = await probe1({ allocate: pair }, ['Life']);
+    assert(level.fallback && /character level/.test(level.fallbackReason ?? ''), `automatic level: ${JSON.stringify(level)}`);
+
+    // Allocated masteries that go with the change (a 3.24 tree).
+    await session.loadBuild(readFileSync(new URL('./fixtures/ConvertTreeMasteries.xml', import.meta.url), 'utf8'));
+    const mNodes = await own();
+    const masteries = mNodes.filter((n) => n.type === 'Mastery').map((n) => n.id);
+    const mNear = (await treeCandidates(bridge, 'allocate', 2)).filter((n) => n.fallback === undefined && n.type !== 'Socket').map((n) => n.id);
+    assert(masteries.length >= 4, `${masteries.length} allocated masteries`);
+    for (const id of masteries) {
+      const r = await assertWholeOutputParity(session, 'mastery removed', { deallocate: [id, pick(mNodes).id], allocate: [pick(mNear)] });
+      assert(r.error !== undefined || r.nodesRemoved?.includes(id), `mastery ${id} is not removed: ${JSON.stringify(r.nodesRemoved)}`);
+    }
+    log('   kinds, reasons, errors half-way, caps and masteries as expected');
+  } finally {
+    await bridge.dispose();
+  }
+}
+
+/** 19. A search or plan never runs more full recalculations than its limit, also when they are known late; what it leaves out is skipped with the reason. */
+async function lateFallbackTests(paths: ConstructorParameters<typeof LuaBridge>[0], fixtureXml: string): Promise<void> {
+  log('19. Full recalculations found only once a variant was calculated stay within the searches\' limits');
+  const bridge = new LuaBridge(paths, 120_000);
+  const session = new BuildSession(bridge);
+  try {
+    await session.loadBuild(fixtureXml);
+    await session.loadBuild(await session.exportXML()); // (the first save re-reads the fixture's items)
+    const before = await untouchedState(session, bridge);
+    const plain = await session.findBestNextNodes(10_000, 'CombinedDPS', false, 2);
+    assert(plain.evaluated > 2 * MAX_SEARCH_FALLBACKS && plain.skipped.length === 0, `${plain.evaluated} candidates, ${plain.skipped.length} skipped`);
+    const deltas = new Map(plain.rankings.map((r) => [r.nodeId, r.delta]));
+
+    // Every candidate, then every other one.
+    for (const [label, late] of [['all', () => true], ['half', (v: ProbeVariant) => (v.allocate?.[0] ?? 0) % 2 === 1]] as Array<[string, (v: ProbeVariant) => boolean]>) {
+      let best!: Awaited<ReturnType<BuildSession['findBestNextNodes']>>;
+      const ran = await withLateFallbacks(bridge, late, async () => { best = await session.findBestNextNodes(10_000, 'CombinedDPS', false, 2); });
+      const lateIds = plain.rankings.filter((r) => late({ allocate: [r.nodeId] })).sort((a, b) => a.pointsCost! - b.pointsCost! || a.nodeId - b.nodeId).map((r) => r.nodeId);
+      assert(ran === MAX_SEARCH_FALLBACKS, `find_best (${label}): ${ran} full recalculations, at most ${MAX_SEARCH_FALLBACKS}`);
+      assert(best.evaluated === plain.evaluated - lateIds.length + MAX_SEARCH_FALLBACKS && best.evaluated === best.rankings.length,
+        `find_best (${label}): evaluated ${best.evaluated}, ranked ${best.rankings.length}, of ${plain.evaluated} with ${lateIds.length} late`);
+      assert(JSON.stringify(best.skipped.map((s) => s.nodeId)) === JSON.stringify(lateIds.slice(MAX_SEARCH_FALLBACKS)), `find_best (${label}): the late candidates past the limit, fewest points first, are skipped`);
+      assert(best.skipped.every((s) => s.reason.includes(`(${LATE_REASON})`)), `find_best (${label}): reason ${best.skipped[0]?.reason}`);
+      assert(best.rankings.every((r) => r.delta === deltas.get(r.nodeId)), `find_best (${label}): a delta differs from the calculator's`);
+    }
+
+    const worstPlain = await session.findWorstAllocatedNodes(10_000, 'CombinedDPS');
+    let worst!: typeof worstPlain;
+    const ran = await withLateFallbacks(bridge, () => true, async () => { worst = await session.findWorstAllocatedNodes(10_000, 'CombinedDPS'); });
+    assert(ran === MAX_SEARCH_FALLBACKS && worst.evaluated === MAX_SEARCH_FALLBACKS && worst.rankings.length === MAX_SEARCH_FALLBACKS,
+      `find_worst: ${ran} full recalculations, evaluated ${worst.evaluated}, ranked ${worst.rankings.length}`);
+    assert(worst.evaluated + worst.skipped.length === worstPlain.evaluated + worstPlain.skipped.length && worst.skipped.every((s) => s.reason.includes(`(${LATE_REASON})`)),
+      `find_worst: ${worst.skipped.length} skipped of ${worstPlain.evaluated}`);
+
+    // A plan has a limit per step and one for all its steps.
+    let plan!: Awaited<ReturnType<BuildSession['planPassivePoints']>>;
+    const planned = await withLateFallbacks(bridge, () => true, async () => { plan = await session.planPassivePoints({ points: 6, maxPathCost: 1 }); });
+    assert(planned === MAX_PLAN_FALLBACKS && plan.evaluated === MAX_PLAN_FALLBACKS, `plan: ${planned} full recalculations, evaluated ${plan.evaluated}, at most ${MAX_PLAN_FALLBACKS}`);
+    assert(plan.steps.length === MAX_PLAN_FALLBACKS / MAX_SEARCH_FALLBACKS && plan.steps.every((s) => s.fallback), `plan: ${plan.steps.length} steps`);
+    assert((plan.skippedSlow ?? 0) > 0 && plan.truncated?.some((t) => t.includes(LATE_REASON)), `plan: skipped ${plan.skippedSlow}, ${plan.truncated}`);
+    assert((await untouchedState(session, bridge)) === before, 'the searches changed the build');
+
+    // One PoB really shows late: a second jewel "Limited to: 1", in a socket the search would allocate.
+    const { text } = await session.readItemData<{ text: string }>({ cmd: 'itemText', unique: 'Unnatural Instinct' });
+    assert(/Limited to: 1/.test(text), 'Unnatural Instinct is limited to 1');
+    const socket = (await treeCandidates(bridge, 'allocate', 10)).filter((n) => n.type === 'Socket' && n.fallback === undefined).sort((a, b) => a.points - b.points || a.id - b.id)[0];
+    await session.swapItemWithDiff(`Jewel ${TREE_JEWEL_SOCKET}`, text);
+    await session.swapItemWithDiff(`Jewel ${socket.id}`, text);
+    const variants = [{ allocate: [socket.id] }];
+    const [known] = await session.classifyProbe(variants);
+    assert(!known.fallback && known.error === undefined, `the limit is known when classified: ${JSON.stringify(known)}`);
+    const none = (await session.probe({ variants, maxFallbacks: 0 })).results[0];
+    assert(/over its limit/.test(none.notMeasured ?? '') && none.userError === true && none.error!.includes(none.notMeasured!), `no full recalculation left: ${JSON.stringify(none)}`);
+    let real!: typeof plain;
+    const once = await withLateFallbacks(bridge, () => false, async () => { real = await session.findBestNextNodes(10_000, 'CombinedDPS', true, socket.points); });
+    const slow = (await treeCandidates(bridge, 'allocate', socket.points)).filter((n) => n.fallback !== undefined).length;
+    assert(once === slow + 1 && once <= MAX_SEARCH_FALLBACKS && real.rankings.some((r) => r.nodeId === socket.id), `the limited jewel's socket: ${once} full recalculations with ${slow} other slow candidates`);
+    log(`   find_best / find_worst ${MAX_SEARCH_FALLBACKS}, plan ${MAX_PLAN_FALLBACKS}; the others skipped with the reason`);
+  } finally {
+    await bridge.dispose();
+  }
 }
 
 async function main(): Promise<void> {
@@ -304,7 +769,7 @@ async function main(): Promise<void> {
       log(`   notable ${node.name} removes ${r.nodesRemoved?.length} nodes`);
     }
 
-    log('1c. Parity: items, gems, config, combined, multi-node fallback');
+    log('1c. Parity: items, gems, config, combined, two nodes');
     const groups = (await bridge.send<{ groups: Array<{ gems: Array<{ name: string; isSupport: boolean }> }> }>({ cmd: 'getSocketGroups' })).groups;
     assert(groups[MAIN_GROUP - 1].gems[VORTEX - 1].name === 'Vortex', 'group 5 gem 6 is not Vortex');
     assert(groups[MAIN_GROUP - 1].gems[1].isSupport, 'group 5 gem 2 is not a support');
@@ -352,7 +817,7 @@ async function main(): Promise<void> {
           await b.send({ cmd: 'equipItem', slot: 'Ring 1', itemText: RING_A });
           await b.send({ cmd: 'allocNode', nodeId: nodeA });
         } },
-      { name: 'two nodes (fallback)', variant: { allocate: [nodeA, nodeB] }, fallback: true,
+      { name: 'two nodes', variant: { allocate: [nodeA, nodeB] },
         mutate: (b) => b.send({ cmd: 'allocNodes', nodeIds: [nodeA, nodeB] }) },
     ];
     const caseRes = await probe(cases.map((c) => c.variant));
@@ -365,8 +830,8 @@ async function main(): Promise<void> {
       const d = statDiffs(r.stats, m.stats, keys);
       assert(d.length === 0, `${c.name}: probe differs from mutate: ${d.join('; ')}`);
     }
-    const fb = caseRes.results[cases.length - 1];
-    assert(JSON.stringify(fb.nodesAdded) === JSON.stringify([nodeA, nodeB].sort((a, b) => a - b)), `fallback nodesAdded ${fb.nodesAdded}`);
+    const two = caseRes.results[cases.length - 1];
+    assert(JSON.stringify(two.nodesAdded) === JSON.stringify([nodeA, nodeB].sort((a, b) => a - b)), `two nodes: nodesAdded ${two.nodesAdded}`);
 
     // ------------------------------------------------------------------
     log('2. Interleaving (no stale calculator cache)');
@@ -425,9 +890,9 @@ async function main(): Promise<void> {
 
     log('3b. Fallback variants restore the build');
     const fallbackVariants: ProbeVariant[] = [
-      { allocate: [nodeA, nodeB] },
-      { allocate: [nodeA], deallocate: [deallocPick[1].node.id] },
-      { deallocate: [deallocPick[1].node.id, deallocPick[2].node.id], config: { enemyIsBoss: 'None' } },
+      { allocate: [nodeA, nodeB], ...SLOW_ITEMS },
+      { allocate: [nodeA], deallocate: [deallocPick[1].node.id], ...SLOW_ITEMS },
+      { deallocate: [deallocPick[1].node.id, deallocPick[2].node.id], config: { enemyIsBoss: 'None' }, ...SLOW_ITEMS },
     ];
     const fbRes = await probe([...fallbackVariants, { allocate: [nodeA] }]);
     assert(fbRes.results.slice(0, 3).every((r) => r.fallback && !r.error), 'a fallback variant failed or did not fall back');
@@ -444,6 +909,7 @@ async function main(): Promise<void> {
     for (const [i, v] of fallbackVariants.entries()) {
       const m = await viaMutate(async (b) => {
         if (v.config) await b.send({ cmd: 'setConfig', options: v.config });
+        await b.send({ cmd: 'unequipItem', slot: `Jewel ${TREE_JEWEL_SOCKET}` });
         if (v.deallocate) await b.send({ cmd: 'deallocNodes', nodeIds: v.deallocate });
         if (v.allocate) await b.send({ cmd: 'allocNodes', nodeIds: v.allocate });
       });
@@ -575,7 +1041,7 @@ async function main(): Promise<void> {
     await session.loadBuild(fixtureXml);
     const tooMany: ProbeVariant[] = [
       ...reachable.slice(0, 100).map((n) => ({ allocate: [n.id] })),
-      ...Array.from({ length: 51 }, (_v, i) => ({ allocate: [reachable[i].id, reachable[i + 1].id] })),
+      ...Array.from({ length: 51 }, (_v, i) => ({ allocate: [reachable[i].id, reachable[i + 1].id], ...SLOW_ITEMS })),
     ];
     const undoCap = undoDepth();
     let capError: unknown = null;
@@ -650,7 +1116,7 @@ async function main(): Promise<void> {
     };
     let allFallback: ProbeResponse;
     try {
-      allFallback = await probe([{ allocate: [nodeA, nodeB] }, { deallocate: [deallocPick[1].node.id, deallocPick[2].node.id] }]);
+      allFallback = await probe([{ allocate: [nodeA, nodeB], ...SLOW_ITEMS }, { deallocate: [deallocPick[1].node.id, deallocPick[2].node.id], ...SLOW_ITEMS }]);
     } finally {
       spy.send = originalSend;
     }
@@ -746,8 +1212,16 @@ async function main(): Promise<void> {
     for (let i = 1; i < worstTotal.rankings.length; i++) {
       assert((worstTotal.rankings[i - 1].lossIfRemoved ?? 0) <= (worstTotal.rankings[i].lossIfRemoved ?? 0), 'rankBy total is not sorted by loss');
     }
-    log(`   ${worst.skipped.length} slow nodes skipped (cap ${MAX_SEARCH_FALLBACKS})`);
+    assert(worst.skipped.length === 0, `${worst.skipped.length} nodes skipped: the ways to a socketed jewel run on the copy of the tree`);
     {
+      // The same search with a jewel that grants a skill in every occupied tree socket: the nodes on the way there need a full recalculation.
+      for (const item of (await session.listEquippedItems()).filter((e) => /^Jewel \d+$/.test(e.slot))) {
+        await bridge.send({ cmd: 'equipItem', slot: item.slot, itemText: SKILL_JEWEL });
+      }
+      await session.loadBuild(await session.exportXML());
+      const statsS = await session.getStats();
+      const worst = await readOnly('find_worst_allocated_nodes (skill jewel)', () => session.findWorstAllocatedNodes(10_000, 'CombinedDPS'));
+      log(`   ${worst.skipped.length} slow nodes skipped (cap ${MAX_SEARCH_FALLBACKS})`);
       // The full-recalculation candidates evaluated alternate between two
       // queues: those with an estimate (the largest loss among their
       // evaluated dependents, recomputed here from the ranking of the
@@ -795,8 +1269,9 @@ async function main(): Promise<void> {
       const firstSlow = worst.rankings.find((r) => slowIds.has(r.nodeId));
       assert(firstSlow && (firstSlow.pointsRefunded ?? 0) > 1, `no multi-point full-recalculation node ranked: ${JSON.stringify(firstSlow)}`);
       const m = await viaMutate((b) => b.send({ cmd: 'deallocNode', nodeId: firstSlow.nodeId }));
-      assert(firstSlow.lossIfRemoved === num(statsT.CombinedDPS) - num(m.stats.CombinedDPS), `${firstSlow.nodeName}: loss differs from deallocNode`);
+      assert(firstSlow.lossIfRemoved === num(statsS.CombinedDPS) - num(m.stats.CombinedDPS), `${firstSlow.nodeName}: loss differs from deallocNode`);
       log(`   best full-recalculation node ${firstSlow.nodeName}: refunds ${firstSlow.pointsRefunded}, loss ${firstSlow.lossIfRemoved}, rank ${worst.rankings.indexOf(firstSlow) + 1}`);
+      await session.loadBuild(fixtureXml);
     }
     const cmp = await readOnly('compare_items (2 items)', () => session.compareItems('Ring 1', [RING_A, RING_B]), 200);
     for (const [i, text] of [RING_A, RING_B].entries()) {
@@ -836,10 +1311,10 @@ async function main(): Promise<void> {
     // ------------------------------------------------------------------
     log('12. A fallback restore that leaves something besides the tree changed is an internal error');
     {
-      const listed = await bridge.send<{ nodes: Array<{ id: number; points: number; fallback?: string }> }>({ cmd: 'probe', candidates: 'deallocate' });
+      const listed = await bridge.send<{ nodes: Array<{ id: number; points: number; fallback?: string }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 20 });
       const slowNode = listed.nodes.find((c) => c.fallback !== undefined);
-      assert(slowNode, 'no full-recalculation deallocate candidate');
-      const ok = (await probe([{ deallocate: [slowNode.id] }])).results[0];
+      assert(slowNode, 'no full-recalculation allocate candidate');
+      const ok = (await probe([{ allocate: [slowNode.id] }])).results[0];
       assert(ok.fallback && !ok.error, `fallback variant: ${JSON.stringify(ok)}`);
       // Test-only seam: after the tree restore, change a gem level behind its back.
       const spy = bridge as unknown as { send: (cmd: object, ...rest: unknown[]) => Promise<unknown> };
@@ -855,7 +1330,7 @@ async function main(): Promise<void> {
       };
       let err: unknown;
       try {
-        await probe([{ deallocate: [slowNode.id] }]);
+        await probe([{ allocate: [slowNode.id] }]);
       } catch (e) {
         err = e;
       } finally {
@@ -926,8 +1401,8 @@ async function main(): Promise<void> {
         [{ config: many }],
         [{ config: { enemyIsBoss: 'Pinnacle' } }, { config: { enemyIsBoss: 'Uber' } }, { config: { enemyIsBoss: 'None' } }],
         [{ config: { ...many, enemyIsBoss: 'Uber' } }, { allocate: [changing[0].node.id] }],
-        [{ allocate: [changing[0].node.id, changing[1].node.id], config: many }],
-        [{ allocate: [changing[0].node.id, changing[1].node.id], config: { enemyIsBoss: 'None' } }],
+        [{ allocate: [changing[0].node.id, changing[1].node.id], config: many, ...SLOW_ITEMS }],
+        [{ allocate: [changing[0].node.id, changing[1].node.id], config: { enemyIsBoss: 'None' }, ...SLOW_ITEMS }],
       ];
       let xmlPrev = xml0;
       for (let round = 0; round < 10; round++) {
@@ -976,8 +1451,8 @@ async function main(): Promise<void> {
       const fp0 = await fingerprintNow();
       const depth = undoDepth();
       const res = await probe([
-        { allocate: [changing[0].node.id, changing[1].node.id], config: { enemyIsBoss: 'Uber', buffOnslaught: true } },
-        { allocate: [changing[0].node.id, changing[1].node.id] },
+        { allocate: [changing[0].node.id, changing[1].node.id], config: { enemyIsBoss: 'Uber', buffOnslaught: true }, ...SLOW_ITEMS },
+        { allocate: [changing[0].node.id, changing[1].node.id], ...SLOW_ITEMS },
         { config: { enemyIsBoss: 'Uber' } },
       ]);
       assert(res.results.every((r) => !r.error), `a variant failed: ${res.results.find((r) => r.error)?.error}`);
@@ -1003,7 +1478,7 @@ async function main(): Promise<void> {
       const res = await probe([
         { config: boss },
         { config: { presetBossSkills: 'Shaper Slam' } },
-        { allocate: [changing[0].node.id, changing[1].node.id], config: boss },
+        { allocate: [changing[0].node.id, changing[1].node.id], config: boss, ...SLOW_ITEMS },
       ]);
       assert(res.results.every((r) => !r.error), `a variant failed: ${res.results.find((r) => r.error)?.error}`);
       assert(res.results[2].fallback, 'the node variant did not fall back');
@@ -1108,13 +1583,17 @@ async function main(): Promise<void> {
       log('   refusals are per variant; export byte-identical, undo depth unchanged');
     }
 
+    await treeCopyTests(paths, fixtureXml);
+    await lateFallbackTests(paths, fixtureXml);
+
     log('ALL TESTS PASSED');
   } finally {
     await bridge.dispose();
   }
 }
 
-main().then(() => process.exit(0)).catch((err: unknown) => {
+// (test/poe2-tree-test.ts imports the helpers.)
+if (process.argv[1] === fileURLToPath(import.meta.url)) main().then(() => process.exit(0)).catch((err: unknown) => {
   log(`FAILED: ${err instanceof Error ? err.stack : String(err)}`);
   process.exit(1);
 });

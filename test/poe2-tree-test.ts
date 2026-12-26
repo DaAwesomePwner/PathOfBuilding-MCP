@@ -16,15 +16,19 @@
 //      unallocated attribute nodes never keep a stale choice.
 //   3. Probe parity, bit exact: probe / simulate_passive_change against
 //      apply_changes + recalc for normal, weapon-set, attribute and
-//      attribute-path nodes, attribute switches and the promotion fallback,
+//      attribute-path nodes, attribute switches and the promotion,
 //      plus the variant kinds evaluate_changes / apply_changes share (gems,
 //      config, an unequipped and an equipped item, a flask slot, mainSkill); the build is
 //      unchanged after every probe.
+//      3b: what runs on the probe's copy of the tree (several nodes, whole
+//      other trees, promotions, a weapon set replaced, radius jewels' sockets,
+//      seeded random variants) equals the full recalculation over PoB's whole
+//      main output; a refusal half-way leaves the next variant exact.
 //   4. Free ascendancy nodes (isFreeAllocate) cost no point; new_build /
 //      set_ascendancy with PoE2 classes, set_character_level, set_config, undo.
 //   5. Tree searches: find_best_next_nodes (weapon set, best of the three
 //      attributes), find_worst_allocated_nodes with weapon-set nodes,
-//      plan_passive_points in a weapon set reproduced by allocate_nodes,
+//      plan_passive_points (deterministic) in a weapon set reproduced by allocate_nodes,
 //      plan_respec; the build is unchanged.
 //   6. PoE1-only arguments are refused on PoE2 (masteries, includeMasteries,
 //      bloodlines).
@@ -41,6 +45,10 @@ import { LuaBridge, type Stats } from '../src/lua-bridge.js';
 import {
   STATS, assert, log, assertSameStats, specState, fingerprint, state, assertSameState, weaponSets, overrides, expectUserError, undoAndReplay, assertParity,
 } from './_poe2-tree-state.js';
+import type { ProbeVariant } from '../src/probe.js';
+import { MAX_PLAN_FALLBACKS } from '../src/tree-plan.js';
+import { MAX_SEARCH_COPIES, MAX_SEARCH_FALLBACKS } from '../src/tree-search.js';
+import { assertComparisonsApart, assertFullRecalcStats, assertNewStatParity, assertWholeOutputParity, randomTreeChange, seededPick, treeCandidates, untouchedState, wholeOutputBridge, withLateFallbacks } from './probe-test.js';
 import { setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
@@ -234,8 +242,8 @@ async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
   await assertParity(session, bridge, base, 'switch', { attributes: [{ node: 6772, attribute: 'str' }, { node: 24825, attribute: 'int' }] });
   await assertParity(session, bridge, base, 'switch + allocate', { allocate: [NOTABLE], attributes: [{ node: 16460, attribute: 'dex' }] });
   await assertParity(session, bridge, base, 'deallocate weapon-set notable', { deallocate: [SET1[0]] });
-  await assertParity(session, bridge, base, 'main-tree path through weapon set 2', { allocate: [NEXT_TO_SET2] }, true);
-  await assertParity(session, bridge, base, 'two nodes, weapon set 1', { allocate: [NEXT_TO_SET1, ATTRIBUTE_NODE], weaponSet: 1, attribute: 'dex' }, true);
+  await assertParity(session, bridge, base, 'main-tree path through weapon set 2', { allocate: [NEXT_TO_SET2] });
+  await assertParity(session, bridge, base, 'two nodes, weapon set 1', { allocate: [NEXT_TO_SET1, ATTRIBUTE_NODE], weaponSet: 1, attribute: 'dex' });
   // The other variant kinds evaluate_changes / apply_changes take.
   await assertParity(session, bridge, base, 'config', { config: { enemyIsBoss: 'Pinnacle' } });
   await assertParity(session, bridge, base, 'gem level', { gems: [{ op: 'set', group: 2, index: 1, level: 15 }] });
@@ -269,6 +277,157 @@ async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
   const multi = await session.simulatePassiveChange([NEXT_TO_SET1, NOTABLE], [], { weaponSet: 1 });
   assert(multi.valid, 'two weapon-set nodes simulated');
   assertSameState('after simulate_passive_change', await state(session, bridge), base);
+  log('  ok');
+}
+
+/**
+ * Several nodes, whole other trees and changes that move or drop other nodes
+ * run on the probe's copy of the tree (lua/tree-copy.lua): over the whole main
+ * output they equal the variant applied for real + full recalc.
+ */
+export async function test3bTreeCopy(): Promise<void> {
+  log('Test 3b: variants on the copy of the tree, over the whole main output');
+  const bridge = await wholeOutputBridge(env.paths, 'poe2');
+  try {
+    const session = await primedSession(bridge);
+    // A minion skill in place of a group's gems: the output gets a Minion table.
+    const pair = [NOTABLE, ATTRIBUTE_NODE];
+    await assertNewStatParity(session, 'a minion appears',
+      { allocate: pair, gems: [{ op: 'clear', group: 2 }, { op: 'add', group: 2, name: 'Raging Spirits' }], mainSkill: { group: 2 } }, 'Minion:Life');
+    const left = await assertFullRecalcStats(session, { allocate: pair }, () => session.allocateNodes(pair));
+    log(`  a stat only the variant has is compared; ${left} stats only a full recalculation gives take one`);
+    // Two Time-Lost jewels (radius jewels) in tree sockets.
+    const jewel = ['Rarity: RARE', 'Test Lost', 'Time-Lost Ruby', 'Radius: Large', 'Implicits: 0', '40% increased Effect of Small Passive Skills in Radius',
+      'Notable Passive Skills in Radius also grant 7% increased Evasion Rating', 'Small Passive Skills in Radius also grant 3% increased maximum Life'].join('\n');
+    const sockets: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      const free = (await treeCandidates(bridge, 'allocate', 20)).filter((n) => n.type === 'Socket' && n.fallback === undefined).sort((a, b) => a.points - b.points || a.id - b.id);
+      await session.allocateNodes([free[0].id]);
+      await session.swapItemWithDiff(`Jewel ${free[0].id}`, jewel);
+      sockets.push(free[0].id);
+    }
+    await session.loadBuild(await session.exportXML());
+
+    const usable = (await treeCandidates(bridge, 'allocate', 12)).filter((n) => n.fallback === undefined && n.type !== 'Socket' && n.type !== 'Keystone');
+    const near = usable.filter((n) => n.points <= 3).map((n) => n.id);
+    const far = usable.map((n) => n.id);
+    const own = (await bridge.send<{ nodes: Array<{ id: number; type: string }> }>({ cmd: 'getAllocatedNodesDetailed' })).nodes.filter((n) => !/ClassStart/.test(n.type)).map((n) => n.id);
+    const pick = seededPick(2027);
+    const options: ProbeVariant[] = [{}, { weaponSet: 1 }, { attribute: 'int' }, { weaponSet: 2, attribute: 'dex' }];
+    const parts: ProbeVariant[] = [
+      { items: [{ slot: 'Ring 1', unequip: true }] },
+      { config: { enemyIsBoss: 'Pinnacle' } },
+      { gems: [{ op: 'set', group: 2, index: 1, level: 12 }] },
+      { flasks: [{ slot: 'Flask 1', active: false }, { slot: 'Charm 1', active: false }] },
+      { mainSkill: { group: 3 } },
+    ];
+    const kinds = ['two', 'swap', 'remove', 'whole'] as const;
+    const random = Array.from({ length: 18 }, (_, i): ProbeVariant => {
+      const kind = kinds[i % kinds.length];
+      const change = randomTreeChange(kind, pick, near, far, own);
+      return { ...change, ...(change.allocate ? options[(i >> 2) % options.length] : {}), ...(i < 8 ? {} : parts[i % parts.length]) };
+    });
+
+    // The kinds one by one, with what they do to nodes allocated before.
+    const named: Array<[string, ProbeVariant, RegExp?]> = [
+      ['a main-tree path through weapon set 2', { allocate: [NEXT_TO_SET2] }],
+      ['the same with another node', { allocate: [NEXT_TO_SET2, NOTABLE] }],
+      ['a weapon set replaced', { deallocate: SET1, allocate: [NEXT_TO_SET2], weaponSet: 1 }],
+      ['a node weapon-set nodes hang on', { deallocate: [16460] }],
+      ['a radius jewel\'s socket removed', { deallocate: [sockets[0]] }],
+      ['both radius jewels\' sockets removed', { deallocate: sockets }],
+      ['two nodes and an attribute switch', { allocate: [NOTABLE, ATTRIBUTE_NODE], attributes: [{ node: 24825, attribute: 'int' }, { node: ATTRIBUTE_NODE, attribute: 'dex' }] }],
+      ['an item in a tree socket', { allocate: [NOTABLE, ATTRIBUTE_NODE], items: [{ slot: `Jewel ${sockets[0]}`, unequip: true }] }, /passive tree jewel socket|jewel socket/],
+    ];
+    await session.probe({ variants: named.slice(0, 7).map(([, v]) => v) });
+    const clean = await untouchedState(session, bridge);
+    await session.probe({ variants: named.slice(0, 7).map(([, v]) => v) });
+    assert((await untouchedState(session, bridge)) === clean, 'variants on the copy changed the export, fingerprint, undo stack or journal');
+    for (const [label, variant, slow] of named) {
+      const r = await assertWholeOutputParity(session, label, variant);
+      assert(r.error === undefined, `${label}: ${r.error}`);
+      assert(slow ? r.fallback && slow.test(r.fallbackReason ?? '') : !r.fallback, `${label}: fallback ${r.fallback} (${r.fallbackReason})`);
+    }
+
+    // A refusal half-way (its attribute node is not allocated by the change) leaves the next variant exact.
+    const two: ProbeVariant = { allocate: [NOTABLE, ATTRIBUTE_NODE] };
+    const off: ProbeVariant = { ...two, attributes: [{ node: PATH_ATTRIBUTE, attribute: 'dex' }] };
+    const alone = (await session.probe({ stats: ['@all'], variants: [two] })).results[0];
+    const mixed = (await session.probe({ stats: ['@all'], variants: [off, two] })).results;
+    assert(mixed[0].userError === true && /is not allocated by this change/.test(mixed[0].error ?? ''), `refused half-way: ${JSON.stringify(mixed[0]).slice(0, 300)}`);
+    assert(!mixed[1].fallback, `after the refusal: ${mixed[1].fallbackReason}`);
+    assertSameStats('after a variant refused half-way', mixed[1].stats, alone.stats);
+
+    let onCopy = 0;
+    for (const [i, v] of random.entries()) {
+      if (!(await assertWholeOutputParity(session, `random ${i}`, v)).fallback) onCopy++;
+    }
+    assert(onCopy >= 10, `only ${onCopy} of ${random.length} random variants ran on the copy`);
+    log(`  ${random.length} random variants equal the full recalculation (${onCopy} on the copy)`);
+
+    // A comparison with a build on another tree version between them (compare_builds uses this engine).
+    const release = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8');
+    await assertComparisonsApart(session, bridge, release, [named[1][1], named[2][1], named[5][1]]);
+    log('  comparisons between variants on the copy change neither');
+  } finally {
+    await bridge.shutdown();
+  }
+  log('  ok');
+}
+
+// Main-tree paths through weapon-set nodes take them over, on the copy of the
+// tree. With a tree surrounded by them nearly every candidate does: the search
+// runs MAX_SEARCH_COPIES of those what-ifs, fewest points first, and names the rest.
+async function test3cSearchCap(bridge: LuaBridge): Promise<void> {
+  log('Test 3c: find_best_next_nodes caps the what-ifs on the copy of the tree');
+  const session = await primedSession(bridge);
+  const pick = seededPick(77);
+  const around = (await bridge.send<{ nodes: Array<{ id: number; type: string; points: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 4, weaponSet: 1 }))
+    .nodes.filter((n) => n.points >= 2 && n.type !== 'Socket').map((n) => n.id);
+  for (let i = 0; i < 14; i++) {
+    const id = pick(around);
+    if (weaponSets(await specState(bridge))[id] === undefined) await session.allocateNodes([id], [], { weaponSet: 1 });
+  }
+  const before = await state(session, bridge);
+  type Listed = { id: number; type: string; points: number; treeSteps?: number; isAttribute?: boolean };
+  const listed = (await bridge.send<{ nodes: Listed[] }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 10 })).nodes.filter((n) => n.type !== 'Socket');
+  const tries = (nodes: Listed[]): number => nodes.reduce((n, c) => n + (c.isAttribute ? 3 : 1), 0);
+  const copies = listed.filter((n) => n.treeSteps !== undefined);
+  assert(tries(copies) > 2 * MAX_SEARCH_COPIES, `only ${tries(copies)} what-ifs on the copy: the cap is not exercised`);
+
+  const started = Date.now();
+  const res = await session.findBestNextNodes(5000, 'CombinedDPS', false, 10);
+  const ms = Date.now() - started;
+  const skipped = new Set(res.skipped.map((n) => n.nodeId));
+  const kept = copies.filter((n) => !skipped.has(n.id));
+  assert(res.evaluated + res.skipped.length === listed.length, `evaluated ${res.evaluated} + skipped ${res.skipped.length} of ${listed.length}`);
+  assert(res.rankings.length === res.evaluated && res.rankings.every((r) => !skipped.has(r.nodeId)), 'every evaluated node is ranked');
+  assert(res.skipped.every((s) => copies.some((n) => n.id === s.nodeId) && s.reason.includes(`at most ${MAX_SEARCH_COPIES} such what-ifs`)),
+    `only capped nodes are skipped, with the reason: ${JSON.stringify(res.skipped[0])}`);
+  assert(tries(kept) <= MAX_SEARCH_COPIES && tries(kept) > MAX_SEARCH_COPIES - 3, `${tries(kept)} what-ifs on the copy were run`);
+  assert(Math.max(...kept.map((n) => n.points)) <= Math.min(...res.skipped.map((s) => s.points)), 'the nodes with the fewest points come first');
+  assertSameState('after the capped search', await state(session, bridge), before);
+  log(`  ${listed.length} candidates, ${copies.length} on the copy: ${res.evaluated} evaluated, ${res.skipped.length} skipped, ${ms} ms`);
+
+  // A stat the calculator does not give: the same candidates need a full
+  // recalculation each, which the search and the plan budget as such.
+  const stat = 'WeaponSetPassivePoints';
+  const own = listed.length - copies.length;
+  let slow!: typeof res;
+  const ran = await withLateFallbacks(bridge, () => false, async () => { slow = await session.findBestNextNodes(5000, stat, false, 10); });
+  assert(ran > 0 && ran <= MAX_SEARCH_FALLBACKS, `find_best ${stat}: ${ran} full recalculations, at most ${MAX_SEARCH_FALLBACKS}`);
+  assert(slow.evaluated === slow.rankings.length && slow.evaluated + slow.skipped.length === listed.length && slow.evaluated <= own + MAX_SEARCH_FALLBACKS,
+    `find_best ${stat}: evaluated ${slow.evaluated}, ranked ${slow.rankings.length}, skipped ${slow.skipped.length} of ${listed.length}`);
+  assert(slow.skipped.every((s) => s.reason.includes(`does not give ${stat} as a full recalculation does`)), `find_best ${stat}: reason ${slow.skipped[0]?.reason}`);
+  // (The constraint always holds; it makes the plan read the stat at every step.)
+  let plan!: Awaited<ReturnType<BuildSession['planPassivePoints']>>;
+  const planned = await withLateFallbacks(bridge, () => false, async () => {
+    plan = await session.planPassivePoints({ points: 6, maxPathCost: 2, constraints: [{ stat, min: 0 }] });
+  });
+  assert(planned === MAX_PLAN_FALLBACKS, `plan with ${stat}: ${planned} full recalculations, at most ${MAX_PLAN_FALLBACKS}`);
+  assert((plan.skippedSlow ?? 0) > 0 && plan.truncated?.some((t) => t.includes(`does not give ${stat}`)), `plan with ${stat}: skipped ${plan.skippedSlow}, ${plan.truncated}`);
+  assertSameState('after the searches with a stat of a full recalculation', await state(session, bridge), before);
+  log(`  ${stat}: find_best ${ran} full recalculations, ${slow.skipped.length} skipped; plan ${planned}`);
   log('  ok');
 }
 
@@ -336,6 +495,11 @@ async function test5Searches(bridge: LuaBridge): Promise<void> {
   const plan = await session.planPassivePoints({ points: 3, optimizeFor: 'Evasion', weaponSet: 1 });
   assert(plan.steps.length > 0 && plan.allocateNodes.weaponSet === 1, `plan: ${JSON.stringify(plan.allocateNodes)}`);
   assertSameState('after plan_passive_points', await state(session, bridge), base);
+  // A main-tree plan, whose candidates also run on the copy of the tree (paths through weapon-set nodes), twice.
+  const main = await session.planPassivePoints({ points: 3, optimizeFor: 'Evasion' });
+  const again = await session.planPassivePoints({ points: 3, optimizeFor: 'Evasion' });
+  assert(main.steps.length > 0 && JSON.stringify(main.allocateNodes) === JSON.stringify(again.allocateNodes) && main.gain === again.gain,
+    `the plan is not deterministic: ${JSON.stringify(main.allocateNodes)} vs ${JSON.stringify(again.allocateNodes)}`);
   const { nodes, weaponSet, attribute, attributes } = plan.allocateNodes as { nodes: number[]; weaponSet?: 1 | 2 | 3; attribute?: 'str'; attributes?: Array<{ node: number; attribute: 'str' }> };
   const applied = await session.allocateNodes(nodes, [], { weaponSet, attribute, attributes });
   assert(applied.added.every((n) => n.weaponSet === 1), `the plan's nodes are in weapon set 1: ${JSON.stringify(applied.added)}`);
@@ -524,7 +688,7 @@ function testAttributeCopy(): void {
 async function main(): Promise<void> {
   testAttributeCopy();
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
+  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test3cSearchCap, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {
@@ -533,6 +697,7 @@ async function main(): Promise<void> {
       await bridge.shutdown();
     }
   }
+  await test3bTreeCopy();
   await test7Mcp();
   log('All PoE2 tree tests passed');
 }

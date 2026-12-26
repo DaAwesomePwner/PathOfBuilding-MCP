@@ -18,6 +18,13 @@
 // the engine in chunks (PROBE_CHUNK) so no single bridge command nears its
 // timeout. Nothing is pushed to the undo stack or the crash-recovery journal:
 // the build never changes.
+// Several node changes in one variant, whole other trees and changes that move
+// or drop nodes allocated before go through the calculator too, on a copy of
+// the passive tree (lua/tree-copy.lua). PoB rebuilds the copy's paths after
+// every node change, so such a variant takes longer than the others
+// (~50-300 ms): the classify pass reports its `treeSteps`, and commands are
+// sized by the expected time (PROBE_CHUNK_MS). They do not count as full
+// recalculations.
 // Masteries: one mastery change (allocating a mastery with an effect, or a
 // new effect on an allocated one) goes through the calculator with a copy of
 // the mastery node carrying that effect in place of the node; a main skill
@@ -153,6 +160,14 @@ export interface ProbeRequest {
   stats?: string[];
   /** Passed to PoB's calculator; false skips the Full DPS roll-up (FullDPS / FullDotDPS are then null). */
   useFullDPS?: boolean;
+  /** Also report `orphans` per variant (simulate_passive_change). */
+  connectivity?: boolean;
+  /**
+   * The most full recalculations this call may run (at most
+   * MAX_FALLBACK_VARIANTS): a search's own budget. Variants past it come back
+   * with `notMeasured`, those the classify pass found first in line.
+   */
+  maxFallbacks?: number;
   variants: ProbeVariant[];
 }
 
@@ -168,9 +183,13 @@ export interface ProbeVariantResult {
   levelChanged?: Array<{ change: number; from: number; to: number }>;
   /** "<slot>: <line>" for every mod line of the variant's items PoB does not count (misspelled, unsupported, unknown anoint). */
   ignoredMods?: string[];
+  /** With `connectivity`: allocated nodes that reach no class start once the variant is applied. */
+  orphans?: number;
   /** The variant needed a full recalculation (applied, recalculated and restored); why. */
   fallback?: boolean;
   fallbackReason?: string;
+  /** Not run (`error` says so too): the reason it needs a full recalculation, with the call's limit of those used up. */
+  notMeasured?: string;
   error?: string;
   /** The variant's input was refused (bad node, item, gem or config); the other variants still ran. */
   userError?: boolean;
@@ -191,6 +210,20 @@ export const MAX_FALLBACK_VARIANTS = 50;
  * build 50x heavier, so a large request never times out (and strikes) the engine.
  */
 export const PROBE_CHUNK = 50;
+/**
+ * Expected calculation time per bridge command, in ms on a heavy build: a
+ * command stays far below the bridge timeout even on one ten times heavier.
+ * A variant on the copy of the tree takes about COPY_MS plus COPY_STEP_MS per
+ * listed node (`treeSteps`).
+ */
+export const PROBE_CHUNK_MS = 4_000;
+const FAST_MS = PROBE_CHUNK_MS / PROBE_CHUNK;
+const COPY_MS = 60;
+const COPY_STEP_MS = 15;
+/** A variant's expected time in a bridge command, from the classify pass (or the candidate list). */
+export function probeCost(treeSteps: number | undefined): number {
+  return Math.max(FAST_MS, treeSteps === undefined ? 0 : COPY_MS + COPY_STEP_MS * treeSteps);
+}
 /**
  * Item text per bridge command, in characters, unless one variant alone has
  * more: PoB can take seconds to parse 100,000 characters of long mod lines.
@@ -216,6 +249,8 @@ interface BridgeProbeResult extends Partial<ProbeVariantResult> {
   reason?: string;
   /** A single node change touching no skill: a passive-tree snapshot/restore is enough around it. */
   treeOnly?: boolean;
+  /** The variant runs on the copy of the tree, whose paths PoB rebuilds at most this many times. */
+  treeSteps?: number;
 }
 
 interface PendingFallback {
@@ -290,8 +325,8 @@ export async function checkVariant(deps: Pick<ProbeDeps, 'validateConfig'>, vari
 function checkFallbackCap(count: number): void {
   if (count > MAX_FALLBACK_VARIANTS) {
     throw new UserError(
-      `${count} variants need a full recalculation each (several node or mastery changes in one variant, jewel ` +
-        `sockets, skill-granting nodes or items); at most ${MAX_FALLBACK_VARIANTS} are allowed per call`,
+      `${count} variants need a full recalculation each (a mastery with other node changes, items in tree jewel ` +
+        `sockets, cluster jewel sockets, skill-granting nodes or items); at most ${MAX_FALLBACK_VARIANTS} are allowed per call`,
     );
   }
 }
@@ -309,19 +344,27 @@ function failed(error: unknown): ProbeVariantResult {
   return { stats: {}, error: errorText(error), userError: error instanceof UserError };
 }
 
-/** `indices` of `variants` in bridge commands of at most PROBE_CHUNK variants and about PROBE_CHUNK_TEXT characters of item text. */
-export function variantChunks(indices: number[], variants: ProbeVariant[]): number[][] {
+/**
+ * `indices` of `variants` in bridge commands of at most PROBE_CHUNK variants,
+ * about PROBE_CHUNK_TEXT characters of item text and about PROBE_CHUNK_MS of
+ * expected time (`cost` per variant, probeCost; left out when nothing is calculated).
+ */
+export function variantChunks(indices: number[], variants: ProbeVariant[], cost?: (index: number) => number): number[][] {
   const out: number[][] = [];
   let text = 0;
+  let time = 0;
   for (const i of indices) {
     const length = (variants[i].items ?? []).reduce((sum, item) => sum + ('itemText' in item ? item.itemText.length : 0), 0);
+    const ms = cost?.(i) ?? 0;
     const last = out.at(-1);
-    if (last === undefined || last.length >= PROBE_CHUNK || text + length > PROBE_CHUNK_TEXT) {
+    if (last === undefined || last.length >= PROBE_CHUNK || text + length > PROBE_CHUNK_TEXT || time + ms > PROBE_CHUNK_MS) {
       out.push([i]);
       text = length;
+      time = ms;
     } else {
       last.push(i);
       text += length;
+      time += ms;
     }
   }
   return out;
@@ -378,6 +421,7 @@ async function runFallback(
         variant,
         stats: request.stats,
         useFullDPS: request.useFullDPS,
+        connectivity: request.connectivity,
       }),
       restore,
     );
@@ -410,6 +454,7 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
 
   // Classify first (validation only), so the fallback cap fails before any work.
   const fast: number[] = [];
+  const treeSteps = new Map<number, number>();
   const fallbacks: PendingFallback[] = [];
   let base: Stats | undefined;
   for (const chunk of variantChunks(toEngine, variants)) {
@@ -425,26 +470,29 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
       if (raw.error !== undefined) results[i] = { stats: {}, error: raw.error, userError: raw.userError === true };
       else if (raw.fallback) fallbacks.push({ index: i, reason: raw.reason, treeOnly: raw.treeOnly === true });
       else fast.push(i);
+      if (raw.treeSteps !== undefined) treeSteps.set(i, raw.treeSteps);
       if (Array.isArray(raw.ignoredMods) && raw.ignoredMods.length > 0) ignoredMods.set(i, raw.ignoredMods);
     });
   }
-  checkFallbackCap(fallbacks.length);
+  // (A caller with a budget of its own gets the rest back as not measured.)
+  if (request.maxFallbacks === undefined) checkFallbackCap(fallbacks.length);
   if (base === undefined) {
     // No variant reached the engine: a variant-less probe only reads the base.
     base = (await deps.send<{ ok: true; base: Stats }>({ cmd: 'probe', stats: request.stats, variants: [] })).base;
   }
 
-  for (const chunk of variantChunks(fast, variants)) {
+  for (const chunk of variantChunks(fast, variants, (i) => probeCost(treeSteps.get(i)))) {
     const res = await deps.send<{ ok: true; base: Stats; results: BridgeProbeResult[] }>({
       cmd: 'probe',
       stats: request.stats,
       useFullDPS: request.useFullDPS,
+      connectivity: request.connectivity,
       variants: chunk.map((i) => variants[i]),
     });
     chunk.forEach((i, j) => {
       const raw = res.results?.[j] ?? {};
       if (raw.fallback) {
-        // Classified as calculator-safe a moment ago; the build has not changed.
+        // Seen only once the variant was applied or calculated (jewel limits, granted passives, charm slots).
         fallbacks.push({ index: i, reason: raw.reason, treeOnly: raw.treeOnly === true });
       } else if (raw.error !== undefined) {
         results[i] = { stats: {}, error: raw.error, userError: raw.userError === true };
@@ -454,10 +502,14 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
     });
   }
 
-  // Defensive: the run pass may report a fallback the classify pass did not.
-  checkFallbackCap(fallbacks.length);
-  for (const fallback of fallbacks) {
-    results[fallback.index] = await runFallback(deps, variants[fallback.index], request, fallback);
+  // The run pass can find fallbacks the classify pass did not: those beyond the
+  // cap fail alone, the measured variants stay.
+  const limit = Math.min(MAX_FALLBACK_VARIANTS, request.maxFallbacks ?? MAX_FALLBACK_VARIANTS);
+  for (const [n, fallback] of fallbacks.entries()) {
+    const reason = fallback.reason ?? 'the calculator cannot reproduce it';
+    results[fallback.index] = n < limit
+      ? await runFallback(deps, variants[fallback.index], request, fallback)
+      : { ...failed(new UserError(`not measured: needs a full recalculation (${reason}); at most ${limit} are allowed per call`)), notMeasured: reason };
   }
 
   for (const [i, lines] of ignoredMods) {

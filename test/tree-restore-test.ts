@@ -46,6 +46,10 @@ const TATTOO_NODE = 1031;
 const IL_SOCKET = 36634;
 const IL_SUPPORTED = [53757, 29861]; // Shamanistic Fury, Explosive Runes: not connected to the tree
 const CLUSTER_SOCKET = 21984;
+// Allocating a cluster jewel expansion socket needs a full recalculation, so a
+// simulation that adds one changes the live tree and restores it.
+const SLOW_SOCKET = 7960; // Large Jewel Socket, 4 points from OccVortex's tree
+const SLOW_SOCKET_3_24 = 55190; // Large Jewel Socket, 3 points from the mastery fixture's tree
 const CLUSTER_NOTABLE = 65898; // Smoking Remains on the cluster subgraph
 const UNKNOWN_NODE = 999999; // no tree or cluster node has this id
 const MISSING_ITEM = 9999; // no item in OccVortex has this id
@@ -202,7 +206,7 @@ async function main(): Promise<void> {
     assert(m0.masteries.length === 4 && m0.masteries.some((m) => m.startsWith(`${MASTERY_NODE}:`)), `fixture masteries ${m0.masteries}`);
     assert(m0.nodeIds.includes(MASTERY_UPSTREAM_NODE), `node ${MASTERY_UPSTREAM_NODE} not allocated in the fixture`);
 
-    await session.simulatePassiveChange([], [MASTERY_UPSTREAM_NODE]);
+    await session.simulatePassiveChange([SLOW_SOCKET_3_24], [MASTERY_UPSTREAM_NODE]);
     assertSameTree('after simulate_passive_change', await treeState(bridge), m0);
     log('PASS: simulate_passive_change restores the mastery selection exactly');
 
@@ -261,7 +265,7 @@ async function main(): Promise<void> {
     assertSameTree('after undo of unequipping the Intuitive Leap', await treeState(bridge), il0);
     log('PASS: undo re-sockets the Intuitive Leap and re-allocates the nodes it supported');
 
-    await session.simulatePassiveChange([], [IL_SUPPORTED[0]]);
+    await session.simulatePassiveChange([SLOW_SOCKET], [IL_SUPPORTED[0]]);
     assertSameTree('after a probe on a jewel-supported node', await treeState(bridge), il0);
     log('PASS: probe on a jewel-supported node restores exactly');
 
@@ -336,7 +340,7 @@ async function main(): Promise<void> {
     }
     assert(someNode !== undefined, 'no allocated Normal node to probe');
     injectUnknownNode = true;
-    const probeErr = await rejection(session.simulatePassiveChange([], [someNode]));
+    const probeErr = await rejection(session.simulatePassiveChange([SLOW_SOCKET], [someNode]));
     injectUnknownNode = false;
     assert(!(probeErr instanceof UserError), `inexact restore reported as a user error: ${probeErr.message}`);
     assert(/not exact/.test(probeErr.message) && probeErr.message.includes(String(UNKNOWN_NODE)), `unexpected error: ${probeErr.message}`);
@@ -409,7 +413,7 @@ async function main(): Promise<void> {
     await session.loadBuild(exported.replace('<Sockets>', `<Sockets><Socket nodeId="${SLOTLESS_SOCKET}" itemId="${MISSING_ITEM}"/>`));
     const j0 = await treeState(bridge);
     assert(j0.jewels.includes(`${SLOTLESS_SOCKET}:${MISSING_ITEM}`), `PoB dropped the dangling socket id: ${j0.jewels}`);
-    await session.simulatePassiveChange([], [someNode]);
+    await session.simulatePassiveChange([SLOW_SOCKET], [someNode]);
     assertSameTree('after a probe on a build with a dangling socket id', await treeState(bridge), j0);
     await session.pushUndo();
     await session.deallocNode(someNode);
