@@ -3,8 +3,8 @@
  *
  * Part 1 (always runs, no LuaJIT): build root inference and load_build's
  *   routing; the bridge's ready-line game check (node standing in for
- *   LuaJIT); the EngineRegistry with fake bridges and fake installs (only PoE1
- *   pre-warms, configure detects the game, config v2 per game, the
+ *   LuaJIT); the EngineRegistry with fake bridges and fake installs (only the
+ *   game used last pre-warms, PoE1 by default, configure detects the game, config v2 per game, the
  *   not-configured error naming the other game); the registrar (tags, the
  *   injected `game` argument, the active game, game-only refusals, `game` in
  *   replies) over an in-memory MCP transport.
@@ -22,14 +22,14 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BuildSession } from '../src/build-session.js';
 import { encodeBuildCode, routeLoadBuild } from '../src/build-source.js';
 import { compareBuilds } from '../src/compare-builds.js';
-import { configFilePath } from '../src/config-store.js';
+import { configFilePath, lastGameFilePath, saveLastGame } from '../src/config-store.js';
 import { EngineManager, EngineNotReadyError } from '../src/engine-manager.js';
 import { EngineRegistry } from '../src/engine-registry.js';
 import { gameOfBuildXML, rootElementName } from '../src/game.js';
@@ -150,14 +150,14 @@ class FakeBridge {
   }
 }
 
-function fakeRegistry(env: NodeJS.ProcessEnv, luajit: string | null): EngineRegistry {
+/** `logs` collects what the registry and both managers log (dropped otherwise). */
+function fakeRegistry(env: NodeJS.ProcessEnv, luajit: string | null, logs: string[] = []): EngineRegistry {
   const lj = luajit ? [{ label: luajit, resolve: () => luajit }] : [];
   const manager = {
     bridgeFactory: (p: unknown, o: { initialCrashCount: number; game: string }) => new FakeBridge(p, o) as unknown as LuaBridge,
-    log: () => undefined,
     resolveOptions: { pobCandidates: [], luajitCandidates: lj },
   };
-  return new EngineRegistry({ env, managers: { poe1: manager, poe2: manager } });
+  return new EngineRegistry({ env, log: (line) => logs.push(line), managers: { poe1: manager, poe2: manager } });
 }
 
 const POE1_XML = '<?xml version="1.0" encoding="UTF-8"?>\n<PathOfBuilding>\n<Build level="90" className="Witch"/>\n</PathOfBuilding>';
@@ -340,6 +340,158 @@ async function part1Registry(luajit: string): Promise<void> {
   log('PASS 1c');
 }
 
+async function part1LastGame(luajit: string): Promise<void> {
+  log('1c2: registry: the game used last is saved and pre-warmed; calls without game still default to PoE1');
+  const poe1 = makeFakePoB('2.69.0');
+  const poe2 = makeFakePoB('0.23.1', true);
+  const missing = path.join(os.tmpdir(), 'no-such-pob-dir');
+  /** What init() alone brings up. */
+  const started = async (env: NodeJS.ProcessEnv) => {
+    FakeBridge.instances = [];
+    const logs: string[] = [];
+    const reg = fakeRegistry(env, luajit, logs);
+    reg.init();
+    await sleep(20);
+    return { reg, logs, warm: FakeBridge.instances.filter((b) => b.running).map((b) => b.game) };
+  };
+  const cfg = tmp('cfg-last-');
+  const env = { POB_PATH: poe1, POB2_PATH: poe2, POB_MCP_CONFIG_DIR: cfg };
+  const file = lastGameFilePath(env);
+  const saved = () => JSON.parse(readFileSync(file, 'utf8'));
+
+  // Nothing saved: PoE1 only, PoE2 not even resolved, and a PoE1 session writes no file.
+  let s = await started(env);
+  assert.deepEqual(s.warm, ['poe1']);
+  s.reg.setActive('poe1');
+  assert.deepEqual(readdirSync(cfg), [], 'a PoE1-only session writes nothing');
+  assert.ok(s.logs.length > 0 && !s.logs.some((l) => /Path of Exile 2|PoE2|POB2/.test(l)), s.logs.join('\n'));
+  s.reg.setActive('poe2');
+  assert.deepEqual(saved(), { lastGame: 'poe2' });
+  assert.deepEqual(readdirSync(cfg), [path.basename(file)], 'no config file is made for it');
+  await s.reg.shutdown();
+
+  // PoE2 last: only its engine is warmed; the default game, active game and PoE1's first call are as before.
+  s = await started(env);
+  assert.deepEqual(s.warm, ['poe2']);
+  assert.ok(!s.logs.some((l) => l.includes(poe1)), 'PoE1 is not resolved at startup');
+  assert.equal(s.reg.activeGame(), null, 'lastGame does not set the active game');
+  assert.equal(s.reg.resolveGame(), 'poe1');
+  const info = await s.reg.info();
+  assert.equal(info.game, 'poe1');
+  assert.equal(info.status, 'stopped');
+  assert.equal((info.otherEngine as Record<string, unknown>).status, 'ready');
+  await s.reg.get('poe1').ensureReady();
+  assert.deepEqual(FakeBridge.instances.map((b) => b.game), ['poe2', 'poe1'], 'PoE1 boots on its first call');
+  // Configuring a game keeps lastGame; a PoE1 load switches it back.
+  await s.reg.configure(poe1, luajit);
+  assert.equal(saved().lastGame, 'poe2');
+  s.reg.setActive('poe1');
+  assert.equal(saved().lastGame, 'poe1');
+  assert.equal(JSON.parse(readFileSync(configFilePath(env), 'utf8')).games.poe1.pobPath, path.resolve(poe1));
+  await s.reg.shutdown();
+  s = await started(env);
+  assert.deepEqual(s.warm, ['poe1']);
+  assert.ok(!s.logs.some((l) => /Path of Exile 2/.test(l)), s.logs.join('\n'));
+  await s.reg.shutdown();
+
+  // PoE2 last but not found: PoE1 is warmed. Nothing found, or no LuaJIT: init() starts nothing and does not throw.
+  saveLastGame('poe2', env);
+  s = await started({ ...env, POB2_PATH: missing });
+  assert.deepEqual(s.warm, ['poe1']);
+  await s.reg.shutdown();
+  for (const gone of [{ POB_PATH: missing, POB2_PATH: missing }, { LUAJIT_PATH: missing }]) {
+    s = await started({ ...env, ...gone });
+    assert.deepEqual(s.warm, []);
+    await rejectsWith(s.reg.get('poe1').ensureReady(), EngineNotReadyError, /not configured/);
+    await rejectsWith(s.reg.get('poe2').ensureReady(), EngineNotReadyError, /not configured/);
+    await s.reg.shutdown();
+  }
+  // PoE2 found but its engine does not start: PoE1 still boots on its first call.
+  FakeBridge.failStartFor = path.resolve(poe2);
+  s = await started(env);
+  await s.reg.get('poe1').ensureReady();
+  await rejectsWith(s.reg.get('poe2').ensureReady(), EngineNotReadyError, /failed to start/);
+  FakeBridge.failStartFor = null;
+  await s.reg.shutdown();
+
+  // An invalid lastGame, or a broken file, is PoE1.
+  write(file, JSON.stringify({ lastGame: 'poe3' }));
+  s = await started(env);
+  assert.deepEqual(s.warm, ['poe1']);
+  await s.reg.shutdown();
+  write(file, '{not json');
+  s = await started(env);
+  assert.deepEqual(s.warm, ['poe1']);
+  await s.reg.shutdown();
+  // A broken config.json is never replaced by the save, which works beside it.
+  write(configFilePath(env), '{not json');
+  s = await started(env);
+  const saveErrors = () => s.logs.filter((l) => /could not save the game used last/.test(l));
+  s.reg.setActive('poe2');
+  assert.deepEqual(saved(), { lastGame: 'poe2' });
+  assert.equal(saveErrors().length, 0, s.logs.join('\n'));
+  assert.equal(readFileSync(configFilePath(env), 'utf8'), '{not json');
+  await s.reg.shutdown();
+  // A config dir that cannot be created: logged once, and nothing else changes.
+  const blocked = path.join(tmp('cfg-blocked-'), 'file');
+  writeFileSync(blocked, '');
+  const blockedEnv = { ...env, POB_MCP_CONFIG_DIR: path.join(blocked, 'cfg') };
+  s = await started(blockedEnv);
+  assert.deepEqual(s.warm, ['poe1']);
+  s.reg.setActive('poe1');
+  assert.equal(saveErrors().length, 0, 'PoE1 is the default: nothing to save');
+  s.reg.setActive('poe2');
+  s.reg.setActive('poe1');
+  s.reg.setActive('poe2');
+  assert.equal(saveErrors().length, 1, s.logs.join('\n'));
+  assert.ok(saveErrors()[0].includes(lastGameFilePath(blockedEnv)));
+  assert.equal(s.reg.activeGame(), 'poe2', 'a failed save changes nothing else');
+  assert.equal(s.reg.resolveGame(), 'poe2');
+  assert.equal(readFileSync(blocked, 'utf8'), '');
+  await s.reg.shutdown();
+  // A config dir in a Path of Building folder (either game's, through a link too): nothing is written there.
+  const link = path.join(tmp('cfg-link-'), 'pob');
+  symlinkSync(poe1, link, process.platform === 'win32' ? 'junction' : 'dir');
+  for (const dir of [path.join(poe1, 'cfg'), path.join(poe2, 'cfg'), path.join(link, 'cfg'), poe1]) {
+    const before = [readdirSync(poe1), readdirSync(poe2)];
+    s = await started({ ...env, POB_MCP_CONFIG_DIR: dir });
+    for (const game of ['poe2', 'poe1', 'poe2'] as const) s.reg.setActive(game);
+    assert.equal(s.reg.activeGame(), 'poe2');
+    assert.deepEqual([readdirSync(poe1), readdirSync(poe2)], before, dir);
+    assert.equal(saveErrors().length, 1, dir);
+    assert.match(saveErrors()[0], /Path of Building folder/);
+    await s.reg.shutdown();
+  }
+
+  // One save attempt per change of game. The file is changed behind the registry's back, so any later access shows.
+  const once = { ...env, POB_MCP_CONFIG_DIR: tmp('cfg-once-') };
+  const onceFile = lastGameFilePath(once);
+  let reg = fakeRegistry(once, luajit);
+  reg.setActive('poe2');
+  rmSync(onceFile);
+  reg.setActive('poe2');
+  assert.ok(!existsSync(onceFile), 'the same game again does not touch the saved file');
+  reg.setActive('poe1');
+  saveLastGame('poe2', once);
+  reg.setActive('poe1');
+  assert.equal(JSON.parse(readFileSync(onceFile, 'utf8')).lastGame, 'poe2', 'nor for PoE1');
+  // After a failed save too: with the folder repaired, only the next change of game saves again.
+  const repaired = path.join(tmp('cfg-repaired-'), 'cfg');
+  writeFileSync(repaired, '');
+  const later = { ...env, POB_MCP_CONFIG_DIR: repaired };
+  const failures: string[] = [];
+  reg = fakeRegistry(later, luajit, failures);
+  reg.setActive('poe2');
+  assert.equal(failures.length, 1);
+  rmSync(repaired);
+  reg.setActive('poe2');
+  assert.ok(!existsSync(repaired), 'a failed save is not tried again for the same game');
+  reg.setActive('poe1');
+  reg.setActive('poe2');
+  assert.equal(JSON.parse(readFileSync(lastGameFilePath(later), 'utf8')).lastGame, 'poe2');
+  log('PASS 1c2');
+}
+
 type ToolResult = { isError?: boolean; content?: Array<{ type: string; text?: string }> };
 const textOf = (r: unknown) => (r as ToolResult).content?.[0]?.text ?? '';
 
@@ -347,7 +499,9 @@ async function part1Registrar(luajit: string): Promise<void> {
   log('1d: registrar: tags, injected game argument, active game, game-only refusals, game in replies');
   const poe1 = makeFakePoB('2.69.0');
   const poe2 = makeFakePoB('0.23.1', true);
-  const reg = fakeRegistry({ POB_PATH: poe1, POB2_PATH: poe2, POB_MCP_CONFIG_DIR: tmp('cfg-') }, luajit);
+  const regEnv = { POB_PATH: poe1, POB2_PATH: poe2, POB_MCP_CONFIG_DIR: tmp('cfg-') };
+  const reg = fakeRegistry(regEnv, luajit);
+  const lastGame = () => JSON.parse(readFileSync(lastGameFilePath(regEnv), 'utf8')).lastGame;
   const server = new McpServer({ name: 'route-test', version: '0.0.0' });
   // Test-only tools with fixed tags, so the routing rules are checked whatever the real tools' tags are.
   const tools = createToolRegistrar(server, reg, {
@@ -526,12 +680,14 @@ async function part1Registrar(luajit: string): Promise<void> {
   r = await call('snapshot_and_compare', { game: 'poe1' });
   assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok' });
   assert.equal(reg.activeGame(), null);
+  assert.ok(!existsSync(configFilePath(regEnv)), 'nothing saved while the active game was never set');
   // Build-changing tool with explicit game: active game switches at call entry, even when the call fails.
   r = await call('undo_last_change', { game: 'poe2' });
   assert.equal((r as ToolResult).isError, true);
   assert.equal(textOf(r), 'undo_last_change refused');
   assert.equal(seen.at(-1)?.game, 'poe2');
   assert.equal(reg.activeGame(), 'poe2');
+  assert.equal(lastGame(), 'poe2', 'the active game is saved for the next start');
   // Now the PoE1-only tool refuses the active game, naming the remedy.
   r = await call('test_poe1_edit', { slot: 'Ring 1' });
   assert.match(textOf(r), /test_poe1_edit is PoE1 only; the active build is PoE2 — pass game: 'poe1' to use the PoE1 engine's build/);
@@ -545,12 +701,14 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.equal((r as ToolResult).content?.[0]?.text, '<xml/>');
   assert.deepEqual(JSON.parse((r as ToolResult).content?.[1]?.text ?? ''), { game: 'poe2' });
   assert.equal(reg.activeGame(), 'poe1', 'export_build is read-only');
+  assert.equal(lastGame(), 'poe1');
   // load_build: game from the build root, active on success; a contradicting game is refused (no switch).
   r = await call('load_build', { source: encodeBuildCode(POE2_XML) });
   assert.ok(!(r as ToolResult).isError, textOf(r));
   assert.deepEqual(JSON.parse(textOf(r)), { status: 'loaded', game: 'poe2' });
   assert.deepEqual(seen.at(-1), { tool: 'load_build', game: 'poe2', args: { source: POE2_XML } });
   assert.equal(reg.activeGame(), 'poe2');
+  assert.equal(lastGame(), 'poe2');
   r = await call('load_build', { source: POE1_XML, game: 'poe2' });
   assert.equal((r as ToolResult).isError, true);
   assert.match(textOf(r), /This is a Path of Exile 1 build/);
@@ -705,6 +863,7 @@ async function main(): Promise<void> {
   await part1RootInference();
   await part1ReadyLine();
   await part1Registry(luajit);
+  await part1LastGame(luajit);
   await part1Registrar(luajit);
   await part2();
 }

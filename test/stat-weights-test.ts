@@ -542,15 +542,33 @@ async function main(): Promise<void> {
     assert(unknown.unknownStats?.includes('NoSuchStat') && !('NoSuchStat' in unknown.weights[0].delta), 'unknown stat reported');
     const near = await bridge.send<{ nodes: Array<{ id: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 1 });
     assert(near.nodes.length >= 2, 'need two adjacent unallocated nodes');
+    // A cluster jewel expansion socket is what needs the full recalculation.
+    const slow = (await bridge.send<{ nodes: Array<{ id: number; fallback?: string }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 6 })).nodes.find((n) => n.fallback);
+    assert(slow, 'need a node whose allocation is a full recalculation');
     const mixed = await bridge.send<{ results: Array<{ error?: string; userError?: boolean }> }>({
       cmd: 'probe',
-      variants: [{ modLines: [FLAT_LIFE], allocate: [near.nodes[0].id, near.nodes[1].id] }, { modLines: [NONSENSE] }],
+      variants: [{ modLines: [FLAT_LIFE], allocate: [near.nodes[0].id, slow.id] }, { modLines: [NONSENSE] }],
     });
     assert(mixed.results[0].userError === true && /cannot be combined with a change that needs a full recalculation/.test(mixed.results[0].error ?? ''),
       `modLines + several node changes should be refused: ${JSON.stringify(mixed.results[0])}`);
     assert(mixed.results[1].userError === true && /cannot be used/.test(mixed.results[1].error ?? ''), `unparsed modLines refused: ${JSON.stringify(mixed.results[1])}`);
     assert((await state()) === before, 'input checks changed the build');
     log('PASS: bad input refused');
+
+    // Several plain nodes are evaluated on a copy of the tree, where mod lines
+    // work: the numbers are those of the nodes and the line committed.
+    const pair = near.nodes.slice(0, 2).map((n) => n.id);
+    const withLine = { modLines: [FLAT_LIFE], allocate: pair };
+    const combined = (await session.probe({ stats: STATS, variants: [withLine] })).results[0];
+    assert(combined.error === undefined && combined.fallback === undefined, `modLines + several nodes: ${JSON.stringify(combined)}`);
+    await session.allocateNodes(pair);
+    await session.setConfigWithUndo({ customMods: FLAT_LIFE });
+    const committed = (await session.probe({ stats: STATS, variants: [{}] })).base;
+    for (const key of STATS) assert(combined.stats[key] === committed[key], `modLines + several nodes, ${key}: ${combined.stats[key]} vs ${committed[key]} committed`);
+    await session.undoLastChange();
+    await session.undoLastChange();
+    assert((await state()) === before, 'the committed comparison was not undone');
+    log('PASS: mod lines with several nodes = the same change committed');
 
     log('Test 7: suggest_upgrades uses PoB trade weights');
     const source = readFileSync(path.join(testDir, '..', 'src', 'build-session.ts'), 'utf8');

@@ -28,6 +28,9 @@
 --      variant's weapon set (`weaponSet`) with its attribute choices applied
 --      (`attribute` / `attributes`, else PoB's default Strength), and
 --      switches of allocated attribute nodes are copies in place of them;
+--      a variant with several node changes, or one that also moves or drops
+--      nodes allocated before, passes a whole tree instead ({ spec = copy }):
+--      lua/tree-copy.lua applies it to a copy of the build's tree;
 --   3. every data change is undone, in reverse order.
 -- After the whole command the committed state is compared with a fingerprint
 -- taken before it (gem lists, config input, item slots and items, allocated
@@ -40,13 +43,12 @@
 -- snapshot and its exact restore (BuildSession.probe does this; `treeOnly`
 -- marks a single node change that touches no skill, for which a passive-tree
 -- snapshot and restore are enough). They are:
---   * more than one node change (allocate/deallocate together, several of
---     either, mastery changes counted as node changes): PoB recomputes
---     paths/dependencies after every single change;
---   * a mastery change on a mastery in a timeless jewel's radius;
+--   * a mastery change together with any other node change, or on a mastery
+--     in a timeless jewel's radius or behind a socket holding a jewel;
 --   * a node change touching a cluster-jewel socket or expansion node, a
---     jewel socket holding a jewel, a multiple-choice option, or a node that
---     grants a skill (the skill's socket group exists only after a full recalc);
+--     socket whose jewel is a timeless or cluster jewel or grants a skill or a
+--     passive, or a node that grants a skill (the skill's socket group exists
+--     only after a full recalc), and what else lua/tree-copy.lua lists;
 --   * an item in a passive-tree jewel socket (cluster graphs / conquered
 --     nodes are rebuilt by the spec; `itemMode` "plain", which
 --     suggest_upgrades sends, excepts jewels the tree does not react to), an
@@ -54,9 +56,9 @@
 --     one that does, or a change that may empty an off-hand or abyssal
 --     socket whose item grants one;
 --   * every variant while the party tab's "export buffs" option is on (see
---     checkVariant);
---   * PoE2: a main-tree allocation whose path runs through weapon-set nodes
---     (PoB moves them to the main tree).
+--     checkVariant).
+-- Some of it shows only once the variant is applied or calculated: the run
+-- pass can report a fallback the classify pass did not.
 -- A `probe` without variants (and the classify-only pass) reads the base
 -- from the last full recalc without building a calculator; `probe` with
 -- `candidates` lists the nodes the tree searches evaluate (listCandidates);
@@ -153,6 +155,18 @@ return function(ctx)
 		["Spec:EnergyShieldInc"] = { "EnergyShield" },
 	}
 
+	-- Other stats PoB sets only in a full recalc, or only with the breakdown
+	-- texts it makes then (warnings, texts, flask and ailment details).
+	local FULL_RECALC_STATS = { "Warning$", "^Req%a+String$", "^SplitCountString$", "DotMulti$", "^%a*FlaskCharge%a+$", "^FlaskEffect$", "^CharmEffect$",
+		"^TinctureEffect$", "^TinctureLimit$", "^HazardRearmChance$", "WeaponSetP%a*oints$", "^EnergyShieldProtectsMana$" }
+	local function fullRecalcStat(key)
+		key = key:gsub("^Minion:", "")
+		for _, pattern in ipairs(FULL_RECALC_STATS) do
+			if key:match(pattern) then return true end
+		end
+		return false
+	end
+
 	local function addMainOnlyStats(stats, keys, env)
 		if not (env and env.modDB) then return end
 		for _, key in ipairs(keys) do
@@ -181,16 +195,31 @@ return function(ctx)
 		return node.type == "Socket" and (spec.jewels[node.id] or 0) ~= 0
 	end
 
-	-- Why changing `set` (allocating it when `adding`) cannot go through the
-	-- calculator exactly, or nil.
-	local function nodeFallbackReason(spec, set, adding)
+	-- The copy of the tree variants with several node changes run on.
+	local treeCopy = dofile((debug.getinfo(1, "S").source:match("^@(.*)[/\\][^/\\]*$") or ".") .. "/tree-copy.lua")({
+		userError = userError,
+		gameCompat = ctx.gameCompat,
+		construct = ctx.construct,
+		grantsSkill = grantsSkill,
+		nodeLabel = nodeLabel,
+	})
+
+	-- Whether changing `set` (allocating it when `adding`) takes the copy of
+	-- the tree: a jewel in a socket or an option that replaces another one
+	-- changes other nodes as well.
+	local function needsCopy(spec, set, adding)
 		for node in pairs(set) do
-			if node.expansionJewel ~= nil then return "node " .. nodeLabel(node) .. " is a cluster jewel expansion socket" end
-			if holdsJewel(spec, node) then return "node " .. nodeLabel(node) .. " is a jewel socket holding a jewel" end
-			if adding and node.isMultipleChoiceOption then return "node " .. nodeLabel(node) .. " is a multiple-choice option" end
-			if grantsSkill(node) then return "node " .. nodeLabel(node) .. " grants a skill" end
+			if holdsJewel(spec, node) or adding and node.isMultipleChoiceOption then return true end
 		end
-		return nil
+		return adding and ctx.gameCompat.allocNeedsCopy(set)
+	end
+
+	-- Why the one change `set` needs a full recalculation, or nil, and whether
+	-- it takes the copy of the tree (`losesMore`: deallocSet's).
+	local function oneChange(spec, set, adding, losesMore)
+		local reason = treeCopy.slowSet(set, not adding)
+		if reason or not (losesMore or needsCopy(spec, set, adding)) then return reason, false end
+		return treeCopy.slowBuild(), true
 	end
 
 	-- Whether changing `set` can add or remove a skill: a node granting one,
@@ -303,10 +332,14 @@ return function(ctx)
 		return set
 	end
 
+	-- What deallocating `node` removes; true as well when that is more than
+	-- the nodes that depend on it (PoE2: weapon-set nodes that lose their way).
 	local function deallocSet(node)
 		local set = { [node] = true }
 		for _, dep in ipairs(node.depends or { }) do set[dep] = true end
-		return set
+		local lost = treeCopy.alsoLost(build.spec, set)
+		for other in pairs(lost or { }) do set[other] = true end
+		return set, lost ~= nil
 	end
 
 	-- As PassiveSpec:CountAllocNodes counts passive points (PoB-PoE2's free
@@ -1146,6 +1179,59 @@ return function(ctx)
 		return fp
 	end
 
+	-- The part of the committed build a recalculation's frame can itself change,
+	-- as text: the character level (right after recalculating, PoB sets an
+	-- automatic level from the allocated points) with the enemy level and config
+	-- values PoB then rebuilds from it; allocated nodes (PoE2 allocates
+	-- item-granted passives); what the item slots hold (PoE2 empties charm slots
+	-- over the limit and weapon slots that lost a keystone); the main and
+	-- Calcs-tab groups and the active skill set's groups and gems, every plain
+	-- field (granted groups come and go, and PoE2 sets granted gem levels and
+	-- weapon sets). When a recalculation left
+	-- it as it was, another one would repeat it (see loadBuildFromXML in
+	-- bridge.lua and probeCommit). Values, not identities: PoB-PoE2 makes the
+	-- Thorns group's gem anew every time. `matchesSocket` is left out (only
+	-- PoB's gem list reads it, and a load's first recalculation does not set
+	-- it), and a group without `mainActiveSkill` counts as 1, as PoB reads it.
+	function M.recalcState()
+		local lines = { }
+		local function add(...)
+			local parts = { ... }
+			for i = 1, select("#", ...) do parts[i] = tostring(parts[i]) end
+			lines[#lines + 1] = table.concat(parts, "|")
+		end
+		local function plainFields(object)
+			local out = { }
+			for k, v in pairs(object) do
+				if type(v) ~= "table" and type(v) ~= "function" and k ~= "matchesSocket" and k ~= "mainActiveSkill" then
+					out[#out + 1] = tostring(k) .. "=" .. tostring(v)
+				end
+			end
+			table.sort(out)
+			return table.concat(out, ",")
+		end
+		local skillsTab, tab = build.skillsTab, build.itemsTab
+		add("main", build.mainSocketGroup, build.calcsTab.input.skill_number, ctx.selectedWeaponSet(), build.calcsTab.mainEnv.weaponSet)
+		local config = build.configTab
+		add("level", build.characterLevel, config.enemyLevel, plainFields(config.input), plainFields(config.placeholder))
+		local nodes = { }
+		for id, node in pairs(build.spec.allocNodes) do
+			nodes[#nodes + 1] = id .. ":" .. tostring(node.allocMode) .. ":" .. tostring(node.isGrantedPassive)
+		end
+		table.sort(nodes)
+		add("nodes", table.concat(nodes, ","))
+		for _, slot in ipairs(tab.orderedSlots) do add("slot", slot.slotName, slot.selItemId, slot.active) end
+		for gi, group in ipairs(skillsTab.socketGroupList) do
+			add("group", gi, group.mainActiveSkill or 1, plainFields(group))
+			for gj, gem in ipairs(group.gemList) do
+				add("gem", gi, gj, plainFields(gem), ctx.gameCompat.gemTables(gem), gem.explodeSource)
+			end
+		end
+		local set = skillsTab.skillSets and skillsTab.skillSets[skillsTab.activeSkillSetId]
+		add("removed", set and ctx.gameCompat.removedGroupsText(set))
+		return table.concat(lines, "\n")
+	end
+
 	local function fingerprintDiff(a, b)
 		local n = math.max(#a, #b)
 		for i = 1, n do
@@ -1229,21 +1315,31 @@ return function(ctx)
 		for _, m in ipairs(masteries) do
 			if not m.noop then masteryChanges[#masteryChanges + 1] = m end
 		end
-		local nodeSet, adding, swap = nil, false, nil
+		local nodeSet, adding, swap, losesMore = nil, false, nil, false
 		-- PoE2 attribute switches of allocated nodes (no path changes: the
 		-- calculator reads a copy in place of each, with any one node change).
-		local switches, switchReason = ctx.gameCompat.attributeSwitches(build.spec, treeOpts)
+		local switches, switchReason, switchRemoves = ctx.gameCompat.attributeSwitches(build.spec, treeOpts)
 		reason = reason or switchReason
+		-- Whether the variant takes the copy of the tree.
+		local copied = switchRemoves == true
 		if #addList + #removeList + #masteryChanges > 1 then
-			reason = reason or "more than one node change (paths are recomputed after each)"
+			if #masteryChanges > 0 then
+				reason = reason or "a mastery change together with another node change"
+			else
+				copied = true
+				-- On the committed tree's paths; the copy checks what really changed.
+				for _, node in ipairs(addList) do
+					reason = reason or treeCopy.slowSet(allocSet(node, treeOpts) or { }, false)
+				end
+				for _, node in ipairs(removeList) do reason = reason or treeCopy.slowSet(deallocSet(node), true) end
+			end
 		elseif #addList == 1 then
 			nodeSet, adding = allocSet(addList[1], treeOpts), true
 			if not nodeSet then
 				userError("Node " .. nodeLabel(addList[1]) .. " cannot be allocated: no path from the allocated tree reaches it")
 			end
-			reason = reason or ctx.gameCompat.allocFallbackReason(nodeSet, treeOpts)
 		elseif #removeList == 1 then
-			nodeSet = deallocSet(removeList[1])
+			nodeSet, losesMore = deallocSet(removeList[1])
 		elseif #masteryChanges == 1 then
 			local m = masteryChanges[1]
 			local effectNode = masteryEffectNode(m.node, m.effect)
@@ -1254,7 +1350,7 @@ return function(ctx)
 				if m.node.conqueredBy then reason = reason or ("mastery " .. nodeLabel(m.node) .. " is in a timeless jewel's radius") end
 				if grantsSkill(effectNode) then reason = reason or ("mastery effect " .. m.effect .. " grants a skill") end
 				-- The effect it loses is checked as a deallocation is.
-				reason = reason or nodeFallbackReason(build.spec, { [m.node] = true }, false)
+				reason = reason or treeCopy.slowSet({ [m.node] = true }, false)
 			else
 				nodeSet, adding = allocSet(m.node), true
 				if nodeSet[m.node] then
@@ -1265,11 +1361,21 @@ return function(ctx)
 			end
 		end
 		if nodeSet and not reason then
-			reason = nodeFallbackReason(build.spec, nodeSet, adding)
+			local takesCopy
+			reason, takesCopy = oneChange(build.spec, nodeSet, adding, losesMore)
+			if takesCopy and #masteryChanges > 0 then reason = reason or "a mastery behind a socket holding a jewel" end
+			copied = copied or takesCopy
 		end
+		if copied then
+			reason = reason or treeCopy.slowBuild()
+			for _, p in ipairs(parsedItems) do
+				if p.slot.nodeId then reason = reason or (p.slot.slotName .. " is a passive tree jewel socket") end
+			end
+		end
+		if reason then copied = false end
 		-- PoE2: an attribute choice for an unallocated node must be on the
-		-- allocated path (a fallback checks it once the variant is applied).
-		if not reason then
+		-- allocated path (a fallback or the copy checks it once the variant is applied).
+		if not reason and not copied then
 			for _, id in ipairs(treeOpts and treeOpts.listed or { }) do
 				local node = build.spec.nodes[id]
 				if node and not node.alloc and not (adding and nodeSet[node]) then
@@ -1278,7 +1384,7 @@ return function(ctx)
 			end
 		end
 		-- What the calculator reads for the allocation (PoE2: copies in the weapon set, with the chosen attributes).
-		local calcAdd = adding and ctx.gameCompat.calcNodes(nodeSet, treeOpts, addList[1] or (masteryChanges[1] and masteryChanges[1].node)) or nil
+		local calcAdd = adding and not copied and ctx.gameCompat.calcNodes(nodeSet, treeOpts, addList[1] or (masteryChanges[1] and masteryChanges[1].node)) or nil
 		if mainSkill then
 			-- Socket groups granted by items or passives exist only after a
 			-- full recalculation, so a change that may add or remove one could
@@ -1288,7 +1394,7 @@ return function(ctx)
 				for n in pairs(allocSet(node)) do changed[n] = true end
 			end
 			for _, node in ipairs(removeList) do
-				for n in pairs(deallocSet(node)) do changed[n] = true end
+				for n in pairs((deallocSet(node))) do changed[n] = true end
 			end
 			for _, m in ipairs(masteryChanges) do
 				changed[m.node] = true
@@ -1301,11 +1407,13 @@ return function(ctx)
 					.. "); make that change first, then pick the main skill by its new group index")
 			end
 		end
-		-- A fallback that only changes the passive tree and no skill: the
-		-- caller may snapshot and restore just the passive tree around it.
+		-- A fallback that only changes the passive tree, no skill and no item
+		-- (PoB-PoE2 can empty a weapon slot): the caller may snapshot and
+		-- restore just the passive tree around it.
 		local touched = nodeSet or (swap and { [swap.add] = true, [swap.remove] = true })
 		local treeOnly = reason ~= nil and touched ~= nil and #parsedItems == 0 and #flasks == 0 and config == nil
 			and #gems == 0 and mainSkill == nil and not switchReason and not touchesSkills(build.spec, touched)
+			and (adding or not treeCopy.losesWeapons(touched))
 		-- With the party tab's "export buffs" option on, CalcPerform computes
 		-- the MAIN pass differently from the CALCULATOR pass (only MAIN collects
 		-- buff exports, and that branch can apply non-unique flasks to a minion
@@ -1323,7 +1431,7 @@ return function(ctx)
 			addList = addList, removeList = removeList, items = parsedItems, config = config, gems = gems,
 			nodeSet = nodeSet, adding = adding, fallbackReason = reason, treeOnly = treeOnly, modLines = modLines,
 			masteries = masteries, swap = swap, mainSkill = mainSkill, flasks = flasks,
-			treeOpts = treeOpts, switches = switches, calcAdd = calcAdd,
+			treeOpts = treeOpts, switches = switches, calcAdd = calcAdd, copied = copied,
 			rough = itemMode == "weigh" and variant.rough == true,
 		}
 	end
@@ -1409,6 +1517,53 @@ return function(ctx)
 		end
 	end
 
+	-- Why a variant on the copy of the tree needs a full recalculation for the
+	-- requested stats `keys` (one the calculator does not give as a full
+	-- recalculation does), or nil: a function that finds out on its first call,
+	-- so a command with no such variant builds no calculator for it.
+	local function copyStatReason(keys)
+		local known, reason = false, nil
+		return function()
+			if known then return reason end
+			known = true
+			local function because(key) return "Path of Building's calculator does not give " .. key .. " as a full recalculation does" end
+			for _, key in ipairs(keys) do
+				if fullRecalcStat(key) then
+					reason = because(key)
+					return reason
+				end
+			end
+			local _, calcBase = build.calcsTab:GetMiscCalculator()
+			local base, calcStats = readStats(build.calcsTab.mainOutput or { }, keys, false), readStats(calcBase or { }, keys, false)
+			for _, key in ipairs(keys) do
+				local a, b = base[key], calcStats[key]
+				if b ~= jsonNull and a ~= b and not (type(a) == "number" and type(b) == "number"
+					and (a ~= a and b ~= b or math.abs(a - b) <= 1e-9 * math.max(math.abs(a), math.abs(b)))) then
+					reason = because(key)
+					return reason
+				end
+			end
+			return nil
+		end
+	end
+
+	-- Why a checked variant needs a full recalculation, as far as is known
+	-- before it is applied, or nil; `statReason` is copyStatReason(keys).
+	local function recalcReason(checked, statReason)
+		if checked.fallbackReason or not checked.copied then return checked.fallbackReason end
+		local reason = statReason()
+		if reason and #checked.modLines > 0 then
+			userError("modLines cannot be combined with a change that needs a full recalculation (" .. reason .. ")")
+		end
+		return reason
+	end
+
+	-- For a variant that takes the copy of the tree, how many times PoB rebuilds
+	-- the tree's paths for it at most (the caller sizes its commands by it).
+	local function treeSteps(checked)
+		return checked.copied and math.max(1, #checked.addList + #checked.removeList) or nil
+	end
+
 	-- One variant through the calculator: data changes, calcFunc, undo.
 	local function runFast(checked, calcFunc, keys, useFullDPS, nullFullDPS, rollUpHere)
 		local undos = { keepGrantedLevels() }
@@ -1427,7 +1582,14 @@ return function(ctx)
 			if checked.mainSkill then undos[#undos + 1] = applyMainSkill(checked.mainSkill) end
 			local override = { }
 			local result = { levelChanged = levelChanged, emptied = emptied }
-			if checked.swap then
+			local tree = nil
+			if checked.copied then
+				tree = treeCopy.apply(checked)
+				undos[#undos + 1] = tree.undo
+				override.spec = tree.spec
+				if next(tree.added) then result.nodesAdded, result.pointsAdded = describeSet(tree.added) end
+				if next(tree.removed) then result.nodesRemoved, result.pointsRemoved = describeSet(tree.removed) end
+			elseif checked.swap then
 				override.addNodes = { [checked.swap.add] = true }
 				override.removeNodes = { [checked.swap.remove] = true }
 			elseif checked.nodeSet then
@@ -1440,7 +1602,7 @@ return function(ctx)
 					result.nodesRemoved, result.pointsRemoved = ids, points
 				end
 			end
-			if #checked.switches > 0 then
+			if #checked.switches > 0 and not tree then
 				-- PoE2 attribute switches: each copy in place of its allocated node.
 				local add, remove = { }, { }
 				for node in pairs(override.addNodes or { }) do add[node] = true end
@@ -1461,7 +1623,12 @@ return function(ctx)
 			-- `redo`: why only a full recalculation gives what the commit would.
 			local refusal, redo = ctx.gameCompat.whatIfRefusal(capturedEnv, checked)
 			if refusal then userError(refusal) end
+			redo = redo or tree and tree.check(capturedEnv)
 			if redo then return { fallback = true, reason = redo } end
+			if checked.connectivity then
+				if tree then result.orphans = treeCopy.orphans(tree.spec)
+				else result.orphans = treeCopy.orphans(build.spec, checked.adding and checked.nodeSet, not checked.adding and checked.nodeSet) end
+			end
 			if rollUpHere then addFullDPS(output, override) end
 			result.stats = readStats(output, keys, nullFullDPS)
 			addMainOnlyStats(result.stats, keys, capturedEnv)
@@ -1476,6 +1643,12 @@ return function(ctx)
 		if restoreErr then
 			error("probe could not undo a variant's changes (" .. tostring(restoreErr):gsub("^" .. USER_ERROR_PREFIX, "")
 				.. "); the build may differ from the committed one: call reset_build", 0)
+		end
+		if not ok and checked.copied then
+			-- The slow path decides about anything but a refusal.
+			treeCopy.drop()
+			if type(res) == "table" and res.needsRecalc then return { fallback = true, reason = res.needsRecalc } end
+			if not isUserErr(res) then return { fallback = true, reason = "the calculator failed on it (" .. tostring(res) .. ")" } end
 		end
 		if not ok then error(res, 0) end
 		return res
@@ -1515,17 +1688,23 @@ return function(ctx)
 		end
 		if cmd.useFullDPS ~= nil and type(cmd.useFullDPS) ~= "boolean" then userError("useFullDPS must be a boolean") end
 		local useFullDPS = cmd.useFullDPS
+		local statReason = copyStatReason(keys)
 		if cmd.classifyOnly then
 			-- Validate and classify only (nothing is computed or changed).
 			local results = { }
 			for i, variant in ipairs(variants) do
-				local ok, res = pcall(checkVariant, variant)
+				local reason = nil
+				local ok, res = pcall(function()
+					local checked = checkVariant(variant)
+					reason = recalcReason(checked, statReason)
+					return checked
+				end)
 				if not ok then
 					results[i] = variantErrorResult(res)
-				elseif res.fallbackReason then
-					results[i] = { fallback = true, reason = res.fallbackReason, treeOnly = res.treeOnly or nil }
+				elseif reason then
+					results[i] = { fallback = true, reason = reason, treeOnly = res.treeOnly or nil }
 				else
-					results[i] = { fallback = false }
+					results[i] = { fallback = false, treeSteps = treeSteps(res) }
 				end
 				if ok then results[i].ignoredMods = ignoredMods(res.items) end
 			end
@@ -1558,9 +1737,9 @@ return function(ctx)
 			for i, variant in ipairs(variants) do
 				local ok, res = pcall(function()
 					local checked = checkVariant(variant)
-					if checked.fallbackReason then
-						return { fallback = true, reason = checked.fallbackReason, treeOnly = checked.treeOnly or nil }
-					end
+					local reason = recalcReason(checked, statReason)
+					if reason then return { fallback = true, reason = reason, treeOnly = checked.treeOnly or nil } end
+					checked.connectivity = cmd.connectivity == true
 					return runFast(checked, calcFunc, keys, useFullDPS, nullFullDPS, rollUpHere)
 				end)
 				if ok then
@@ -1573,6 +1752,8 @@ return function(ctx)
 				end
 			end
 		end)
+
+		treeCopy.release()
 
 		wipeTable(cache)
 		for k, v in pairs(savedCache) do cache[k] = v end
@@ -1599,7 +1780,9 @@ return function(ctx)
 	--     starts, masteries and jewel sockets holding a jewel; `nodes` is the
 	--     node, then the nodes that depend on it (what `deallocate` removes).
 	-- `points` is what the variant's pointsAdded / pointsRemoved will be and
-	-- `fallback` the reason it needs a full recalculation, if it does.
+	-- `fallback` the reason it needs a full recalculation, if it does;
+	-- `treeSteps` is set when it takes the copy of the tree instead (`stats`:
+	-- the stats its variant will be asked for; one of them can rule the copy out).
 	-- `names` maps every listed node id to its name.
 	function M.listCandidates(cmd)
 		local spec = build.spec
@@ -1610,6 +1793,7 @@ return function(ctx)
 		-- PoE2: the weapon set the candidates go in, and the attribute their
 		-- paths' attribute nodes get (`attribute`; PoB's default otherwise).
 		local treeOpts = ctx.gameCompat.treeOptions({ weaponSet = cmd.weaponSet, attribute = cmd.attribute })
+		local statReason = copyStatReason(statKeyList(cmd.stats))
 		local out, named, names = { }, { }, { }
 		local function name(node)
 			if not named[node.id] then
@@ -1621,13 +1805,13 @@ return function(ctx)
 		for _, node in pairs(spec.nodes) do
 			local eligible = not node.ascendancyName and node.type ~= "ClassStart"
 				and node.type ~= "AscendClassStart" and node.type ~= "Mastery" and not node.isQuestReward
-			local set = nil
+			local set, losesMore = nil, false
 			if eligible and adding then
 				if not node.alloc and node.path and #node.path > 0 and not ctx.gameCompat.allocRefusal(spec, node, treeOpts) then
 					set = allocSet(node, treeOpts)
 				end
 			elseif eligible and node.alloc and not holdsJewel(spec, node) then
-				set = deallocSet(node)
+				set, losesMore = deallocSet(node)
 			end
 			local points = 0
 			if set then
@@ -1656,9 +1840,11 @@ return function(ctx)
 				for _, line in ipairs(node.sd or { }) do
 					if type(line) == "string" then sd[#sd + 1] = line end
 				end
+				local reason, takesCopy = oneChange(spec, set, adding, losesMore)
+				if takesCopy and not reason then reason = statReason() end
 				out[#out + 1] = {
 					id = node.id, name = node.dn or "", type = node.type, stats = sd, nodes = ids, points = points,
-					fallback = nodeFallbackReason(spec, set, adding) or (adding and ctx.gameCompat.allocFallbackReason(set, treeOpts)) or nil,
+					fallback = reason, treeSteps = not reason and takesCopy and 1 or nil,
 					-- PoE2: an attribute node (the searches try each attribute).
 					isAttribute = ctx.gameCompat.isAttributeNode(node) or nil,
 				}
@@ -1845,15 +2031,28 @@ return function(ctx)
 			for i, node in ipairs(list) do out[i] = node.id end
 			return out
 		end
-		if #checked.removeList > 0 then ctx.deallocNodesBatch(ids(checked.removeList)) end
-		if #checked.addList > 0 or #checked.masteries > 0 or (checked.treeOpts and #checked.treeOpts.listed > 0) then
-			ctx.allocNodesBatch(ids(checked.addList), false, checked.masteries, checked.treeOpts)
-		end
+		-- The last node batch leaves its recalculation to the final one below:
+		-- both would be of the same build. Kept: the one between deallocations
+		-- and allocations (it can change the allocated tree the paths start
+		-- from), and the one before the main skill is set from the groups it built.
+		local allocates = #checked.addList > 0 or #checked.masteries > 0 or (checked.treeOpts and #checked.treeOpts.listed > 0)
+		local defer = not checked.mainSkill
+		if #checked.removeList > 0 then ctx.deallocNodesBatch(ids(checked.removeList), false, defer and not allocates) end
+		if allocates then ctx.allocNodesBatch(ids(checked.addList), false, checked.masteries, checked.treeOpts, defer) end
 		checkSocketsApplied(checked.items)
 		if checked.mainSkill then commitMainSkill(checked.mainSkill) end
+		local deferred = defer and (allocates or #checked.removeList > 0) and M.recalcState() or nil
 		build.buildFlag = true
 		ctx.gameCompat.holdSlots(false)
 		local output = ctx.pumpAndRead()
+		if deferred and (build.buildFlag or M.recalcState() ~= deferred) then
+			-- The recalculation changed the build itself (a skill a node grants,
+			-- a passive an item grants, an emptied slot, an automatic level), so
+			-- the one above stood in for the deferred one and the final one is
+			-- still to come.
+			build.buildFlag = true
+			output = ctx.pumpAndRead()
+		end
 		local refusal = ctx.gameCompat.whatIfRefusal(build.calcsTab.mainEnv, checked, true)
 		if refusal then userError(refusal) end
 		local added, removed = { }, { }
@@ -1873,6 +2072,7 @@ return function(ctx)
 		end
 		if next(added) then result.nodesAdded, result.pointsAdded = describeSet(added) end
 		if next(removed) then result.nodesRemoved, result.pointsRemoved = describeSet(removed) end
+		if cmd.connectivity == true then result.orphans = treeCopy.orphans(build.spec) end
 		return result
 	end
 

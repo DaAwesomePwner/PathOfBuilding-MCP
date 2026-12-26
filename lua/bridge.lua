@@ -141,9 +141,6 @@ function gameCompat.finishAllocations(_spec, _opts, _before) end
 -- weapon-set and attribute changes of nodes allocated before, and the tree
 -- state a crash replay reproduces exactly).
 function gameCompat.allocReport(_result, _before, _opts) end
--- Why the calculator cannot reproduce allocating `set` under `opts` exactly
--- (PoE2: a main-tree path through weapon-set nodes), or nil.
-function gameCompat.allocFallbackReason(_set, _opts) return nil end
 -- The node set the calculator reads for allocating `set`, the path of node
 -- `target` (PoE2: copies with the weapon set and the chosen attributes
 -- applied); PoE1: `set` itself.
@@ -235,7 +232,8 @@ package.cpath = POB_PATH .. "/?.dll;"
 -- PoB 2.68+ uses compound assignments (`count += 1`) that only PoB's patched
 -- LuaJIT parses. Every PoB file is loaded through this loadfile, which tries the
 -- file as-is first and rewrites compound assignments only when that fails to
--- parse. Nothing is written to the PoB install; the rewrite happens in memory.
+-- parse. Nothing is written to the PoB install; a rewritten file is kept for the
+-- next boot only in the server's own cache folder (POB_MCP_REWRITE_CACHE).
 local pobLoadfile
 do
 	local bridgeDir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
@@ -897,7 +895,38 @@ local function stripColorCodes(text)
 	return (tostring(text):gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", ""))
 end
 
-assert(pobLoadfile(SCRIPT_PATH .. "/Launch.lua"))()
+-- Launch.lua caps LuaJIT's compiled code at 8 MB (maxmcode, in KB). A larger
+-- build overflows that on most loads, and LuaJIT then throws all of it away
+-- and compiles again. Raise the cap once Launch.lua has set it, and maxtrace
+-- (traces kept) with it, else that limit is hit first; a higher value PoB
+-- asks for itself stays. Speed only: a LuaJIT without jit.opt, or one that
+-- refuses an option (PoB's own too), runs with what it has, so each option is
+-- set on its own.
+do
+	local launchChunk = assert(pobLoadfile(SCRIPT_PATH .. "/Launch.lua"))
+	local jitLib = rawget(_G, "jit")
+	local opt = type(jitLib) == "table" and type(jitLib.opt) == "table" and jitLib.opt or { }
+	local start = opt.start
+	if type(start) ~= "function" then
+		-- Launch.lua calls it unguarded.
+		rawset(_G, "jit", setmetatable({ opt = { start = function() end } }, { __index = type(jitLib) == "table" and jitLib or nil }))
+		launchChunk()
+		rawset(_G, "jit", jitLib)
+	else
+		local limits = { maxtrace = 60000, maxmcode = 32768 }
+		opt.start = function(...)
+			if select("#", ...) == 0 then return start() end
+			for _, option in ipairs({ ... }) do
+				local name, value = tostring(option):match("^(%a+)=(%d+)$")
+				if limits[name] then limits[name] = math.max(limits[name], tonumber(value)) end
+				pcall(start, option)
+			end
+		end
+		launchChunk()
+		opt.start = start
+		for name, value in pairs(limits) do pcall(start, name .. "=" .. value) end
+	end
+end
 mainObject.continuousIntegrationMode = os.getenv("CI")
 runCallback("OnInit")
 runCallback("OnFrame")
@@ -959,18 +988,66 @@ function newBuild()
 	build = mainObject.main.modes["BUILD"]
 end
 
+-- Whether two calculation outputs are exactly equal: every scalar, at any
+-- depth (minion and Full DPS outputs included; NaN equals NaN, 0 is not -0).
+-- An output also links to engine objects (the skill behind a requirement, and
+-- through it that pass's env), which are compared the same way. Functions
+-- there are closures made anew by every pass, so any two of them count as
+-- equal. A worklist, not recursion: those links nest hundreds deep.
+function gameCompat.sameOutput(a, b)
+	if type(a) ~= "table" or type(b) ~= "table" then return false end
+	local todo, top, pairOf = { a, b }, 2, { }
+	while top > 0 do
+		local x, y = todo[top - 1], todo[top]
+		top = top - 2
+		if not rawequal(x, y) and pairOf[x] ~= y then
+			if pairOf[x] then return false end -- one table where the other output has two
+			pairOf[x] = y
+			for k, v in pairs(x) do
+				local w = rawget(y, k)
+				if type(v) ~= type(w) then return false end
+				if type(v) == "table" then
+					todo[top + 1], todo[top + 2], top = v, w, top + 2
+				elseif type(v) == "number" then
+					if v ~= w and (v == v or w == w) or v == 0 and 1 / v ~= 1 / w then return false end
+				elseif type(v) ~= "function" and v ~= w then
+					return false
+				end
+			end
+			for k in pairs(y) do
+				if rawget(x, k) == nil then return false end
+			end
+		end
+	end
+	return true
+end
+
 function loadBuildFromXML(xmlText, name)
 	scrubStaleBuildState()
 	suppressDevAutoSave()
 	mainObject.main:SetMode("BUILD", false, name or "", xmlText)
+	-- The first recalculation: this frame opens the build, and PoB's
+	-- Build:Init ends with a CalcsTab:BuildOutput.
 	runCallback("OnFrame")
 	build = mainObject.main.modes["BUILD"]
-	-- Force a full rebuild + extra frame so calc results stabilize before
-	-- the first stat query. Without this, EHP and a few derived stats can
-	-- drift by ~5-10% on the very first getStats vs subsequent queries.
+	-- Recalculate until the results are stable before the first stat query:
+	-- EHP and a few derived stats could differ by 5-10% between the first
+	-- getStats and later ones. The second recalculation is the next frame,
+	-- the third the one after it. A recalculation depends only on the build,
+	-- of which its frame can itself change only what recalcState lists. So when the
+	-- second one gave the first one's output and left that state as the first
+	-- one had, the third would repeat it and is skipped; anything else
+	-- (also PoB asking for another recalculation) runs it.
 	if build then
+		local calcs = build.calcsTab
+		local output = calcs and calcs.mainOutput
+		local state = output and mainObject.main.mode == "BUILD" and not mainObject.promptMsg and gameCompat.recalcState()
 		build.buildFlag = true
 		runCallback("OnFrame")
+		if state and not mainObject.promptMsg and not build.buildFlag and build.calcsTab == calcs and calcs.mainOutput ~= output
+			and gameCompat.recalcState() == state and gameCompat.sameOutput(output, calcs.mainOutput) then
+			return
+		end
 		build.buildFlag = true
 		runCallback("OnFrame")
 	end
@@ -3677,7 +3754,9 @@ buildEdit.COMMANDS = { applyChanges = true, createSocketGroup = true, deleteSock
 -- `treeOpts` (gameCompat.treeOptions; PoE2 only, nil otherwise): the weapon
 -- set and attribute choices, checked with the batch and applied around each
 -- PassiveSpec:AllocNode (gameCompat.allocNode / finishAllocations).
-local function allocNodesBatch(nodeIds, strict, masteries, treeOpts)
+-- `deferRecalc` (probeCommit only): leave the recalculation to the caller
+-- (build.buildFlag stays set).
+local function allocNodesBatch(nodeIds, strict, masteries, treeOpts, deferRecalc)
 	if strict then nodeBatch.record = { } end
 	masteries = masteries or { }
 	local nodes = batchNodes(nodeIds)
@@ -3780,7 +3859,7 @@ local function allocNodesBatch(nodeIds, strict, masteries, treeOpts)
 	gameCompat.allocReport(result, before, treeOpts)
 	build.buildFlag = true
 	nodeBatch.recordApplied(strict, result)
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	return result
 end
 
@@ -3788,7 +3867,8 @@ end
 -- that depended on them), by id, as nodeBatch.describe tables. Nodes are
 -- looked up by id at every step (see allocNodesBatch); one an earlier node
 -- of the batch already removed (it depended on it) is skipped.
-local function deallocNodesBatch(nodeIds, strict)
+-- `deferRecalc`: as for allocNodesBatch.
+local function deallocNodesBatch(nodeIds, strict, deferRecalc)
 	if strict then nodeBatch.record = { } end
 	local nodes = batchNodes(nodeIds)
 	if strict then nodeBatch.strictChecks(nodes, false) end
@@ -3815,7 +3895,7 @@ local function deallocNodesBatch(nodeIds, strict)
 	local result = { removed = nodeBatch.lostSince(before) }
 	build.buildFlag = true
 	nodeBatch.recordApplied(strict, result)
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	return result
 end
 
@@ -6554,6 +6634,8 @@ local DISPATCH = {
 			if root ~= gameCompat.ROOT or not xmlText:find("</" .. gameCompat.ROOT .. ">", 1, true) then
 				userError("Invalid Path of Building XML")
 			end
+			-- compareBuild: the XML is read next to the loaded build, which stays.
+			if cmd.compare then return cmd.compare(xmlText) end
 			-- Remembered config tables belong to the build being replaced (a
 			-- load PoB rejects puts that build back from XML, as new tables).
 			-- XML refused above never reaches PoB: the build, its tables and
@@ -7219,6 +7301,30 @@ local DISPATCH = {
 					lastBlocked = guardStats.lastBlocked or dkjson.null,
 					zlib = zlibInfo.available,
 				}
+			elseif op == "sharedState" then
+				-- What PoB keeps outside the open build, and the memory in use.
+				collectgarbage()
+				collectgarbage()
+				local main, cached, trees = mainObject.main, { }, { }
+				for mode, entries in pairs(GlobalCache.cachedData) do
+					local keys = { }
+					for key in pairs(entries) do keys[#keys + 1] = tostring(key) end
+					cached[mode] = keys
+				end
+				for version in pairs(main.tree) do trees[#trees + 1] = version end
+				table.sort(trees)
+				return {
+					heapMB = collectgarbage("count") / 1024,
+					trees = trees,
+					cached = cached,
+					jewelRadius = tostring(data.jewelRadius) .. " " .. tostring(data.maxJewelRadius),
+					calcs = tostring(build and build.calcsTab and build.calcsTab.calcs.buildOutput),
+					output = tostring(build and build.calcsTab and build.calcsTab.mainOutput),
+					gemCounts = tostring(rawget(_G, "GlobalGemAssignments")),
+					mode = tostring(main.mode) .. " " .. tostring(main.newMode),
+					popups = #main.popups,
+					buildFlag = build and build.buildFlag == true,
+				}
 			end
 			userError("Unknown engineSelfTest op: " .. tostring(op))
 		end,
@@ -7273,6 +7379,7 @@ do
 		GAME = GAME,
 		gameCompat = gameCompat,
 	})
+	gameCompat.recalcState = probe.recalcState
 	DISPATCH.getAvailableSupports = {
 		handler = function(cmd) return { supports = getAvailableSupports(cmd, probe) } end,
 	}
@@ -7485,6 +7592,61 @@ do
 				result.gearSockets = gameCompat.gapGearSockets(activeSet)
 			end
 			return result
+		end,
+	}
+
+	-- compare_builds' other build: the same snapshot of the build in `xml`,
+	-- which PoB's CompareEntry loads next to the loaded one
+	-- (lua/compare-entry.lua). It goes through loadXML's checks and XML fixes
+	-- (root element, new_build requests, campaign rewards), and `label`
+	-- ("source" / "against") names it in a refusal.
+	local entries = dofile(bridgeDir .. "/compare-entry.lua")({
+		GAME = GAME,
+		mainObject = mainObject,
+		gameCompat = gameCompat,
+		construct = construct,
+		userError = userError,
+		currentPopups = currentPopups,
+		detectPoBFailure = detectPoBFailure,
+		fingerprint = function() return tradeCompat.fingerprint() end,
+		fingerprintDiff = tradeCompat.fingerprintDiff,
+		-- The text of a user error, nil for any other error.
+		userErrorText = function(err)
+			local msg = tostring(err)
+			return msg:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX and msg:sub(#USER_ERROR_PREFIX + 1) or nil
+		end,
+		-- Runs `fn` with `entry` as the global `build`.
+		withBuild = function(entry, fn)
+			local live = build
+			build = entry
+			local ok, res = pcall(fn)
+			build = live
+			if not ok then error(res, 0) end
+			return res
+		end,
+		-- Test faults: compareExits / compareHangs / compareFails while the
+		-- other build is loaded, compareRestoreInexact (the check that the
+		-- loaded build is unchanged finds a difference).
+		testFault = function(name) return TEST_FAULTS[name] == true end,
+		testFaultStall = testFaultStall,
+	})
+	DISPATCH.compareBuild = {
+		handler = function(cmd)
+			local label = tostring(cmd.label)
+			local ok, res = pcall(entries.run, function()
+				local body
+				DISPATCH.loadXML.handler({ xml = cmd.xml, compare = function(xmlText)
+					body = entries.read(xmlText, label .. " build", function()
+						return DISPATCH.compareSnapshot.handler({ stats = cmd.stats })
+					end)
+					return { info = { } } -- what loadXML's wrappers add to
+				end })
+				return body
+			end)
+			if ok then return res end
+			local refusal = entries.userErrorText(res)
+			if refusal then userError("Path of Building could not load the " .. label .. " build: " .. refusal:match("^([^\n]*)"):gsub("%s+$", "")) end
+			error(res, 0)
 		end,
 	}
 end
@@ -9476,7 +9638,7 @@ do
 		local request = basics.newBuildRequest(cmd.xml)
 		if not request then return plainLoad(cmd) end
 		local blank = basics.blankBuild(request)
-		local body = plainLoad({ xml = blank.xml, name = cmd.name })
+		local body = plainLoad({ xml = blank.xml, name = cmd.name, compare = cmd.compare })
 		body.info.newBuild = blank.build
 		return body
 	end
@@ -9590,7 +9752,38 @@ gameCompat.bootFilter = false
 STDOUT:write('{"ok":true,"ready":true,"game":"' .. GAME .. '"}\n')
 STDOUT:flush()
 
+-- Compiled code refers to functions PoB makes anew for each calculation, and
+-- through them to that calculation's whole build. PoB's 8 MB of compiled code
+-- overflowed often, which dropped it all; the larger area set above does not,
+-- so on PoE2 each load or recalculation left up to 14 MB behind for good. So
+-- between commands, once the heap has grown this far, collect it, and when
+-- what is in use has grown too, drop the compiled code and collect again (LuaJIT
+-- compiles what it needs anew). Memory only: no result depends on it.
+do
+	local GARBAGE_KB, GROWN_KB = 512 * 1024, 100 * 1024
+	local settledKB
+	local function inUse()
+		collectgarbage()
+		return collectgarbage("count")
+	end
+	function gameCompat.trimMemory()
+		if collectgarbage("count") < (settledKB or 0) + GARBAGE_KB then return end
+		local used = inUse()
+		local jitLib = rawget(_G, "jit")
+		if settledKB and used > settledKB + GROWN_KB then
+			if type(jitLib) == "table" and jitLib.flush then
+				jitLib.flush()
+				used = inUse()
+			end
+			settledKB = used
+		end
+		settledKB = settledKB or used
+	end
+end
+
 while true do
+	-- After the last reply, so no reply waits for it.
+	gameCompat.trimMemory()
 	local line = io.stdin:read("*l")
 	if not line then break end
 	local cmd, pos, decodeErr = dkjson.decode(line, 1, nil)

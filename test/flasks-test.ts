@@ -181,7 +181,9 @@ async function test3FallbackParity(session: BuildSession): Promise<void> {
   const xml = await baseExport(session);
   const reachable = (await session.getReachableNodes()).filter((n) => !n.isJewelSocket && !n.isMastery).slice(0, 2).map((n) => n.id);
   assert(reachable.length === 2, 'two reachable nodes');
-  const variant = { allocate: reachable, flasks: [{ slot: 'Flask 2', active: false }] };
+  // The jewel in a tree socket is what needs the full recalculation.
+  const slow = { allocate: reachable, items: [{ slot: 'Jewel 36634', unequip: true }] };
+  const variant = { ...slow, flasks: [{ slot: 'Flask 2', active: false }] };
   const probed = await probeOne(session, variant);
   assert(probed.error === undefined && probed.fallback === true, `fallback variant: ${JSON.stringify(probed)}`);
   await sameExport('after the fallback probe', session, xml);
@@ -198,14 +200,14 @@ async function test3FallbackParity(session: BuildSession): Promise<void> {
   const tXml = await session.exportXML();
   const tOff = await probeOne(session, { flasks: [{ slot: 'Flask 5', active: false }] });
   assert(tOff.error === undefined && tOff.fallback === undefined, `tincture toggle: ${JSON.stringify(tOff)}`);
-  const tOffFallback = await probeOne(session, { allocate: reachable, flasks: [{ slot: 'Flask 5', active: false }] });
+  const tOffFallback = await probeOne(session, { ...slow, flasks: [{ slot: 'Flask 5', active: false }] });
   assert(tOffFallback.fallback === true && tOffFallback.error === undefined, `tincture fallback: ${JSON.stringify(tOffFallback)}`);
   await sameExport('after the tincture probes', session, tXml);
   const t = await session.setFlaskActive('Flask 5', false);
   assert(t.itemType === 'Tincture', `item type: ${t.itemType}`);
   sameStats('tincture off: probe vs commit', tOff.stats, await committed(session));
   await session.undoLastChange();
-  await session.applyChanges({ allocate: reachable, flasks: [{ slot: 'Flask 5', active: false }] });
+  await session.applyChanges({ ...slow, flasks: [{ slot: 'Flask 5', active: false }] });
   sameStats('tincture fallback vs apply_changes', tOffFallback.stats, await committed(session));
   await session.undoLastChange();
   await sameExport('undo tincture apply_changes', session, tXml);
@@ -372,9 +374,10 @@ async function test5bMeleeTincture(session: BuildSession): Promise<void> {
   const xml = await session.exportXML();
   const base = await committed(session);
   const reachable = (await session.getReachableNodes()).filter((n) => !n.isJewelSocket && !n.isMastery).slice(0, 2).map((n) => n.id);
+  const slow = { allocate: reachable, items: [{ slot: 'Jewel 36634', unequip: true }] }; // needs a full recalculation
   const [on, onFallback] = (await session.probe({
     stats: STATS,
-    variants: [{ flasks: [{ slot: 'Flask 1', active: true }] }, { allocate: reachable, flasks: [{ slot: 'Flask 1', active: true }] }],
+    variants: [{ flasks: [{ slot: 'Flask 1', active: true }] }, { ...slow, flasks: [{ slot: 'Flask 1', active: true }] }],
   })).results;
   assert(on.error === undefined && on.fallback === undefined && (on.stats.CombinedDPS as number) > (base.CombinedDPS as number),
     `the tincture raises DPS when active: ${JSON.stringify(on)} vs ${JSON.stringify(base.CombinedDPS)}`);
@@ -385,7 +388,7 @@ async function test5bMeleeTincture(session: BuildSession): Promise<void> {
   sameStats('tincture on: probe vs commit', on.stats, await committed(session));
   await session.undoLastChange();
   await sameExport('undo the tincture toggle', session, xml);
-  await session.applyChanges({ allocate: reachable, flasks: [{ slot: 'Flask 1', active: true }] });
+  await session.applyChanges({ ...slow, flasks: [{ slot: 'Flask 1', active: true }] });
   sameStats('tincture fallback vs apply_changes', onFallback.stats, await committed(session));
   await session.undoLastChange();
   await sameExport('undo apply_changes', session, xml);

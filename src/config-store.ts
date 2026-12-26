@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { Game, GAMES } from './game.js';
+import { Game, GAMES, isGame } from './game.js';
 import { homeDir } from './path-utils.js';
+import { insidePoBInstall } from './pob-install.js';
 
 /**
  * Small per-user JSON config holding the PoB / LuaJIT paths chosen via
@@ -60,7 +61,7 @@ function readGameEntry(obj: Record<string, unknown>): SavedGameConfig | undefine
   const out: SavedGameConfig = {};
   if (typeof obj.pobPath === 'string') out.pobPath = obj.pobPath;
   if (typeof obj.luajitPath === 'string') out.luajitPath = obj.luajitPath;
-  if (typeof obj.pobVersion === 'string') out.pobVersion = obj.pobVersion;
+  if (typeof obj.pobVersion === 'string' || obj.pobVersion === null) out.pobVersion = obj.pobVersion;
   if (typeof obj.savedAt === 'string') out.savedAt = obj.savedAt;
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -122,4 +123,41 @@ export function saveConfig(config: SavedConfig, env: NodeJS.ProcessEnv = process
 export function saveGameConfig(game: Game, entry: SavedGameConfig, env: NodeJS.ProcessEnv = process.env): string {
   const current = loadConfig(env);
   return saveConfig({ version: 2, games: { ...current.games, [game]: entry } }, env);
+}
+
+/**
+ * `{ lastGame }`: the game used last, in a file of its own. The server saves it
+ * by itself, and several servers may run: a save must never put back older
+ * paths over ones another server's configure_pob_path has just written.
+ */
+export function lastGameFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(configDir(env), 'last-game.json');
+}
+
+/** The game used last, PoE1 when none is saved or the file is unreadable. It only decides which engine a server start warms up. */
+export function loadLastGame(env: NodeJS.ProcessEnv = process.env): Game {
+  try {
+    const parsed = JSON.parse(readFileSync(lastGameFilePath(env), 'utf8')) as unknown;
+    return isObject(parsed) && isGame(parsed.lastGame) ? parsed.lastGame : 'poe1';
+  } catch {
+    return 'poe1';
+  }
+}
+
+/**
+ * Save the game used last (temp file + rename). Writes nothing when that game
+ * is already the saved one (none saved = PoE1). Throws when it cannot be
+ * saved, and when the config dir lies in a Path of Building folder: nobody
+ * asked for this save, and the server never writes there by itself.
+ */
+export function saveLastGame(game: Game, env: NodeJS.ProcessEnv = process.env): void {
+  if (loadLastGame(env) === game) return;
+  const file = lastGameFilePath(env);
+  if (insidePoBInstall(path.dirname(file))) throw new Error('the folder lies in a Path of Building folder, where nothing is written');
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  // A leftover, or a link that could lead into such a folder, goes first; 'wx' never writes through one.
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, `${JSON.stringify({ lastGame: game })}\n`, { encoding: 'utf8', flag: 'wx' });
+  renameSync(tmp, file);
 }

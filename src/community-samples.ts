@@ -2,8 +2,8 @@
  * Community build samples: `add_sample_builds`, `list_samples` and
  * `remove_sample_builds` on the sample store (src/sample-store.ts), plus
  * `freshSampleSnapshots` for the gap report. Sample builds are read in one
- * temporary engine per call (readInTemporaryEngine, as compare_builds does),
- * so the loaded build, its undo stack and its crash journal are never touched.
+ * temporary engine per call (readSampleBuilds), so the loaded build, its undo
+ * stack and its crash journal are never touched.
  * Builds come only from what the caller supplies; nothing contacts poe.ninja
  * (validateBuildSource refuses its links).
  *
@@ -19,13 +19,11 @@ import {
   compareStatKeys,
   normalizeSnapshot,
   type RawSnapshot,
-  readInTemporaryEngine,
   resolvedSource,
-  type TemporaryRead,
-  TemporaryEngineError,
 } from './compare-builds.js';
 import type { EngineManager, TemporaryEngineOptions } from './engine-manager.js';
 import { type Game, GAME_INFO, gameOfBuildXML, GAMES, isGame } from './game.js';
+import type { LuaBridge } from './lua-bridge.js';
 import {
   buildIdFor,
   MAX_SAMPLE_BUILDS,
@@ -45,8 +43,6 @@ export const MAX_ADD_BUILDS = 20;
 export const MAX_REMOVE_IDS = 50;
 /** Stored as a snapshot's version when the install's manifest has none. */
 const UNKNOWN_VERSION = 'unknown';
-const PURPOSE = 'the sample builds';
-const LOAD_NAME = 'sample build';
 const TOP_N = 3;
 /**
  * Bytes a new build is assumed to add to its sample file, per character of its
@@ -133,30 +129,98 @@ function sourceOf(source: string): Pick<SampleBuild, 'source' | 'url'> {
   return { source: site, url: site === 'pobb.in' ? `https://pobb.in/${id}` : `https://pastebin.com/${id}` };
 }
 
+/** The temporary engine failed (crash, timeout, startup): the call fails, the live engine is unaffected. */
+export class TemporaryEngineError extends UserError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TemporaryEngineError';
+  }
+}
+
+function firstLine(message: string): string {
+  const line = message.split('\n')[0].trim();
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
+}
+
 /**
- * Sample builds read in one temporary engine (item text included), one entry
- * per build in order; a build PoB refuses keeps its error. A crash, timeout or
- * failed start throws a TemporaryEngineError.
+ * A temporary engine's error line without the live engine's crash wording
+ * (strike counts, "the next tool call restarts the engine"): the temporary
+ * engine's strikes are its own and it is never restarted.
+ */
+function temporaryDetail(message: string): string {
+  const line = firstLine(message);
+  if (/^The Path of Building engine stopped during this call/.test(line)) return 'its process exited';
+  return line
+    .replace(/\(the engine was stopped; strike \d+ of \d+\)/g, '(its process was killed)')
+    .replace(/\s*\(strike \d+ of \d+\)/g, '')
+    .replace(/[;,]?\s*strike \d+ of \d+/g, '')
+    .replace(/\.?\s*Stderr:\s*$/, '');
+}
+
+const UNAFFECTED =
+  'It was discarded and is not restarted; this is not a crash of the main engine and does not count towards its crash limit; the loaded build and the main engine are unaffected.';
+
+/**
+ * What went wrong in the temporary engine, as an error of this call. A
+ * UserError (not a TemporaryEngineError) means Path of Building refused that
+ * one build and the temporary engine is still fine.
+ */
+function temporaryFailure(e: unknown, bridge: LuaBridge, step: string, label: string): UserError {
+  const message = e instanceof Error ? e.message : String(e);
+  if (!bridge.isRunning()) {
+    return new TemporaryEngineError(
+      `The temporary Path of Building engine started for the sample builds stopped while ${step} the ${label} build (${temporaryDetail(message)}). ` +
+        `${UNAFFECTED} Retry the call, or check that the build opens in Path of Building.`,
+    );
+  }
+  if (step === 'loading') {
+    const reason = firstLine(message).replace(/\s*\((the engine now has no build loaded|the previously loaded build is still active)[^)]*\)\s*$/, '');
+    return new UserError(`Path of Building could not load the ${label} build: ${reason}`);
+  }
+  if (e instanceof UserError) return new UserError(`The ${label} build: ${message}`);
+  return new TemporaryEngineError(
+    `Reading the ${label} build in the temporary Path of Building engine started for the sample builds failed: ${temporaryDetail(message)}. ` +
+      'The loaded build and the main engine are unaffected.',
+  );
+}
+
+type SampleRead = { snapshot: BuildSnapshot } | { error: UserError };
+
+/**
+ * Read each build (item text included) in one temporary engine in turn, one
+ * entry per build in order; a build PoB refuses (on load or read, the engine
+ * still alive) keeps its error. A crash, timeout or failed start is a
+ * TemporaryEngineError, never the live engine's crash wording.
  */
 async function readSampleBuilds(
   engine: EngineManager,
   builds: Array<{ label: string; xml: string }>,
   options: TemporaryEngineOptions,
   tool: string,
-): Promise<TemporaryRead[]> {
+): Promise<SampleRead[]> {
+  const stats = compareStatKeys(engine.game);
   try {
-    return await readInTemporaryEngine(engine, builds, compareStatKeys(engine.game), options, {
-      purpose: PURPOSE,
-      loadName: LOAD_NAME,
-      itemText: true,
-      collectRefusals: true,
-    });
+    return await engine.withTemporaryEngine(async (bridge) => {
+      const out: SampleRead[] = [];
+      for (const { label, xml } of builds) {
+        let step = 'loading';
+        try {
+          await bridge.send({ cmd: 'loadXML', xml, name: `sample build ${label}` });
+          step = 'reading';
+          out.push({ snapshot: normalizeSnapshot(await bridge.send<RawSnapshot>({ cmd: 'compareSnapshot', stats, itemText: true })) });
+        } catch (e) {
+          const failure = temporaryFailure(e, bridge, step, label);
+          if (failure instanceof TemporaryEngineError) throw failure;
+          out.push({ error: failure });
+        }
+      }
+      return out;
+    }, { ...options, tool });
   } catch (e) {
-    // withTemporaryEngine's crash-breaker refusal names compare_builds.
-    if (e instanceof UserError && !(e instanceof TemporaryEngineError) && e.message.startsWith('compare_builds is refused')) {
-      throw new UserError(`${tool}${e.message.slice('compare_builds'.length)}`);
-    }
-    throw e;
+    if (e instanceof UserError) throw e;
+    throw new TemporaryEngineError(
+      `The temporary Path of Building engine for the sample builds could not start (${temporaryDetail((e as Error).message)}). ${UNAFFECTED}`,
+    );
   }
 }
 

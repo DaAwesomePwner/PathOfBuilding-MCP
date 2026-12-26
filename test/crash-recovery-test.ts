@@ -46,12 +46,18 @@
 //      again: the last accepted build is carried with a note naming the
 //      missing change (no engine stderr in it), one more strike, no live
 //      process; with the breaker then open, no process is started at all.
+//  16. compare_builds reads the other build in the live engine: a crash or a
+//      timeout there fails that call and counts as a strike (the third opens
+//      the breaker); the next call gives the restart notice with
+//      the loaded build and its committed changes back, and reset_build
+//      returns to the loaded build.
 //   3 also: an engine swap with the breaker open carries the last accepted
 //      build with a note naming the committed changes it lacks.
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { BuildSession, EngineRestartedError } from '../src/build-session.js';
+import { compareBuilds } from '../src/compare-builds.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { LuaBridge, Stats } from '../src/lua-bridge.js';
 import { UserError } from '../src/validation.js';
@@ -428,8 +434,9 @@ async function test8Convert(): Promise<void> {
   }
   // Same rule for what-if probes: a probe whose engine died fails its call
   // without starting a fresh engine (compare_items runs on the `probe`
-  // command), and the restore after a fallback variant (several node changes:
-  // snapshot, `probeCommit`, restore) whose engine died never runs on one.
+  // command), and the restore after a fallback variant (an item in a tree
+  // jewel socket: snapshot, `probeCommit`, restore) whose engine died never
+  // runs on one.
   for (const fault of ['exitOn_probe', 'exitOn_probeCommit']) {
     const bridge = newBridge(120_000, fault);
     const { session, base } = await primedSession(bridge);
@@ -437,7 +444,7 @@ async function test8Convert(): Promise<void> {
     const spawns = bridge.getSpawnCount();
     const e = await rejection(fault === 'exitOn_probe'
       ? session.compareItems('Ring 1', [RING_A])
-      : session.probe({ variants: [{ allocate: reachable }] }));
+      : session.probe({ variants: [{ allocate: reachable, items: [{ slot: 'Jewel 36634', unequip: true }] }] }));
     // A `probe` crash has nothing to restore; a fallback's restore is refused on the dead engine.
     const expected = fault === 'exitOn_probe' ? /exited unexpectedly/ : /stopped during this call/;
     assert(!(e instanceof UserError) && expected.test(e.message), `${fault}: probe on a dead engine: ${e.message}`);
@@ -632,6 +639,40 @@ async function test15SwapExportReplayCrash(): Promise<void> {
   log('PASS 15');
 }
 
+async function test16Compare(): Promise<void> {
+  log('Test 16: compare_builds whose other build crashes or hangs the engine');
+  const poe1 = { game: 'poe1' } as EngineManager;
+  const cases: Array<[faults: string, timeoutMs: number, tries: number, error: RegExp]> = [
+    ['compareExits', 120_000, 2, /strike (\d) of 3/],
+    ['compareHangs', 12_000, 1, /timeout after 12000ms on cmd "compareBuild"[\s\S]*strike (\d) of 3/],
+  ];
+  await Promise.all(cases.map(async ([faults, timeoutMs, tries, error]) => {
+    const bridge = newBridge(timeoutMs, faults);
+    const { session, base } = await primedSession(bridge);
+    await session.swapItemWithDiff('Ring 1', RING_A);
+    await session.setConfigWithUndo({ usePowerCharges: true });
+    const committed = await state(session);
+    // Every try is a strike of its own: the engine is restarted in between.
+    for (let strike = 1; strike <= tries; strike++) {
+      const pid = bridge.getPid()!;
+      const e = await rejection(compareBuilds(poe1, session, { source: base.xml }));
+      assert(error.exec(e.message)?.[1] === String(strike) && !(e instanceof EngineRestartedError), `${faults} ${strike}: ${e.message}`);
+      assert(bridge.getCrashCount() === strike, `${faults}: ${bridge.getCrashCount()} strikes, want ${strike}`);
+      await waitFor(() => !pidAlive(pid), `${faults}: the engine to be gone`);
+      await expectRestart(`${faults} ${strike}`, session.getStats(), new RegExp(`strike ${strike} of 3`), /build was restored/);
+      assertSame(`${faults} ${strike}: restored build`, await state(session), committed);
+    }
+    await session.resetBuild();
+    assertSame(`${faults}: reset_build`, await state(session), base);
+    if (tries < 2) return;
+    await rejection(compareBuilds(poe1, session, { source: base.xml, against: base.xml }));
+    assert(bridge.getCrashCount() === 3, `${faults}: third strike`);
+    const open = await rejection(compareBuilds(poe1, session, { source: base.xml, against: base.xml }));
+    assert(open instanceof UserError && /crashed 3 times/.test(open.message) && !bridge.isRunning(), `${faults}: breaker: ${open.message}`);
+  }));
+  log('PASS 16');
+}
+
 async function main(): Promise<void> {
   // The cases share nothing but the read-only fixture: each starts its own
   // engines with its own strike count. They run in three lanes of similar
@@ -641,7 +682,7 @@ async function main(): Promise<void> {
   // so the other lanes' engines never see it.)
   const lanes: Array<Array<() => Promise<void>>> = [
     // test8 has a 15 s boot and command timeout, so it does not start at the busiest moment.
-    [test3Manager, test8Convert, test5Rejected, test9Env],
+    [test3Manager, test8Convert, test5Rejected, test9Env, test16Compare],
     [test10FailedCommit, test13AppliedButFailed, test4And7Committed, test6Startup],
     [test11LoadAfterCrash, test12LostRestore, test15SwapExportReplayCrash, test1Breaker, test2Timeout, test14ResetAfterCrash],
   ];

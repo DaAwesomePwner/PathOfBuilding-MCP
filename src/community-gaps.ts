@@ -84,14 +84,16 @@ class ProbeRunner {
    * classified first (classifyProbe: nothing runs): a refused one keeps its
    * user error, and a row runs only when all its other variants fit the
    * variant budget and its full recalculations fit that budget; otherwise
-   * none of it runs (`budget`), and later rows that fit still run. Any probe
+   * none of it runs (`budget`), and later rows that fit still run. A variant
+   * that turns out to need a full recalculation only when it runs takes one
+   * from what is left, else its row is over the budget too. Any probe
    * failure but a user error fails the call.
    */
   async measure(rows: Row[]): Promise<void> {
     const pending = rows.filter((r) => r.note === undefined && r.probes.length > 0);
     const all = pending.flatMap((r) => r.probes);
     if (all.length === 0) return;
-    const classes = await this.session.classifyProbe(all.map((p) => p.variant));
+    const classes = await this.session.classifyProbe(all.map((p) => p.variant), this.stats);
     all.forEach((p, i) => {
       const k = classes[i];
       if (k.error === undefined) p.fallback = k.fallback;
@@ -113,11 +115,14 @@ class ProbeRunner {
     }
     for (let i = 0; i < accepted.length; i += PROBE_CHUNK) {
       const chunk = accepted.slice(i, i + PROBE_CHUNK);
-      const res = await this.session.probeNamed({ stats: this.stats, variants: chunk.map((p) => p.variant) });
+      const known = chunk.filter((p) => p.fallback).length;
+      const res = await this.session.probeNamed({ stats: this.stats, maxFallbacks: known + this.fallbacksLeft, variants: chunk.map((p) => p.variant) });
       this.base ??= res.base;
       res.results.forEach((r, j) => {
         if (r.error !== undefined && !r.userError) throw new Error(`community_gap_report: evaluating "${chunk[j].row.c.name}" failed: ${r.error}`);
         chunk[j].result = r;
+        if (r.notMeasured !== undefined) chunk[j].row.budget = true;
+        else if (r.fallback && !chunk[j].fallback) this.fallbacksLeft--;
       });
     }
   }

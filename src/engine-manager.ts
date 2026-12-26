@@ -1,5 +1,6 @@
+import path from 'node:path';
 import { AsyncMutex, BuildSession } from './build-session.js';
-import { configFilePath, loadConfig, saveGameConfig } from './config-store.js';
+import { configDir, configFilePath, loadConfig, saveGameConfig } from './config-store.js';
 import { CrashLedger } from './crash-ledger.js';
 import { EngineGate } from './engine-gate.js';
 import * as msg from './engine-messages.js';
@@ -47,6 +48,8 @@ export type BridgeFactory = (paths: ResolvedPaths, opts: { initialCrashCount: nu
 export const TEMPORARY_ENGINE_TIMEOUT_MS = 60_000;
 
 export interface TemporaryEngineOptions {
+  /** The tool the engine is started for, named when the start is refused. */
+  tool?: string;
   /** Override TEMPORARY_ENGINE_TIMEOUT_MS (tests). */
   timeoutMs?: number;
   /** Test-only fault names for the temporary engine's LuaJIT process (LuaBridgeOptions.testFaults). */
@@ -100,7 +103,7 @@ export class EngineManager {
   private readonly ledger: CrashLedger;
   private readonly retiring = new Set<LuaBridge>();
   private readonly temporaryBridgeFactory: TemporaryBridgeFactory;
-  /** Temporary engines (compare_builds) run one at a time. */
+  /** Temporary engines (sample builds) run one at a time. */
   private readonly temporaryMutex = new AsyncMutex();
   private readonly temporary = new Set<LuaBridge>();
 
@@ -135,10 +138,12 @@ export class EngineManager {
     this.game = opts.game ?? 'poe1';
     this.ledger = opts.ledger ?? new CrashLedger();
     this.env = opts.env ?? process.env;
-    this.bridgeFactory = opts.bridgeFactory ?? ((p, o) => new LuaBridge(p, 60_000, o));
+    // Shared by both games and by temporary engines: LuaBridge keeps one folder per install in it.
+    const rewriteCacheDir = path.join(configDir(this.env), 'rewrite-cache');
+    this.bridgeFactory = opts.bridgeFactory ?? ((p, o) => new LuaBridge(p, 60_000, { ...o, rewriteCacheDir }));
     this.temporaryBridgeFactory =
       opts.temporaryBridgeFactory ??
-      ((p, o) => new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game }));
+      ((p, o) => new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game, rewriteCacheDir }));
     this.log = opts.log ?? ((line) => process.stderr.write(`pob-mcp-server: ${line}\n`));
     this.resolveOptions = opts.resolveOptions ?? {};
   }
@@ -149,8 +154,9 @@ export class EngineManager {
 
   /**
    * Resolve paths (env → saved config → auto-detect) and boot in the
-   * background. Never throws. The server calls it for PoE1 right after
-   * connect; the PoE2 manager runs it on the first call for PoE2.
+   * background. Never throws. The server calls it right after connect
+   * for the game used last (EngineRegistry.init); the other game's manager
+   * runs it on the first call for that game.
    */
   init(): void {
     if (this.initDone) return;
@@ -389,7 +395,7 @@ export class EngineManager {
 
   /**
    * Run `fn` against a short-lived, read-only second engine on the live
-   * engine's paths (compare_builds evaluates other builds in it). Temporary
+   * engine's paths (the sample tools read other builds in it). Temporary
    * engines run one at a time. The process is started for the call, never
    * respawned (a crash or timeout fails `fn`'s next command), and always
    * killed when `fn` ends. Its strikes are its own: it never takes part in
@@ -420,7 +426,7 @@ export class EngineManager {
           : this.ledger.initialCount(paths.pobPath, paths.luajitPath);
       if (strikes >= msg.MAX_CRASHES) {
         throw new UserError(
-          `compare_builds is refused: the Path of Building engine has crashed ${strikes} times with this install ` +
+          `${options.tool ?? 'This call'} is refused: the Path of Building engine has crashed ${strikes} times with this install ` +
             '(the crash breaker is open), so no second engine is started for it. ' + msg.circuitOpen(strikes),
         );
       }

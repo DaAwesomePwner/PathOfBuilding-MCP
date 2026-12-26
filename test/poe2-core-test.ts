@@ -44,8 +44,15 @@
 //  14. setGem without a level: a kept level the new gem lacks becomes its
 //      natural maximum (reported); the probe's `set` does the same, with the
 //      same numbers as setGem and a recalculation, and reports levelChanged.
+//  15. Recalculations (in an engine of its own): a load stops after the second
+//      when that gave the first one's results and left the build as it was,
+//      else runs the third; a slow variant with node changes recalculates its
+//      final state once, with the committed change's numbers; LuaJIT's raised
+//      code cache limits come after PoB's.
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { BuildSession } from '../src/build-session.js';
 import { bridgeWorkingDir, LuaBridge, Stats } from '../src/lua-bridge.js';
 import { UserError } from '../src/validation.js';
@@ -294,8 +301,14 @@ async function test4TreeRestore(bridge: LuaBridge): Promise<void> {
   const report = await bridge.send<{ exact: boolean }>({ cmd: 'verifyTreeState', state: snap.state });
   assert(report.exact, 'verifyTreeState is exact after the restore');
 
-  // A probe fallback (several node changes) restores exactly too.
-  const res = await session.probe({ variants: [{ deallocate: [SET1[0], 6772] }] });
+  // A probe fallback (a jewel in a passive-tree socket, with several node changes) restores exactly too.
+  const { nodes } = await bridge.send<{ nodes: Array<{ id: number; type: string; points: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 20 });
+  const socket = nodes.filter((n) => n.type === 'Socket').sort((a, b) => a.points - b.points || a.id - b.id)[0];
+  const jewel = (await session.listEquippedItems()).find((i) => i.slot === 'Body Armour Jewel Socket 1');
+  assert(socket && jewel?.raw, 'a tree socket in reach and a jewel to put in it');
+  const res = await session.probe({
+    variants: [{ deallocate: [SET1[0], 6772], allocate: [socket.id], items: [{ slot: `Jewel ${socket.id}`, itemText: jewel.raw }] }],
+  });
   assert(res.results[0].fallback === true && !res.results[0].error, `fallback variant: ${JSON.stringify(res.results[0])}`);
   assertSameState('probe fallback', await state(session, bridge), base);
   log('  ok');
@@ -514,6 +527,207 @@ async function test14KeptGemLevel(bridge: LuaBridge): Promise<void> {
   log('  ok');
 }
 
+/**
+ * LUA_INIT for an engine this test starts: a command's `testLua` text runs in
+ * the engine before the command, its result comes back as `testResult`.
+ * `jitCalls` lists the options given to jit.opt.start; `refuse` makes it
+ * raise for that option.
+ */
+function luaHook(refuse = ''): string {
+  return `
+jitCalls = { }
+local start = jit.opt.start
+jit.opt.start = function(...)
+  for _, o in ipairs({ ... }) do
+    if ${JSON.stringify(refuse)} ~= "" and o:find(${JSON.stringify(refuse)}, 1, true) then error("refused " .. o) end
+  end
+  start(...)
+  for _, o in ipairs({ ... }) do jitCalls[#jitCalls + 1] = o end
+end
+package.preload["dkjson"] = function()
+  local json = assert(loadfile(assert(package.searchpath("dkjson", package.path))))("dkjson")
+  local decode, encode, result = json.decode, json.encode, nil
+  json.decode = function(...)
+    local cmd, pos, err = decode(...)
+    if type(cmd) == "table" and cmd.testLua then result = { assert(loadstring(cmd.testLua))() } end
+    return cmd, pos, err
+  end
+  json.encode = function(value, ...)
+    if result and type(value) == "table" and value.ok then value.testResult, result = result[1], nil end
+    return encode(value, ...)
+  end
+  return json
+end
+-- Every value of the main output, nested tables included (links to engine objects left out).
+function flatOutput()
+  local out = { }
+  local function walk(t, path)
+    for k, v in pairs(t) do
+      local at = path .. "." .. tostring(k)
+      if type(v) == "table" then
+        if not tostring(k):find("^source") then walk(v, at) end
+      else
+        out[#out + 1] = at .. "=" .. (type(v) == "number" and string.format("%.17g", v) or tostring(v))
+      end
+    end
+  end
+  walk(build.calcsTab.mainOutput, "")
+  table.sort(out)
+  return table.concat(out, "\\n")
+end
+function recalc() build.buildFlag = true; runCallback("OnFrame") end
+-- Runs fn(self, n) after the n-th recalculation from now on.
+function afterRecalc(fn)
+  local class = getmetatable(build.calcsTab)
+  original = original or class.BuildOutput
+  local n = 0
+  class.BuildOutput = function(self, ...)
+    original(self, ...)
+    n = n + 1
+    if fn then fn(self, n) end
+  end
+end
+`;
+}
+
+/** An engine started with the hook; `lua` runs Lua text in it. */
+async function hookedEngine(refuse?: string): Promise<{ bridge: LuaBridge; lua: <T>(code: string) => Promise<T> }> {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-recalc-'));
+  const file = path.join(dir, 'hook.lua');
+  writeFileSync(file, luaHook(refuse));
+  const before = process.env.LUA_INIT;
+  process.env.LUA_INIT = `@${file}`;
+  try {
+    const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
+    await bridge.start();
+    return { bridge, lua: async <T>(code: string) => (await bridge.send<{ testResult: T }>({ cmd: 'ping', testLua: code })).testResult };
+  } finally {
+    if (before === undefined) delete process.env.LUA_INIT;
+    else process.env.LUA_INIT = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Loads whose results are stable after two recalculations stop there; any difference runs the third. */
+async function testStableLoads(bridge: LuaBridge, lua: <T>(code: string) => Promise<T>, builds: Record<string, string>): Promise<void> {
+  const exportXML = async () => (await bridge.send<{ xml: string }>({ cmd: 'exportXML' })).xml;
+  const count = () => lua<number>('return build.outputRevision'); // 1 after the load's first recalculation
+  // Twice: only a later load can meet what an earlier build left in PoB's caches.
+  for (const [name, xml] of [...Object.entries(builds), ...Object.entries(builds)]) {
+    await bridge.loadBuildXML(xml);
+    assert((await count()) === 2, `${name}: ${await count()} recalculations for a load with stable results, expected 2`);
+    const [output, exported] = [await lua<string>('return flatOutput()'), await exportXML()];
+    assert(output.split('\n').length > 500, `${name}: only ${output.split('\n').length} output values`);
+    await lua('recalc()');
+    assert((await lua<string>('return flatOutput()')) === output, `${name}: a third recalculation changed the output`);
+    assert((await exportXML()) === exported, `${name}: a third recalculation changed the export`);
+  }
+  const xml = Object.values(builds)[0];
+  const cases: Array<[string, string, number]> = [
+    ['the same extra values (NaN too)', 'self.mainOutput.Test = { Deep = { 1, 0 / 0, "x", false } }', 2],
+    ['a nested value that differs once', 'self.mainOutput.Test = { Deep = { n == 1 and 1 or 1 + 2 ^ -52 } }', 3],
+    ['a Minion value only the first has', 'self.mainOutput.Minion = { Life = n == 1 and 5 or nil }', 3],
+    ['a SkillDPS row only later ones have', 'self.mainOutput.SkillDPS = n > 1 and { { name = "x", dps = 1, count = 1 } } or { }', 3],
+    ['a socket group that changed', 'if n == 2 then build.skillsTab.socketGroupList[1].enabled = not build.skillsTab.socketGroupList[1].enabled end', 3],
+    ['a slot that was emptied', 'if n == 2 then build.itemsTab.slots.Belt.selItemId = 0 end', 3],
+    ['a character level that changed', 'if n == 2 then build.characterLevel = build.characterLevel + 1 end', 3],
+    ['a config input that changed', 'if n == 2 then build.configTab.input.testInput = 1 end', 3],
+    ['PoB asking for another one', 'if n == 2 then build.buildFlag = true end', 3],
+  ];
+  for (const [name, code, expected] of cases) {
+    await lua(`afterRecalc(function(self, n) ${code} end)`);
+    await bridge.loadBuildXML(xml);
+    assert((await count()) === expected, `${name}: ${await count()} recalculations, expected ${expected}`);
+  }
+  await lua('afterRecalc(nil)');
+
+  // Automatic level: PoB sets it from the allocated points after a
+  // recalculation, so a build saved with another level needs the third.
+  const withLevel = (level: number) => xml.replace(/<Build\b[^>]*>/, (tag) =>
+    tag.replace(/ (level|characterLevelAutoMode)="[^"]*"/g, '').replace('<Build', `<Build level="${level}" characterLevelAutoMode="true"`));
+  await bridge.loadBuildXML(withLevel(1));
+  const level = await lua<number>('return build.characterLevel');
+  assert(level > 1, `automatic level still ${level}`);
+  for (const [saved, expected] of [[1, 3], [level, 2]]) {
+    await bridge.loadBuildXML(withLevel(saved));
+    assert((await count()) === expected, `automatic level saved as ${saved}: ${await count()} recalculations, expected ${expected}`);
+    const output = await lua<string>('return flatOutput()');
+    await lua('recalc()');
+    assert((await lua<string>('return flatOutput()')) === output, `automatic level saved as ${saved}: a further recalculation changed the output`);
+  }
+}
+
+interface NodeVariant {
+  allocate?: number[];
+  deallocate?: number[];
+  mainSkill?: { group: number };
+}
+
+/**
+ * A slow variant's recalculations (`expected`), and its output against the
+ * same change committed step by step with one more recalculation after it.
+ */
+async function assertSlowVariant(
+  bridge: LuaBridge, lua: <T>(code: string) => Promise<T>, load: () => Promise<unknown>, name: string, variant: NodeVariant, expected: number, before = '',
+): Promise<void> {
+  await load();
+  if (variant.deallocate) await bridge.send({ cmd: 'deallocNodes', nodeIds: variant.deallocate });
+  if (variant.allocate) await bridge.send({ cmd: 'allocNodes', nodeIds: variant.allocate });
+  if (variant.mainSkill) await bridge.send({ cmd: 'setMainSkill', group: variant.mainSkill.group });
+  await lua('recalc()');
+  const committed = await lua<string>('return flatOutput()');
+  await load();
+  assert((await lua<string>('return flatOutput()')) !== committed, `${name}: the change does nothing, so it proves nothing`);
+  await lua(`first = build.outputRevision ${before}`);
+  await bridge.send({ cmd: 'probeCommit', variant });
+  const recalcs = await lua<number>('return build.outputRevision - first');
+  const output = await lua<string>('return flatOutput()');
+  await lua('afterRecalc(nil) recalc()');
+  assert(recalcs === expected, `${name}: ${recalcs} recalculations, expected ${expected}`);
+  assert(output === committed, `${name}: the variant's output differs from the committed change`);
+  assert((await lua<string>('return flatOutput()')) === output, `${name}: a further recalculation changed the output`);
+}
+
+/** Node ids a one-point change can use, each through the calculator (no jewel, skill or choice involved). */
+async function plainNodes(bridge: LuaBridge, candidates: 'allocate' | 'deallocate'): Promise<number[]> {
+  const { nodes } = await bridge.send<{ nodes: Array<{ id: number; points: number; fallback?: string; stats: string[] }> }>({ cmd: 'probe', candidates, maxPoints: 1 });
+  const ids = nodes.filter((n) => n.points === 1 && !n.fallback && n.stats.length > 0).map((n) => n.id);
+  assert(ids.length >= 2, `only ${ids.length} plain nodes to ${candidates}`);
+  return ids;
+}
+
+async function test15Recalculations(): Promise<void> {
+  log('15. Recalculations per load and per slow variant');
+  const { bridge, lua } = await hookedEngine();
+  try {
+    const options = await lua<string[]>('return jitCalls');
+    assert(options.lastIndexOf('maxmcode=32768') > options.indexOf('maxmcode=8192') && options.includes('maxtrace=60000'), `JIT options: ${options}`);
+    await testStableLoads(bridge, lua, { Core: fixtureXml, Release: releaseXml });
+    const load = () => bridge.loadBuildXML(fixtureXml);
+    await load();
+    const [a, b] = await plainNodes(bridge, 'allocate');
+    const [c, d] = await plainNodes(bridge, 'deallocate');
+    const check = (name: string, variant: NodeVariant, expected: number, before?: string) =>
+      assertSlowVariant(bridge, lua, load, name, variant, expected, before);
+    await check('two allocations', { allocate: [a, b] }, 1);
+    await check('two deallocations', { deallocate: [c, d] }, 1);
+    // Kept: the pass between them can change the allocated tree (item-granted passives).
+    await check('a swap', { deallocate: [c], allocate: [a] }, 2);
+    await check('two allocations, and a recalculation that changes the build', { allocate: [a, b] }, 2,
+      'afterRecalc(function(_, n) if n == 1 then build.skillsTab.socketGroupList[1].label = "changed" end end)');
+    // PoB sets an automatic level from the points after the recalculation: the next one counts.
+    const session = new BuildSession(bridge);
+    const loadAuto = async () => {
+      await session.newBuild({ className: 'Witch', level: 1 });
+      await bridge.send({ cmd: 'setCharacterLevel', level: 1, autoMode: true });
+    };
+    await loadAuto();
+    await assertSlowVariant(bridge, lua, loadAuto, 'auto level', { allocate: (await plainNodes(bridge, 'allocate')).slice(0, 2) }, 2);
+  } finally {
+    bridge.killProcess();
+  }
+}
+
 async function main(): Promise<void> {
   await test1Boot();
   const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
@@ -536,6 +750,7 @@ async function main(): Promise<void> {
   } finally {
     await bridge.shutdown();
   }
+  await test15Recalculations();
   log('All PoE2 core tests passed');
 }
 

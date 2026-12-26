@@ -681,6 +681,14 @@ export class BuildSession {
     return this.withLock(() => this.bridge.send<T>(cmd));
   }
 
+  /**
+   * The bridge's `compareBuild`: another build (XML), read next to the loaded
+   * one in this engine (compare_builds). Needs no loaded build.
+   */
+  async readCompareBuild<T>(command: { cmd: 'compareBuild'; xml: string; label: string; stats: string[] }): Promise<T> {
+    return this.withLock(() => this.bridge.send<T>(command));
+  }
+
   // ------------------------------------------------------------------
   // Item snapshot/restore
   // ------------------------------------------------------------------
@@ -1074,14 +1082,16 @@ export class BuildSession {
    * How probe() would run each variant, without running any (the bridge's
    * `probe` classifyOnly pass: validation only, nothing computed or changed):
    * `fallback` (a full recalculation) or refused (`error`, `userError`).
+   * `stats`: those the variants will be asked for (one the calculator does
+   * not give exactly rules the copy of the tree out).
    * Names resolve as in probeNamed. community_gap_report budgets its full
    * recalculations with it.
    */
-  async classifyProbe(variants: NamedProbeVariant[]): Promise<ProbeClass[]> {
-    return this.withLock(() => this.classifyProbeUnlocked(variants));
+  async classifyProbe(variants: NamedProbeVariant[], stats: string[] = []): Promise<ProbeClass[]> {
+    return this.withLock(() => this.classifyProbeUnlocked(variants, undefined, stats));
   }
 
-  private async classifyProbeUnlocked(variants: NamedProbeVariant[], itemMode?: 'plain'): Promise<ProbeClass[]> {
+  private async classifyProbeUnlocked(variants: NamedProbeVariant[], itemMode?: 'plain', stats: string[] = []): Promise<ProbeClass[]> {
     const resolver = new NodeNameResolver((command) => this.bridge.send(command));
     const out: ProbeClass[] = new Array(variants.length);
     const toEngine: number[] = [];
@@ -1101,7 +1111,7 @@ export class BuildSession {
         cmd: 'probe',
         ...(itemMode !== undefined ? { itemMode } : {}),
         classifyOnly: true,
-        stats: [],
+        stats,
         variants: chunk.map((i) => checked[i]),
       });
       chunk.forEach((i, j) => {
@@ -2322,20 +2332,27 @@ export class BuildSession {
       }
       const before = await this.bridge.getStats();
 
-      // Probe path: exactly one node to allocate on a connected tree. The probe
-      // allocates it with its path as allocNodes does (same stats,
-      // test/probe-test.ts), and a path from a connected tree keeps it
-      // connected, so `valid` is what isTreeConnected would say. A node the
-      // probe refuses (already allocated, unreachable, ...) goes through the
-      // mutate path below, which gives its result or error as before. Every
-      // other request (deallocations, several nodes) uses the mutate path.
-      // PoE2: attribute switches alone change no path, so they go through the calculator too.
-      const probeable = (allocIds.length === 1 && deallocIds.length === 0) || (allocIds.length === 0 && deallocIds.length === 0 && switches);
-      if (probeable && (await this.treeConnectedUnlocked()).connected) {
-        const r = await this.probeOneUnlocked('simulate_passive_change', { variants: [{ allocate: allocIds, ...treeOpts }] });
+      // The probe makes the change as the commands below do (deallocations,
+      // then allocations, then switches; same result, test/probe-test.ts) and
+      // counts the nodes left without a connection to a class start as
+      // isTreeConnected does. A request it refuses (a node already allocated,
+      // unreachable, listed twice, ...) goes through the mutate path below,
+      // which gives its result or error.
+      if (allocIds.length + deallocIds.length > 0 || switches) {
+        const r = await this.probeOneUnlocked('simulate_passive_change', {
+          connectivity: true,
+          variants: [{ allocate: allocIds, deallocate: deallocIds, ...treeOpts }],
+        });
         if (r.error === undefined) {
           const probed = withoutNulls(r.stats);
-          return { before, after: probed, statDiff: computeDiff(before, probed), valid: true, validationErrors: [] };
+          const orphans = r.orphans ?? 0;
+          return {
+            before,
+            after: probed,
+            statDiff: computeDiff(before, probed),
+            valid: orphans === 0,
+            validationErrors: orphans === 0 ? [] : [`Tree disconnected — ${orphans} orphaned node(s)`],
+          };
         }
       }
 

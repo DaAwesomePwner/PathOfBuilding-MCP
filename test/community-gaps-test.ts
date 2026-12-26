@@ -56,6 +56,7 @@ import { evaluateChanges } from '../src/evaluate-changes.js';
 import type { LuaBridge } from '../src/lua-bridge.js';
 import { SampleStore } from '../src/sample-store.js';
 import { UserError } from '../src/validation.js';
+import { withLateFallbacks } from './probe-test.js';
 import { setupTestEnv } from './_skip.js';
 
 process.env.POB_MCP_CONFIG_DIR = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-gaps-'));
@@ -316,6 +317,17 @@ async function main(): Promise<void> {
     assert(budgeted.length > 0 && all6.filter((r) => r.measured).length > 0, `budget rows: ${JSON.stringify(all6.map((r) => [r.name, r.measured, r.note]))}`);
     for (const cat of ['tree', 'settings', 'gems'] as const) checkOrder(r6[cat], `budget ${cat}`);
     assert(r6.notes.some((n) => /not measured: at most 3 what-ifs/.test(n)), `budget note: ${JSON.stringify(r6.notes)}`);
+    // What-ifs that turn out to need a full recalculation only when they run take it from the same budget.
+    const rowsOf = (r: Report) => [...r.tree, ...r.settings, ...r.gems];
+    const plainRows = rowsOf(await report({ categories: ['tree', 'settings', 'gems'] })).filter((r) => r.measured).length;
+    let late!: Report;
+    const ran = await withLateFallbacks(await run(async (s) => bridgeOf(s)), () => true, async () => {
+      late = await report({ categories: ['tree', 'settings', 'gems'] }, { maxFallbacks: 2 });
+    });
+    const measured = rowsOf(late).filter((r) => r.measured).length;
+    const left = rowsOf(late).filter((r) => r.note === 'not measured: budget').length;
+    assert(plainRows > 2 && ran === 2 && measured > 0 && measured <= 2 && left === plainRows - measured,
+      `late full recalculations: ${ran} ran with 2 allowed, ${measured} rows measured, ${left} of ${plainRows} left out: ${JSON.stringify(rowsOf(late).map((r) => [r.name, r.measured, r.note]))}`);
     log('PASS');
 
     log('Test 11: jewel sockets, inactive flask slots, the full-recalculation budget');

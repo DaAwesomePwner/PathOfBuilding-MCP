@@ -27,6 +27,17 @@
 //      attribute switch, weapon-set nodes moved to the main tree by a
 //      main-tree path through them), `against` mode (B against C's parts), a
 //      PoE1 build refused; the loaded build, undo and journal unchanged.
+//   2b. compare_builds reads the other build next to the loaded one, exactly as
+//      a real load in an engine of its own gives it: both fixtures, A, B, C
+//      and X, a build with a limb, one with choice nodes, a Weapon Mastery
+//      and a campaign reward, and variants of the fixtures (automatic level,
+//      party tab, weapon set 2 in use, another tree version, two trees, two
+//      skill sets, new_build requests on an older tree, quest options,
+//      missing sections, saved views); what a real load refuses is refused.
+//      The loaded build and PoB's own state stay as they are, and 20
+//      comparisons do not grow the engine's memory.
+//   2c. Loading builds again and again does not grow the engine's memory (the
+//      bridge's trimMemory) and the numbers stay the same.
 //   3. add_sample_builds + community_gap_report: every planted gap (gear,
 //      charm, jewel, support, other skill, main-tree and weapon-set
 //      notables, attribute choice, config) with its share; the weapon set
@@ -49,15 +60,17 @@ import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BuildSession } from '../src/build-session.js';
+import { isDeepStrictEqual } from 'node:util';
+import { BuildSession } from '../src/build-session.js';
+import { decodeBuildCode } from '../src/build-source.js';
 import { chooseJewelSocket } from '../src/community-gaps-plan.js';
 import { type GapCandidate, sampleShares, type SampleEntry } from '../src/community-gaps-shares.js';
 import { communityGapReport, type CommunityGapArgs, type GapLimits } from '../src/community-gaps.js';
 import { addSampleBuilds, listSamples } from '../src/community-samples.js';
-import { type BuildSnapshot, compareBuilds, diffBuilds, normalizeSnapshot, type RawSnapshot, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
+import { type BuildSnapshot, compareBuilds, compareStatKeys, diffBuilds, normalizeSnapshot, type RawSnapshot, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { evaluateChanges } from '../src/evaluate-changes.js';
-import type { LuaBridge } from '../src/lua-bridge.js';
+import { LuaBridge } from '../src/lua-bridge.js';
 import { SampleStore, sampleSnapshotFormat } from '../src/sample-store.js';
 import { TOOL_GAMES } from '../src/tool-registry.js';
 import { UserError } from '../src/validation.js';
@@ -77,6 +90,7 @@ const JEWEL = ['Rarity: RARE', 'Gap Gem', 'Ruby', 'Item Level: 70', '+15 to maxi
 const RUNE_BOW = ['Rarity: RARE', 'Storm Thirst', 'Recurve Bow', 'Item Level: 70', 'Quality: 10', 'Sockets: S S', 'Rune: Storm Rune', 'Rune: None',
   'Implicits: 2', '{rune}Adds 1 to 20 Lightning Damage', '{rune}Bonded: 30% increased Magnitude of Shock you inflict',
   '80% increased Physical Damage', 'Adds 10 to 60 Lightning Damage', '+15% to Critical Damage Bonus', '10% increased Attack Speed'].join('\n');
+const ARM = ['Rarity: NORMAL', 'Guarding Arm'].join('\n');
 /** Takes only Emerald jewels in its two jewel sockets (PoB-PoE2's JewelSocketRestriction). */
 const EMERALD_BODY = ['Rarity: RARE', 'Gem Coat', 'Garment', 'Item Level: 70', 'Sockets: J J', 'You can only socket Emerald Jewels in this item', '+30 to maximum Life'].join('\n');
 /** An allocatable passive-tree jewel socket (path 60505 > 28050 > 63888 > 35901 > 60735). */
@@ -85,6 +99,11 @@ const MAIN = 2;
 const ATTRIBUTE_NODE = 6772;
 /** Unallocated, on the main tree; its path runs through weapon set 2's nodes (PoB moves them to the main tree). */
 const THROUGH_SET2 = 31855;
+/** Master at Arms: a choice node, a node only its option Mutewind has, a Weapon Mastery; and a campaign reward (0.27). */
+const LESSONS = 635;
+const MUTEWIND_NODE = 38214;
+const WEAPON_MASTERY = 32805;
+const REWARD = 14354;
 const SAMPLE = 'PoE2 Gaps';
 const STATS = ['CombinedDPS', 'TotalEHP', 'Life'];
 
@@ -103,6 +122,58 @@ async function expectUserError(p: Promise<unknown>, pattern: RegExp, label: stri
     return;
   }
   throw new Error(`${label}: expected an error`);
+}
+
+/** `xml` with attribute `name` of its first <elem> set to `value` (null: removed). */
+function attr(xml: string, elem: string, name: string, value: string | null): string {
+  const out = xml.replace(new RegExp(`<${elem}(\\s[^<>]*?)?(/?)>`), (_m, attrs: string | undefined, end: string) =>
+    `<${elem}${(attrs ?? '').replace(new RegExp(`\\s${name}="[^"]*"`), '')}${value === null ? '' : ` ${name}="${value}"`}${end}>`);
+  assert(out !== xml, `${elem} ${name}=${value} changes nothing`);
+  return out;
+}
+/** `xml` without its first <elem> section. */
+const drop = (xml: string, elem: string): string =>
+  xml.replace(new RegExp(`<${elem}(\\s[^<>]*?)?/>|<${elem}(\\s[^<>]*?)?>[\\s\\S]*?</${elem}>`), '');
+
+/** Builds each different in something PoB's CompareEntry treats differently from a real load. */
+function otherBuilds(core: string, release: string): Record<string, string> {
+  const party = '<Party destination="All"><ImportedBuffs name="EnemyMods">ColdResist\n-30|BASE|ColdResist|0|0||Curse|0</ImportedBuffs>' +
+    '<ImportedBuffs name="EnemyConditions">Condition:Shocked</ImportedBuffs></Party>';
+  return {
+    core, release,
+    autoLevel: attr(attr(core, 'Build', 'characterLevelAutoMode', 'true'), 'Build', 'level', '1'),
+    levelTooHigh: attr(core, 'Build', 'level', '250'),
+    noConfig: drop(core, 'Config'),
+    questInput: core.replace(/(<ConfigSet [^>]*[^/]>)/, '$1<Input name="questAct 4Halls Of The DeadNgamahu&#39;s Test" string="+5% to Fire Resistance"/><Input name="enemyIsBoss" string="Pinnacle"/>'),
+    otherTree: attr(core, 'Spec', 'treeVersion', '0_4'),
+    noTree: drop(core, 'Tree'),
+    noItems: drop(core, 'Items'),
+    noSkills: drop(core, 'Skills'),
+    weaponSet2: attr(attr(core, 'ItemSet', 'useSecondWeaponSet', 'true'), 'Items', 'useSecondWeaponSet', 'true'),
+    mainGroup1: attr(core, 'Build', 'mainSocketGroup', '1'),
+    mainGroupOutOfRange: attr(core, 'Build', 'mainSocketGroup', '99'),
+    party: drop(core, 'Party').replace(/<\/PathOfBuilding2>\s*$/, `${party}\n</PathOfBuilding2>`),
+    twoTrees: attr(core.replace(/<\/Spec>/, `</Spec>${/<Spec [^>]*\/>|<Spec [\s\S]*?<\/Spec>/.exec(release)![0]}`), 'Tree', 'activeSpec', '2'),
+    secondSkillSet: attr(core.replace('</Skills>', `<SkillSet id="2" title="Two">${/<SkillSet [^>]*>([\s\S]*?)<\/SkillSet>/.exec(release)![1]}</SkillSet></Skills>`), 'Skills', 'activeSkillSet', '2'),
+    viewItems: attr(core, 'Build', 'viewMode', 'ITEMS'),
+    newBuild: '<PathOfBuilding><MCPNewBuild className="Witch" ascendancy="Lich" level="30"/></PathOfBuilding>',
+    newBuildOlderTree: '<PathOfBuilding><MCPNewBuild className="Witch" treeVersion="0_4"/></PathOfBuilding>',
+    // Refused, as a real load does.
+    newBuildNoClass: '<PathOfBuilding><MCPNewBuild className="Wizard" treeVersion="0_3"/></PathOfBuilding>',
+    unknownTree: attr(core, 'Spec', 'treeVersion', '9_9'),
+    notClosed: core.replace('</Skills>', ''),
+  };
+}
+
+/** Where two snapshots differ: "path: a | b", a few of them. */
+function differences(a: unknown, b: unknown, at = '', out: string[] = []): string[] {
+  if (out.length >= 8 || isDeepStrictEqual(a, b)) return out;
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      differences((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], `${at}.${k}`, out);
+    }
+  } else out.push(`${at}: ${JSON.stringify(a)} | ${JSON.stringify(b)}`);
+  return out;
 }
 
 type Row = {
@@ -331,6 +402,96 @@ async function main(): Promise<void> {
     assert((await liveState()) === stateA, 'compare_builds changed the build, undo depth or journal');
     log('PASS');
 
+    log('Test 2b: every build reads as a real load of it in an engine of its own');
+    const releaseXml = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8').trim();
+    const reference = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
+    try {
+      const live = await run(async (s) => bridgeOf(s));
+      const stats = [...compareStatKeys('poe2')];
+      interface SharedState { heapMB: number }
+      const sharedState = (): Promise<SharedState> => live.send<SharedState>({ cmd: 'engineSelfTest', op: 'sharedState' });
+      const fingerprint = (): Promise<string> => live.send({ cmd: 'probe', fingerprint: true }).then((f) => JSON.stringify(f));
+      const whatIfs = (): Promise<string> =>
+        run(async (s) => JSON.stringify(await s.probe({ stats, variants: [{ allocate: [THROUGH_SET2] }, { items: [{ slot: 'Ring 1', itemText: RING }] }, { config: { usePowerCharges: true } }] }),
+          (k, v: unknown) => (/ms$/i.test(k) ? undefined : v)));
+      // The what-ifs first: a full recalculation among them gives the build a new output table.
+      const whatIfsBefore = await whatIfs();
+      const sharedBefore = await sharedState();
+      const fingerprintBefore = await fingerprint();
+      // B, C and X hold weapon sets, attribute switches, charms, gear jewels and runes; `made`: limbs, and choice nodes,
+      // a Weapon Mastery and a campaign reward where this PoB has them.
+      const maker = new BuildSession(reference);
+      const made: Record<string, string> = {};
+      await maker.loadBuild(fixtureXml);
+      await maker.applyChanges({ items: [{ slot: 'Arm 1', itemText: ARM }] });
+      made.limbs = await maker.exportXML();
+      if (campaignRewardsOnTree(env)) {
+        await maker.newBuild({ className: 'Duelist', ascendancy: 'Master at Arms', level: 90 });
+        await maker.allocateNodes([LESSONS], [], { attributes: [{ node: LESSONS, attribute: 'Mutewind' }] });
+        await maker.allocateNodes([MUTEWIND_NODE, REWARD]);
+        await maker.allocateNodes([WEAPON_MASTERY], [], { weaponSet: 1 });
+        made.choices = await maker.exportXML();
+      }
+      const builds: Record<string, string> = {
+        ...otherBuilds(fixtureXml, releaseXml), ...made, A: decodeBuildCode(codeA), B: decodeBuildCode(codeB), C: decodeBuildCode(codeC), X: decodeBuildCode(codeX),
+      };
+      const refused: string[] = [];
+      for (const [name, xml] of Object.entries(builds)) {
+        const [real, read] = await Promise.allSettled([
+          reference.loadBuildXML(xml, name).then(() => reference.send({ cmd: 'compareSnapshot', stats })),
+          live.send({ cmd: 'compareBuild', xml, label: 'source', stats }),
+        ]);
+        assert(real.status === read.status, `${name}: a real load is ${real.status}, compareBuild ${JSON.stringify(read).slice(0, 300)}`);
+        if (real.status === 'rejected' || read.status === 'rejected') {
+          const e = (read as PromiseRejectedResult).reason as Error;
+          assert(e instanceof UserError && /^Path of Building could not load the source build: /.test(e.message), `${name}: ${e.message}`);
+          refused.push(name);
+        } else {
+          const diff = differences(real.value, read.value);
+          assert(diff.length === 0, `${name}: a real load | compareBuild\n  ${diff.join('\n  ')}`);
+          const gems = (read.value as { groups: Array<{ gems: Array<{ name: string }> }> }).groups.flatMap((g) => g.gems.map((gem) => gem.name));
+          if (name === 'secondSkillSet') assert(gems.includes('Spark') && !gems.includes('Lightning Arrow'), `the second skill set is not the one read: ${gems.join()}`);
+        }
+        assert((await fingerprint()) === fingerprintBefore, `${name}: the loaded build changed`);
+      }
+      assert(['unknownTree', 'notClosed', 'newBuildNoClass'].every((n) => refused.includes(n)), `refused: ${refused.join(', ')}`);
+      log(`  ${Object.keys(builds).length} builds; refused on both sides: ${refused.join(', ')}`);
+      const sharedDiff = differences({ ...sharedBefore, heapMB: 0 }, { ...(await sharedState()), heapMB: 0 });
+      assert(sharedDiff.length === 0, `PoB's shared state changed:\n  ${sharedDiff.join('\n  ')}`);
+      assert((await whatIfs()) === whatIfsBefore, 'reading other builds changed the next what-ifs');
+      const heapBefore = (await sharedState()).heapMB;
+      for (let i = 0; i < 20; i++) await run((s) => compareBuilds(engine, s, { source: i % 2 ? codeB : releaseXml }));
+      const heapAfter = (await sharedState()).heapMB;
+      log(`  memory: ${heapBefore.toFixed(0)} -> ${heapAfter.toFixed(0)} MB after 20 comparisons`);
+      assert(heapAfter - heapBefore < 40, `20 comparisons grew the engine by ${(heapAfter - heapBefore).toFixed(0)} MB`);
+      assert((await liveState()) === stateA, 'reading other builds changed the build, undo depth or journal');
+    } finally {
+      await reference.dispose();
+    }
+    log('PASS');
+
+    log('Test 2c: memory after 45 loads');
+    const loads = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
+    try {
+      const heapMB = async (): Promise<number> => (await loads.send<{ heapMB: number }>({ cmd: 'engineSelfTest', op: 'sharedState' })).heapMB;
+      const statsOf = async (xml: string): Promise<unknown> => {
+        await loads.loadBuildXML(xml, 'memory');
+        return loads.send({ cmd: 'getStats' });
+      };
+      const first = [await statsOf(fixtureXml), await statsOf(releaseXml)];
+      const heapBefore = await heapMB();
+      for (let i = 0; i < 45; i++) {
+        const diff = differences(first[i % 2], await statsOf(i % 2 ? releaseXml : fixtureXml));
+        assert(diff.length === 0, `load ${i + 1} gives other stats:\n  ${diff.join('\n  ')}`);
+      }
+      const heapAfter = await heapMB();
+      log(`  memory: ${heapBefore.toFixed(0)} -> ${heapAfter.toFixed(0)} MB`);
+      assert(heapAfter - heapBefore < 150, `45 loads grew the engine by ${(heapAfter - heapBefore).toFixed(0)} MB`);
+    } finally {
+      await loads.dispose();
+    }
+    log('PASS');
+
     log('Test 3: add_sample_builds + community_gap_report with planted gaps');
     const added = (await run(() => addSampleBuilds(engine, store, { sample: SAMPLE, builds: [{ source: codeA, label: 'A' }, { source: codeB, label: 'B' }, { source: codeC, label: 'C' }] }))) as {
       game: string; added: Array<{ id: string }>;
@@ -556,7 +717,7 @@ async function test6Mcp(): Promise<void> {
       meta: { a: { level: number }; b: { level: number } }; tree: { weaponSetNodes?: unknown }; stats: { FireResist?: { delta: number } };
     };
     // On a PoB that keeps campaign rewards on the tree the saved option is ignored (this tree has no reward nodes).
-    assert(cmpOut.stats.FireResist?.delta === (campaignRewardsOnTree(env) ? undefined : 5), 'the temporary engine loads the encoded quest choice');
+    assert(cmpOut.stats.FireResist?.delta === (campaignRewardsOnTree(env) ? undefined : 5), 'the other build has the encoded quest choice');
     assert(cmpOut.meta.a.level === 70 && cmpOut.meta.b.level === 69 && cmpOut.tree.weaponSetNodes !== undefined, `compare_builds over MCP: ${cmp.text.slice(0, 300)}`);
     const add = await call('add_sample_builds', { sample: 'MCP PoE2', builds: [{ source: fixtureXml }, { source: changed }] });
     assert(!add.isError && JSON.parse(add.text).game === 'poe2', `add_sample_builds: ${add.text.slice(0, 300)}`);

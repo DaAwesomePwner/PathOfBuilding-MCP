@@ -8,7 +8,8 @@
  *   at a missing dir and an empty temp config dir — it must complete MCP
  *   initialize, list tools, and return an isError result naming configure_pob_path.
  * Part 3 (needs a real PoB + LuaJIT, else SKIPPED; fails under REQUIRE_POB=1): configure_pob_path → engine
- *   works → config file written → second start finds the saved path → stdin EOF → elicitation.
+ *   works → config file written → second start finds the saved path → stdin EOF → elicitation;
+ *   with POB2_PATH, the engine of the game used last is the one up after a restart.
  *
  * Never touches the real user config: POB_MCP_CONFIG_DIR is always a temp dir.
  */
@@ -25,7 +26,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EngineManager, EngineNotReadyError } from '../src/engine-manager.js';
 import { decodeBuildCode, encodeBuildCode, LuaBridge } from '../src/lua-bridge.js';
-import { resolveAllPaths } from '../src/paths.js';
+import { resolveAllPaths, resolvePoB } from '../src/paths.js';
 import { UserError } from '../src/validation.js';
 import { skipOrFail } from './_skip.js';
 
@@ -714,7 +715,7 @@ function serverEnv(extra: Record<string, string>): Record<string, string> {
 
 async function withServer<T>(
   env: Record<string, string>,
-  fn: (client: Client) => Promise<T>,
+  fn: (client: Client, server: { pid: number; stderr: () => string }) => Promise<T>,
   elicit?: (params: unknown) => { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, string> },
 ): Promise<T> {
   const transport = new StdioClientTransport({ command: process.execPath, args: [builtServer], env, stderr: 'pipe' });
@@ -727,7 +728,7 @@ async function withServer<T>(
   if (elicit) client.setRequestHandler(ElicitRequestSchema, async (req) => elicit(req.params));
   try {
     await client.connect(transport);
-    return await fn(client);
+    return await fn(client, { pid: transport.pid as number, stderr: () => stderr.join('') });
   } catch (e) {
     console.log(`--- server stderr ---\n${stderr.join('')}`);
     throw e;
@@ -787,6 +788,32 @@ async function part2(): Promise<void> {
     const scen = await client.callTool({ name: 'list_scenarios', arguments: {} });
     assert.ok(!(scen as ToolResult).isError, 'static tools still work while unconfigured');
   });
+  // PoE2 used last with neither game found, with no LuaJIT, or broken files: the server still starts and answers.
+  const brokenCases: Array<[string, Record<string, string>, Record<string, string>]> = [
+    ['no PoB', { 'last-game.json': '{"lastGame":"poe2"}' }, { POB_PATH: path.join(os.tmpdir(), 'no-such-pob-dir') }],
+    [
+      'no LuaJIT',
+      { 'last-game.json': '{"lastGame":"poe2"}' },
+      { POB_PATH: makeFakePoB('1.2.3'), POB2_PATH: makeFakePoB('0.2.3', true), LUAJIT_PATH: path.join(os.tmpdir(), 'no-such-luajit') },
+    ],
+    [
+      'broken files',
+      { 'last-game.json': '{"lastGame":"poe2"', 'config.json': '{"version":2,' },
+      { POB_PATH: path.join(os.tmpdir(), 'no-such-pob-dir') },
+    ],
+  ];
+  for (const [what, files, extra] of brokenCases) {
+    const dir = tmp('cfg-');
+    for (const [name, text] of Object.entries(files)) write(path.join(dir, name), text);
+    await withServer(serverEnv({ ...extra, POB_MCP_CONFIG_DIR: dir }), async (client) => {
+      for (const game of ['poe1', 'poe2']) {
+        const r = await client.callTool({ name: 'get_stats', arguments: { game } });
+        assert.equal((r as ToolResult).isError, true, what);
+        assert.match(textOf(r), /configure_pob_path/, what);
+      }
+    });
+    for (const [name, text] of Object.entries(files)) assert.equal(readFileSync(path.join(dir, name), 'utf8'), text, what);
+  }
   log(`PASS 2 (${'tools listed, isError mentions configure_pob_path'})`);
 }
 
@@ -984,6 +1011,65 @@ async function part3(): Promise<void> {
     () => ({ action: 'decline' }),
   );
   log('PASS 3d');
+
+  await part3LastGame(real, fixture);
+}
+
+/** The built server restarted: the engine of the game used last is up without a tool call, and only that one. */
+async function part3LastGame(real: { pobPath: string; luajitPath: string }, poe1Build: string): Promise<void> {
+  let pob2: string;
+  try {
+    if (!process.env.POB2_PATH) throw new Error('POB2_PATH is not set');
+    pob2 = resolvePoB({ game: 'poe2' }).info.dir;
+  } catch (e) {
+    skipOrFail(' part 3e (no PoB-PoE2)', (e as Error).message.split('\n')[0]);
+    return;
+  }
+  log(`3e: the engine of the game used last is warm after a restart (PoB-PoE2 at ${pob2})`);
+  const cfg = tmp('cfg-');
+  const env = serverEnv({ POB_PATH: real.pobPath, POB2_PATH: pob2, LUAJIT_PATH: real.luajitPath, POB_MCP_CONFIG_DIR: cfg });
+  const lastGame = () => JSON.parse(readFileSync(path.join(cfg, 'last-game.json'), 'utf8')).lastGame;
+  const startedLines = (server: { stderr: () => string }) => server.stderr().match(/engine started: Path of Building.*/g) ?? [];
+  /** Wait, without calling a tool, for the engine started in the background; leave a second one time to show up. */
+  const warmed = async (server: { pid: number; stderr: () => string }, poe2: boolean) => {
+    for (let i = 0; i < 300 && startedLines(server).length === 0; i++) await sleep(100);
+    await sleep(500);
+    const lines = startedLines(server);
+    assert.equal(lines.length, 1, `expected one engine started in the background, got: ${lines.join(' | ') || 'none'}`);
+    assert.equal(/for Path of Exile 2/.test(lines[0]), poe2, lines[0]);
+    const pids = bridgePids(server.pid);
+    if (pids) assert.equal(pids.length, 1, `expected one engine process, found [${pids}]`);
+  };
+  const load = async (client: Client, source: string, game: string) => {
+    const r = await client.callTool({ name: 'load_build', arguments: { source } });
+    assert.ok(!(r as ToolResult).isError, textOf(r));
+    assert.equal(JSON.parse(textOf(r)).game, game);
+    assert.equal(lastGame(), game);
+  };
+
+  await withServer(env, async (client, server) => {
+    await warmed(server, false);
+    assert.doesNotMatch(server.stderr(), /Path of Exile 2/, 'PoE2 is not touched while PoE1 was used last');
+    assert.ok(!existsSync(path.join(cfg, 'last-game.json')));
+    await load(client, readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Core.xml'), 'utf8'), 'poe2');
+  });
+  await withServer(env, async (client, server) => {
+    await warmed(server, true);
+    const info = JSON.parse(textOf(await client.callTool({ name: 'get_engine_info', arguments: { game: 'poe2' } })));
+    assert.equal(info.status, 'ready');
+    assert.equal(info.activeGame, null);
+    assert.equal(info.otherEngine.status, 'stopped');
+    // A call without game still runs on PoE1, whose engine boots now.
+    const r = await client.callTool({ name: 'get_stats', arguments: {} });
+    assert.match(textOf(r), /^No build loaded in the PoE1 engine/);
+    assert.equal(startedLines(server).length, 2);
+    await load(client, poe1Build, 'poe1');
+  });
+  await withServer(env, async (_client, server) => {
+    await warmed(server, false);
+    assert.doesNotMatch(server.stderr(), /Path of Exile 2/);
+  });
+  log('PASS 3e');
 }
 
 async function main(): Promise<void> {

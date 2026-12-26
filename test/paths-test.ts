@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { configDir, configFilePath, loadConfig, saveConfig, saveGameConfig } from '../src/config-store.js';
+import { configDir, configFilePath, lastGameFilePath, loadConfig, loadLastGame, saveConfig, saveGameConfig, saveLastGame } from '../src/config-store.js';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { CrashLedger } from '../src/crash-ledger.js';
 import { isNetworkOrDevicePath, normalizeUserPath } from '../src/path-utils.js';
@@ -446,6 +446,120 @@ async function main(): Promise<void> {
     const raw3 = JSON.parse(readFileSync(configFilePath(env2), 'utf8'));
     assert.equal(raw3.pobPath, undefined);
     assert.deepEqual(loadConfig(env2).games, { poe2: { pobPath: '/only2' } });
+  });
+
+  await test('config: a null pobVersion (install without version metadata) survives a save of the other game', () => {
+    const env = { POB_MCP_CONFIG_DIR: tmp('cfg-null-') };
+    const one = { pobPath: '/one', pobVersion: null };
+    saveGameConfig('poe1', one, env);
+    saveGameConfig('poe2', { pobPath: '/two' }, env);
+    const raw = JSON.parse(readFileSync(configFilePath(env), 'utf8'));
+    assert.deepEqual(raw.games.poe1, one);
+    assert.equal(raw.pobVersion, null, 'in the top-level mirror too');
+    assert.deepEqual(loadConfig(env).games.poe1, one);
+  });
+
+  await test('lastGame: saved in its own file, none / invalid / unreadable = poe1, config.json never touched', () => {
+    const env = { POB_MCP_CONFIG_DIR: path.join(tmp('cfg-last-'), 'nested') };
+    const file = lastGameFilePath(env);
+    const raw = () => JSON.parse(readFileSync(file, 'utf8'));
+    // No file: PoE1, and saving PoE1 creates none.
+    assert.equal(loadLastGame(env), 'poe1');
+    saveLastGame('poe1', env);
+    assert.ok(!existsSync(path.dirname(file)), 'saving the default writes nothing');
+    saveLastGame('poe2', env);
+    assert.deepEqual(raw(), { lastGame: 'poe2' });
+    assert.equal(loadLastGame(env), 'poe2');
+    assert.ok(!existsSync(configFilePath(env)), 'no config file is invented');
+    assert.deepEqual(readdirSync(path.dirname(file)), ['last-game.json'], 'no temp file is left');
+    // Configuring either game keeps it, and it leaves the config file (a broken one, or an older version's, too) as it is.
+    saveGameConfig('poe1', { pobPath: '/one', luajitPath: '/lj1' }, env);
+    saveGameConfig('poe2', { pobPath: '/two' }, env);
+    assert.equal(loadLastGame(env), 'poe2');
+    for (const text of [readFileSync(configFilePath(env), 'utf8'), '{"pobPath":"/one"}', '{"version":2,"games":{},}', '']) {
+      writeFileSync(configFilePath(env), text);
+      for (const game of ['poe1', 'poe2'] as const) {
+        saveLastGame(game, env);
+        assert.equal(loadLastGame(env), game);
+      }
+      assert.equal(readFileSync(configFilePath(env), 'utf8'), text);
+    }
+    // The saved value again: the file is not rewritten.
+    const spaced = '{ "lastGame":   "poe2" }';
+    writeFileSync(file, spaced);
+    saveLastGame('poe2', env);
+    assert.equal(readFileSync(file, 'utf8'), spaced);
+    // An invalid value or a broken file is none saved.
+    for (const bad of ['{"lastGame":"poe3"}', '{"lastGame":"POE2"}', '{"lastGame":2}', '{"lastGame":["poe2"]}', '["poe2"]', 'null', '{not json', '']) {
+      writeFileSync(file, bad);
+      assert.equal(loadLastGame(env), 'poe1', bad);
+      saveLastGame('poe1', env);
+      assert.equal(readFileSync(file, 'utf8'), bad);
+      saveLastGame('poe2', env);
+      assert.deepEqual(raw(), { lastGame: 'poe2' });
+    }
+  });
+
+  await test('lastGame: a configuration another server saves meanwhile survives', () => {
+    const env = { POB_MCP_CONFIG_DIR: tmp('cfg-race-') };
+    const file = configFilePath(env);
+    const entry = { pobPath: '/configured' };
+    saveGameConfig('poe1', { pobPath: '/old' }, env);
+    const fs = createRequire(import.meta.url)('node:fs');
+    const rename = fs.renameSync;
+    let raced = 0;
+    try {
+      fs.renameSync = (from: string, to: string) => {
+        // The other server's save lands between this one's read and its rename.
+        if (raced++ === 0) writeFileSync(file, JSON.stringify({ version: 2, ...entry, games: { poe1: entry } }));
+        rename(from, to);
+      };
+      syncBuiltinESMExports();
+      saveLastGame('poe2', env);
+    } finally {
+      fs.renameSync = rename;
+      syncBuiltinESMExports();
+    }
+    assert.equal(raced, 1);
+    assert.deepEqual(loadConfig(env).games.poe1, entry);
+    assert.equal(loadLastGame(env), 'poe2');
+  });
+
+  await test('lastGame: never written in a Path of Building folder, through a link either', () => {
+    const poe2Install = makeFakePoB({ version: '0.28.0' });
+    write(path.join(poe2Install, 'Path of Building-PoE2.exe'), '');
+    assert.equal(inspectPoBInstall(poe2Install, 'poe2').ok, true);
+    for (const install of [makeFakePoB(), makeFakePoB({ layout: 'source' }), poe2Install]) {
+      const link = path.join(tmp('cfg-link-'), 'link');
+      symlinkSync(install, link, process.platform === 'win32' ? 'junction' : 'dir');
+      for (const dir of [install, path.join(install, 'cfg'), path.join(install, 'a', 'b'), path.join(link, 'cfg')]) {
+        const env = { POB_MCP_CONFIG_DIR: dir };
+        const before = readdirSync(install);
+        assert.throws(() => saveLastGame('poe2', env), /Path of Building folder/);
+        assert.deepEqual(readdirSync(install), before, dir);
+        assert.equal(loadLastGame(env), 'poe1');
+      }
+    }
+  });
+
+  await test('lastGame: never written through a link in place of its file or temp file', () => {
+    if (process.platform === 'win32') return console.log('  (file links need extra rights on Windows — skipped)');
+    const install = makeFakePoB();
+    const env = { POB_MCP_CONFIG_DIR: tmp('cfg-filelink-') };
+    const file = lastGameFilePath(env);
+    for (const link of [`${file}.${process.pid}.tmp`, file]) {
+      const kept = path.join(install, 'keep.txt');
+      write(kept, 'keep');
+      rmSync(file, { force: true });
+      symlinkSync(kept, link);
+      const before = readdirSync(install);
+      saveLastGame('poe2', env);
+      assert.equal(readFileSync(kept, 'utf8'), 'keep', link);
+      assert.deepEqual(readdirSync(install), before);
+      assert.equal(loadLastGame(env), 'poe2');
+      assert.deepEqual(readdirSync(env.POB_MCP_CONFIG_DIR), ['last-game.json']);
+      assert.ok(!lstatSync(file).isSymbolicLink());
+    }
   });
 
   // ---------------------------------------------------------------- per-game discovery
