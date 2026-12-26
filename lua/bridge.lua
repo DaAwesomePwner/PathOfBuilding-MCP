@@ -9751,7 +9751,38 @@ gameCompat.bootFilter = false
 STDOUT:write('{"ok":true,"ready":true,"game":"' .. GAME .. '"}\n')
 STDOUT:flush()
 
+-- Compiled code refers to functions PoB makes anew for each calculation, and
+-- through them to that calculation's whole build. PoB's 8 MB of compiled code
+-- overflowed often, which dropped it all; the larger area set above does not,
+-- so on PoE2 each load or recalculation left up to 14 MB behind for good. So
+-- between commands, once the heap has grown this far, collect it, and when
+-- what is in use has grown too, drop the compiled code and collect again (LuaJIT
+-- compiles what it needs anew). Memory only: no result depends on it.
+do
+	local GARBAGE_KB, GROWN_KB = 512 * 1024, 100 * 1024
+	local settledKB
+	local function inUse()
+		collectgarbage()
+		return collectgarbage("count")
+	end
+	function gameCompat.trimMemory()
+		if collectgarbage("count") < (settledKB or 0) + GARBAGE_KB then return end
+		local used = inUse()
+		local jitLib = rawget(_G, "jit")
+		if settledKB and used > settledKB + GROWN_KB then
+			if type(jitLib) == "table" and jitLib.flush then
+				jitLib.flush()
+				used = inUse()
+			end
+			settledKB = used
+		end
+		settledKB = settledKB or used
+	end
+end
+
 while true do
+	-- After the last reply, so no reply waits for it.
+	gameCompat.trimMemory()
 	local line = io.stdin:read("*l")
 	if not line then break end
 	local cmd, pos, decodeErr = dkjson.decode(line, 1, nil)

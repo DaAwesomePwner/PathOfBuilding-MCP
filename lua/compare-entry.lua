@@ -200,17 +200,6 @@ return function(ctx)
 		end
 	end
 
-	-- A comparison leaves up to 100 MB of garbage, and PoB lets garbage grow to
-	-- four times what is in use. A full collection takes about 0.4 s, so it
-	-- runs only once a series of comparisons has left this much.
-	local GARBAGE_KB = 512 * 1024
-	local settledKB
-	local function collect()
-		if collectgarbage("count") < settledKB + GARBAGE_KB then return end
-		collectgarbage()
-		settledKB = collectgarbage("count")
-	end
-
 	-- PoB makes some functions anew for each calculation (its breakdowns), and
 	-- LuaJIT code compiled for one keeps that calculation's whole build in
 	-- memory, some 20 MB. So only the first build read compiles code (what it
@@ -230,7 +219,6 @@ return function(ctx)
 	-- new_build request reads a passive tree for that) and puts PoB's shared
 	-- state back, whether it raises or not. Returns what `fn` returns.
 	function M.run(fn)
-		settledKB = settledKB or collectgarbage("count")
 		local before = ctx.fingerprint()
 		local output = build.calcsTab.mainOutput
 		local restore = shieldSharedState()
@@ -238,7 +226,6 @@ return function(ctx)
 		local ok, result = pcall(fn)
 		releaseCompiler()
 		restore()
-		collect()
 		local difference = ctx.fingerprintDiff(before, ctx.fingerprint())
 		if ctx.testFault("compareRestoreInexact") then difference = "test fault" end
 		if difference or build.calcsTab.mainOutput ~= output then

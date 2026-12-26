@@ -36,6 +36,8 @@
 //      missing sections, saved views); what a real load refuses is refused.
 //      The loaded build and PoB's own state stay as they are, and 20
 //      comparisons do not grow the engine's memory.
+//   2c. Loading builds again and again does not grow the engine's memory (the
+//      bridge's trimMemory) and the numbers stay the same.
 //   3. add_sample_builds + community_gap_report: every planted gap (gear,
 //      charm, jewel, support, other skill, main-tree and weapon-set
 //      notables, attribute choice, config) with its share; the weapon set
@@ -465,6 +467,28 @@ async function main(): Promise<void> {
       assert((await liveState()) === stateA, 'reading other builds changed the build, undo depth or journal');
     } finally {
       await reference.dispose();
+    }
+    log('PASS');
+
+    log('Test 2c: memory after 45 loads');
+    const loads = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
+    try {
+      const heapMB = async (): Promise<number> => (await loads.send<{ heapMB: number }>({ cmd: 'engineSelfTest', op: 'sharedState' })).heapMB;
+      const statsOf = async (xml: string): Promise<unknown> => {
+        await loads.loadBuildXML(xml, 'memory');
+        return loads.send({ cmd: 'getStats' });
+      };
+      const first = [await statsOf(fixtureXml), await statsOf(releaseXml)];
+      const heapBefore = await heapMB();
+      for (let i = 0; i < 45; i++) {
+        const diff = differences(first[i % 2], await statsOf(i % 2 ? releaseXml : fixtureXml));
+        assert(diff.length === 0, `load ${i + 1} gives other stats:\n  ${diff.join('\n  ')}`);
+      }
+      const heapAfter = await heapMB();
+      log(`  memory: ${heapBefore.toFixed(0)} -> ${heapAfter.toFixed(0)} MB`);
+      assert(heapAfter - heapBefore < 150, `45 loads grew the engine by ${(heapAfter - heapBefore).toFixed(0)} MB`);
+    } finally {
+      await loads.dispose();
     }
     log('PASS');
 
