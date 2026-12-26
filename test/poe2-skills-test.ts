@@ -735,6 +735,11 @@ async function test9Mcp(): Promise<void> {
     assert(listed.groups[MAIN - 1].supportGems[0].family === 'Pierce', 'support family over MCP');
     const gem = await call('lookup_gem', { name: 'Pierce III' });
     assert(gem.tier === 3 && gem.game === undefined, `lookup_gem: ${JSON.stringify(gem)}`);
+    // A skill only items grant is described, but is still no gem.
+    const sigil = await call('lookup_gem', { name: 'sigil of power' });
+    assert(sigil.name === 'Sigil of Power' && sigil.grantedSkill === true && sigil.grantedBy === 'item' && sigil.stats.length > 3, `lookup_gem: ${JSON.stringify(sigil)}`);
+    const asGem = await raw('swap_gem', { skillGroupIndex: MAIN, gemIndex: 1, newGemName: 'Sigil of Power' });
+    assert(asGem.isError && /Unrecognised gem name 'Sigil of Power'/.test(asGem.text), `swap_gem: ${asGem.text}`);
     const set = await call('set_main_skill', { group: MAIN, statSet: 'Projectile' });
     assert(set.status === 'set' && set.game === 'poe2' && set.statSet?.label === 'Projectile', `set_main_skill: ${JSON.stringify(set).slice(0, 300)}`);
     const same = await call('set_main_skill', { group: MAIN, statSet: 1 });

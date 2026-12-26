@@ -57,6 +57,12 @@ function gameCompat.overrideName(id) return id end
 function gameCompat.noPathReason(_node) return "" end
 -- The option chosen on an allocated choice node, for reports (PoE2).
 function gameCompat.choiceOf(_node) return nil end
+-- The options of an attribute or choice node (PoE2) for get_passive_tree's
+-- `nodes`, and its own stats while no option is chosen; nil for any other node.
+function gameCompat.nodeOptions(_node) return nil end
+-- Whether PoB's gem search leaves out this gem entry, as a skill only an item
+-- or a passive grants (PoE2; PoB 1's gem entries are all gems).
+function gameCompat.isGrantedGem(_gemData) return false end
 -- Whether a choice node (PoE2) has an option granting a skill.
 function gameCompat.choiceGrantsSkill(_node) return false end
 -- Refuses a PoE1-only feature on PoE2 with `message` (a user error); a no-op
@@ -7425,6 +7431,17 @@ do
 	DISPATCH.probeCommit = { handler = function(cmd) return probe.probeCommit(cmd) end }
 	-- apply_changes: one probe variant applied for real and kept.
 	DISPATCH.applyChanges = { handler = function(cmd) return probe.applyChanges(cmd) end }
+
+	-- lookup_gem and get_passive_tree's `nodes`: lookupGem, lookupNodes.
+	dofile(bridgeDir .. "/lookups.lua")({
+		gameCompat = gameCompat,
+		DISPATCH = DISPATCH,
+		userError = userError,
+		findGemByName = findGemByName,
+		describeGemData = describeGemData,
+		describeTreeNode = describeTreeNode,
+		nodeBatch = nodeBatch,
+	})
 
 	-- compare_builds: everything the comparison of two builds reads, in one
 	-- read-only call: build info, the `stats` keys (as `probe` reads the

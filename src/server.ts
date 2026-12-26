@@ -499,8 +499,14 @@ tools.engine<Record<string, never>>(
 // Phase 4 tools: passive tree analysis
 // ---------------------------------------------------------------------------
 
-/** get_passive_tree's default: node stats only for keystones, notables and masteries (their chosen effect). */
+/**
+ * get_passive_tree's default: node stats only for keystones, notables and
+ * masteries (their chosen effect); with `nodes` only what was looked up.
+ */
 function compactTree(tree: PassiveTreeInfo): unknown {
+  if (tree.nodeLookup) {
+    return { summary: tree.summary, nodeLookup: tree.nodeLookup, ...(tree.masteryOptions ? { masteryOptions: tree.masteryOptions } : {}) };
+  }
   const named = (n: { id: number; name: string; stats?: string[] }) => ({ id: n.id, name: n.name, stats: n.stats ?? [] });
   return {
     summary: tree.summary,
@@ -520,14 +526,21 @@ function compactTree(tree: PassiveTreeInfo): unknown {
   };
 }
 
-tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }>(
+tools.engine<{ detail?: 'summary' | 'full'; nodes?: Array<string | number>; masteries?: Array<string | number> }>(
   'get_passive_tree',
   {
     description:
       'Passive tree of the build: point counts, class, keystones and notables with their stats, and every allocated node with its id. ' +
+      'With `nodes`: what those passives do, allocated or not (`nodeLookup`: stats, anoint recipe, options); the lists of allocated nodes, keystones and notables are then left out unless `detail` is "full". ' +
       'With `masteries`: the effects each of those masteries offers, with the effect ids other tools take (`takenBy`: already chosen on another mastery). PoE2: points per weapon set, and the attribute or option chosen on nodes.',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives the stats of every node.'),
+      nodes: z
+        .array(z.union([z.number().int(), z.string().min(1)]))
+        .min(1)
+        .max(20)
+        .optional()
+        .describe("Ids or exact names of any passives on the build's tree version."),
       masteries: z
         .array(z.union([z.number().int(), z.string().min(1)]))
         .min(1)
@@ -536,8 +549,8 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
         .describe('[PoE1 only] Ids or names, e.g. "Life Mastery".'),
     },
   },
-  async ({ detail, masteries }, session) => {
-    const tree = await session.getPassiveTree(masteries);
+  async ({ detail, nodes, masteries }, session) => {
+    const tree = await session.getPassiveTree(masteries, nodes);
     return detail === 'full' ? tree : compactTree(tree);
   },
 );
@@ -878,13 +891,14 @@ tools.engine<{ name: string }>(
   {
     description:
       'What a gem does: description, stat lines at its natural maximum level (quality 0), tags, requirements, active or support. ' +
+      'Also finds skills only an item or a passive grants (`grantedSkill`, `grantedBy`; stats at `statsLevel` where given); those are no gems, so no other tool can socket them. ' +
       'PoE2: also the support family (only one support of a family works in a group), stat sets and Spirit reservation.',
     inputSchema: {
-      name: z.string().min(1).describe('Name or abbreviation ("Mlts" finds Multistrike).'),
+      name: z.string().min(1).describe('Name or abbreviation ("Mlts" finds Multistrike); for a granted skill its exact name or effect id.'),
     },
   },
   async ({ name }, session) => {
-    return session.getGemByName(name, true);
+    return session.lookupGem(name);
   },
 );
 

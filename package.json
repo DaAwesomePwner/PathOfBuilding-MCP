@@ -80,7 +80,8 @@
     "test:tree-plan": "tsx test/tree-plan-test.ts",
     "test:item-data": "tsx test/item-data-test.ts",
     "test:slot-search": "tsx test/slot-search-test.ts",
-    "test:poe2-slot-search": "tsx test/poe2-slot-search-test.ts"
+    "test:poe2-slot-search": "tsx test/poe2-slot-search-test.ts",
+    "test:lookups": "tsx test/lookups-test.ts"
   },
   "repository": {
     "type": "git",
