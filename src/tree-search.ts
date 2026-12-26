@@ -205,7 +205,7 @@ function capFallbacks(
         nodeName: c.name,
         points: c.points,
         ...(est !== undefined ? { minLossEstimate: est } : {}),
-        reason: `needs a full recalculation (${c.fallback}); at most ${MAX_SEARCH_FALLBACKS} such nodes, ${which}, are evaluated per call`,
+        reason: `needs a full recalculation (${c.fallback}); at most ${MAX_SEARCH_FALLBACKS} such what-ifs, ${which}, are run per call`,
       };
     }),
   };

@@ -141,9 +141,6 @@ function gameCompat.finishAllocations(_spec, _opts, _before) end
 -- weapon-set and attribute changes of nodes allocated before, and the tree
 -- state a crash replay reproduces exactly).
 function gameCompat.allocReport(_result, _before, _opts) end
--- Why the calculator cannot reproduce allocating `set` under `opts` exactly
--- (PoE2: a main-tree path through weapon-set nodes), or nil.
-function gameCompat.allocFallbackReason(_set, _opts) return nil end
 -- The node set the calculator reads for allocating `set`, the path of node
 -- `target` (PoE2: copies with the weapon set and the chosen attributes
 -- applied); PoE1: `set` itself.
@@ -235,7 +232,8 @@ package.cpath = POB_PATH .. "/?.dll;"
 -- PoB 2.68+ uses compound assignments (`count += 1`) that only PoB's patched
 -- LuaJIT parses. Every PoB file is loaded through this loadfile, which tries the
 -- file as-is first and rewrites compound assignments only when that fails to
--- parse. Nothing is written to the PoB install; the rewrite happens in memory.
+-- parse. Nothing is written to the PoB install; a rewritten file is kept for the
+-- next boot only in the server's own cache folder (POB_MCP_REWRITE_CACHE).
 local pobLoadfile
 do
 	local bridgeDir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."

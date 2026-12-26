@@ -201,8 +201,8 @@ None gives wrong numbers today.
   state switch and classifies each candidate chunk twice; the 40 s budget can
   overrun by one 100-candidate chunk.
 - **`compare_builds`.** An item inactive on both sides is not marked; the
-  "PoB applying an update" check before the temporary engine starts is
-  untested; an engine-swap carry that fails can return a `buildCode` wrapping
+  "PoB applying an update" check before the sample tools' temporary engine
+  starts is untested; an engine-swap carry that fails can return a `buildCode` wrapping
   `<MCPNewBuild/>` (only this server can load it).
 - **`build_item`.** Essences, fossils, veiled and eldritch-specific crafting
   are not modelled (eldritch implicits can be passed as lines); more than one
