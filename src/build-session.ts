@@ -3,6 +3,7 @@ import type { WeaponSet } from './poe2-tree.js';
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
 import { BuildInfo, EngineCommandError, FixedCampaignReward, LuaBridge, Stats } from './lua-bridge.js';
+import { normalizeCalcs, type SkillCalcs } from './compare-calcs.js';
 import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
@@ -1279,7 +1280,8 @@ export class BuildSession {
         cmd: 'getSkillBreakdown',
         index: skillIndex,
       });
-      return result.breakdown;
+      const { calcs, ...breakdown } = result.breakdown;
+      return { ...breakdown, ...(calcs ? { calcs: normalizeCalcs(calcs) } : {}) };
     });
   }
 
@@ -3805,6 +3807,8 @@ export interface GemDescription {
   enabled?: boolean;
   count?: number;
   isActive?: boolean;
+  /** `activeGem` only: the selected active skill's name (one gem can grant several). */
+  skill?: string;
 }
 
 export interface SkillBreakdown {
@@ -3818,6 +3822,10 @@ export interface SkillBreakdown {
   activeGem: GemDescription | null;
   gems: GemDescription[];
   stats?: Record<string, number | string | boolean | null | undefined> | null;
+  /** The main group only: what Path of Building's calculation of the main skill used. */
+  calcs?: SkillCalcs;
+  /** Another group: why it has no stats and calcs. */
+  note?: string;
 }
 
 export interface ItemModLine {
