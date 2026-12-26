@@ -46,8 +46,9 @@ import {
   STATS, assert, log, assertSameStats, specState, fingerprint, state, assertSameState, weaponSets, overrides, expectUserError, undoAndReplay, assertParity,
 } from './_poe2-tree-state.js';
 import type { ProbeVariant } from '../src/probe.js';
-import { MAX_SEARCH_COPIES } from '../src/tree-search.js';
-import { assertComparisonsApart, assertWholeOutputParity, randomTreeChange, seededPick, treeCandidates, untouchedState, wholeOutputBridge } from './probe-test.js';
+import { MAX_PLAN_FALLBACKS } from '../src/tree-plan.js';
+import { MAX_SEARCH_COPIES, MAX_SEARCH_FALLBACKS } from '../src/tree-search.js';
+import { assertComparisonsApart, assertFullRecalcStats, assertNewStatParity, assertWholeOutputParity, randomTreeChange, seededPick, treeCandidates, untouchedState, wholeOutputBridge, withLateFallbacks } from './probe-test.js';
 import { setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
@@ -289,6 +290,12 @@ export async function test3bTreeCopy(): Promise<void> {
   const bridge = await wholeOutputBridge(env.paths, 'poe2');
   try {
     const session = await primedSession(bridge);
+    // A minion skill in place of a group's gems: the output gets a Minion table.
+    const pair = [NOTABLE, ATTRIBUTE_NODE];
+    await assertNewStatParity(session, 'a minion appears',
+      { allocate: pair, gems: [{ op: 'clear', group: 2 }, { op: 'add', group: 2, name: 'Raging Spirits' }], mainSkill: { group: 2 } }, 'Minion:Life');
+    const left = await assertFullRecalcStats(session, { allocate: pair }, () => session.allocateNodes(pair));
+    log(`  a stat only the variant has is compared; ${left} stats only a full recalculation gives take one`);
     // Two Time-Lost jewels (radius jewels) in tree sockets.
     const jewel = ['Rarity: RARE', 'Test Lost', 'Time-Lost Ruby', 'Radius: Large', 'Implicits: 0', '40% increased Effect of Small Passive Skills in Radius',
       'Notable Passive Skills in Radius also grant 7% increased Evasion Rating', 'Small Passive Skills in Radius also grant 3% increased maximum Life'].join('\n');
@@ -401,6 +408,26 @@ async function test3cSearchCap(bridge: LuaBridge): Promise<void> {
   assert(Math.max(...kept.map((n) => n.points)) <= Math.min(...res.skipped.map((s) => s.points)), 'the nodes with the fewest points come first');
   assertSameState('after the capped search', await state(session, bridge), before);
   log(`  ${listed.length} candidates, ${copies.length} on the copy: ${res.evaluated} evaluated, ${res.skipped.length} skipped, ${ms} ms`);
+
+  // A stat the calculator does not give: the same candidates need a full
+  // recalculation each, which the search and the plan budget as such.
+  const stat = 'WeaponSetPassivePoints';
+  const own = listed.length - copies.length;
+  let slow!: typeof res;
+  const ran = await withLateFallbacks(bridge, () => false, async () => { slow = await session.findBestNextNodes(5000, stat, false, 10); });
+  assert(ran > 0 && ran <= MAX_SEARCH_FALLBACKS, `find_best ${stat}: ${ran} full recalculations, at most ${MAX_SEARCH_FALLBACKS}`);
+  assert(slow.evaluated === slow.rankings.length && slow.evaluated + slow.skipped.length === listed.length && slow.evaluated <= own + MAX_SEARCH_FALLBACKS,
+    `find_best ${stat}: evaluated ${slow.evaluated}, ranked ${slow.rankings.length}, skipped ${slow.skipped.length} of ${listed.length}`);
+  assert(slow.skipped.every((s) => s.reason.includes(`does not give ${stat} as a full recalculation does`)), `find_best ${stat}: reason ${slow.skipped[0]?.reason}`);
+  // (The constraint always holds; it makes the plan read the stat at every step.)
+  let plan!: Awaited<ReturnType<BuildSession['planPassivePoints']>>;
+  const planned = await withLateFallbacks(bridge, () => false, async () => {
+    plan = await session.planPassivePoints({ points: 6, maxPathCost: 2, constraints: [{ stat, min: 0 }] });
+  });
+  assert(planned === MAX_PLAN_FALLBACKS, `plan with ${stat}: ${planned} full recalculations, at most ${MAX_PLAN_FALLBACKS}`);
+  assert((plan.skippedSlow ?? 0) > 0 && plan.truncated?.some((t) => t.includes(`does not give ${stat}`)), `plan with ${stat}: skipped ${plan.skippedSlow}, ${plan.truncated}`);
+  assertSameState('after the searches with a stat of a full recalculation', await state(session, bridge), before);
+  log(`  ${stat}: find_best ${ran} full recalculations, ${slow.skipped.length} skipped; plan ${planned}`);
   log('  ok');
 }
 

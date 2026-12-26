@@ -162,6 +162,12 @@ export interface ProbeRequest {
   useFullDPS?: boolean;
   /** Also report `orphans` per variant (simulate_passive_change). */
   connectivity?: boolean;
+  /**
+   * The most full recalculations this call may run (at most
+   * MAX_FALLBACK_VARIANTS): a search's own budget. Variants past it come back
+   * with `notMeasured`, those the classify pass found first in line.
+   */
+  maxFallbacks?: number;
   variants: ProbeVariant[];
 }
 
@@ -182,6 +188,8 @@ export interface ProbeVariantResult {
   /** The variant needed a full recalculation (applied, recalculated and restored); why. */
   fallback?: boolean;
   fallbackReason?: string;
+  /** Not run (`error` says so too): the reason it needs a full recalculation, with the call's limit of those used up. */
+  notMeasured?: string;
   error?: string;
   /** The variant's input was refused (bad node, item, gem or config); the other variants still ran. */
   userError?: boolean;
@@ -466,7 +474,8 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
       if (Array.isArray(raw.ignoredMods) && raw.ignoredMods.length > 0) ignoredMods.set(i, raw.ignoredMods);
     });
   }
-  checkFallbackCap(fallbacks.length);
+  // (A caller with a budget of its own gets the rest back as not measured.)
+  if (request.maxFallbacks === undefined) checkFallbackCap(fallbacks.length);
   if (base === undefined) {
     // No variant reached the engine: a variant-less probe only reads the base.
     base = (await deps.send<{ ok: true; base: Stats }>({ cmd: 'probe', stats: request.stats, variants: [] })).base;
@@ -495,10 +504,12 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
 
   // The run pass can find fallbacks the classify pass did not: those beyond the
   // cap fail alone, the measured variants stay.
+  const limit = Math.min(MAX_FALLBACK_VARIANTS, request.maxFallbacks ?? MAX_FALLBACK_VARIANTS);
   for (const [n, fallback] of fallbacks.entries()) {
-    results[fallback.index] = n < MAX_FALLBACK_VARIANTS
+    const reason = fallback.reason ?? 'the calculator cannot reproduce it';
+    results[fallback.index] = n < limit
       ? await runFallback(deps, variants[fallback.index], request, fallback)
-      : failed(new UserError(`not measured: needs a full recalculation (${fallback.reason}); at most ${MAX_FALLBACK_VARIANTS} are allowed per call`));
+      : { ...failed(new UserError(`not measured: needs a full recalculation (${reason}); at most ${limit} are allowed per call`)), notMeasured: reason };
   }
 
   for (const [i, lines] of ignoredMods) {

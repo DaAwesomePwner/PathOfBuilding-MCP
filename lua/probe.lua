@@ -1515,6 +1515,47 @@ return function(ctx)
 		end
 	end
 
+	-- Why a variant on the copy of the tree needs a full recalculation for the
+	-- requested stats `keys` (one the calculator does not give as a full
+	-- recalculation does), or nil: a function that finds out on its first call,
+	-- so a command with no such variant builds no calculator for it.
+	local function copyStatReason(keys)
+		local known, reason = false, nil
+		return function()
+			if known then return reason end
+			known = true
+			local function because(key) return "Path of Building's calculator does not give " .. key .. " as a full recalculation does" end
+			for _, key in ipairs(keys) do
+				if fullRecalcStat(key) then
+					reason = because(key)
+					return reason
+				end
+			end
+			local _, calcBase = build.calcsTab:GetMiscCalculator()
+			local base, calcStats = readStats(build.calcsTab.mainOutput or { }, keys, false), readStats(calcBase or { }, keys, false)
+			for _, key in ipairs(keys) do
+				local a, b = base[key], calcStats[key]
+				if b ~= jsonNull and a ~= b and not (type(a) == "number" and type(b) == "number"
+					and (a ~= a and b ~= b or math.abs(a - b) <= 1e-9 * math.max(math.abs(a), math.abs(b)))) then
+					reason = because(key)
+					return reason
+				end
+			end
+			return nil
+		end
+	end
+
+	-- Why a checked variant needs a full recalculation, as far as is known
+	-- before it is applied, or nil; `statReason` is copyStatReason(keys).
+	local function recalcReason(checked, statReason)
+		if checked.fallbackReason or not checked.copied then return checked.fallbackReason end
+		local reason = statReason()
+		if reason and #checked.modLines > 0 then
+			userError("modLines cannot be combined with a change that needs a full recalculation (" .. reason .. ")")
+		end
+		return reason
+	end
+
 	-- For a variant that takes the copy of the tree, how many times PoB rebuilds
 	-- the tree's paths for it at most (the caller sizes its commands by it).
 	local function treeSteps(checked)
@@ -1645,15 +1686,21 @@ return function(ctx)
 		end
 		if cmd.useFullDPS ~= nil and type(cmd.useFullDPS) ~= "boolean" then userError("useFullDPS must be a boolean") end
 		local useFullDPS = cmd.useFullDPS
+		local statReason = copyStatReason(keys)
 		if cmd.classifyOnly then
 			-- Validate and classify only (nothing is computed or changed).
 			local results = { }
 			for i, variant in ipairs(variants) do
-				local ok, res = pcall(checkVariant, variant)
+				local reason = nil
+				local ok, res = pcall(function()
+					local checked = checkVariant(variant)
+					reason = recalcReason(checked, statReason)
+					return checked
+				end)
 				if not ok then
 					results[i] = variantErrorResult(res)
-				elseif res.fallbackReason then
-					results[i] = { fallback = true, reason = res.fallbackReason, treeOnly = res.treeOnly or nil }
+				elseif reason then
+					results[i] = { fallback = true, reason = reason, treeOnly = res.treeOnly or nil }
 				else
 					results[i] = { fallback = false, treeSteps = treeSteps(res) }
 				end
@@ -1677,19 +1724,6 @@ return function(ctx)
 		-- will not roll Full DPS up, so runFast does (see the header).
 		local rollUpHere = not nullFullDPS and calcBase ~= nil and calcBase.FullDPS == nil
 
-		-- Variants on the copy of the tree need a full recalculation for a
-		-- requested stat the calculator does not give as one does.
-		local differs = nil
-		local calcStats = readStats(calcBase or { }, keys, false)
-		for _, key in ipairs(keys) do
-			local a, b = base[key], calcStats[key]
-			if fullRecalcStat(key) or b ~= jsonNull and a ~= b and not (type(a) == "number" and type(b) == "number"
-				and (a ~= a and b ~= b or math.abs(a - b) <= 1e-9 * math.max(math.abs(a), math.abs(b)))) then
-				differs = "Path of Building's calculator does not give " .. key .. " as a full recalculation does"
-				break
-			end
-		end
-
 		local before = fingerprint()
 		local cache = GlobalCache.cachedData.CALCULATOR
 		local savedCache = { }
@@ -1701,10 +1735,8 @@ return function(ctx)
 			for i, variant in ipairs(variants) do
 				local ok, res = pcall(function()
 					local checked = checkVariant(variant)
-					if checked.fallbackReason then
-						return { fallback = true, reason = checked.fallbackReason, treeOnly = checked.treeOnly or nil }
-					end
-					if checked.copied and differs then return { fallback = true, reason = differs } end
+					local reason = recalcReason(checked, statReason)
+					if reason then return { fallback = true, reason = reason, treeOnly = checked.treeOnly or nil } end
 					checked.connectivity = cmd.connectivity == true
 					return runFast(checked, calcFunc, keys, useFullDPS, nullFullDPS, rollUpHere)
 				end)
@@ -1747,7 +1779,8 @@ return function(ctx)
 	--     node, then the nodes that depend on it (what `deallocate` removes).
 	-- `points` is what the variant's pointsAdded / pointsRemoved will be and
 	-- `fallback` the reason it needs a full recalculation, if it does;
-	-- `treeSteps` is set when it takes the copy of the tree instead.
+	-- `treeSteps` is set when it takes the copy of the tree instead (`stats`:
+	-- the stats its variant will be asked for; one of them can rule the copy out).
 	-- `names` maps every listed node id to its name.
 	function M.listCandidates(cmd)
 		local spec = build.spec
@@ -1758,6 +1791,7 @@ return function(ctx)
 		-- PoE2: the weapon set the candidates go in, and the attribute their
 		-- paths' attribute nodes get (`attribute`; PoB's default otherwise).
 		local treeOpts = ctx.gameCompat.treeOptions({ weaponSet = cmd.weaponSet, attribute = cmd.attribute })
+		local statReason = copyStatReason(statKeyList(cmd.stats))
 		local out, named, names = { }, { }, { }
 		local function name(node)
 			if not named[node.id] then
@@ -1805,6 +1839,7 @@ return function(ctx)
 					if type(line) == "string" then sd[#sd + 1] = line end
 				end
 				local reason, takesCopy = oneChange(spec, set, adding, losesMore)
+				if takesCopy and not reason then reason = statReason() end
 				out[#out + 1] = {
 					id = node.id, name = node.dn or "", type = node.type, stats = sd, nodes = ids, points = points,
 					fallback = reason, treeSteps = not reason and takesCopy and 1 or nil,

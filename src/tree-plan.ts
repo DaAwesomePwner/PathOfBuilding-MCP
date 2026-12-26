@@ -312,6 +312,8 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
   let fallbackBudget = MAX_PLAN_FALLBACKS;
   let evaluated = 0;
   let skippedSlow = 0;
+  /** Why the first candidate left out needs a full recalculation. */
+  let skippedReason: string | undefined;
   const truncated = new Set<string>();
   const names = new Map<number, string>();
 
@@ -430,7 +432,7 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
     for (let i = 0; i < all.length; i += CLASSIFY_CHUNK) {
       checkTime();
       const chunk = all.slice(i, i + CLASSIFY_CHUNK);
-      const res = await deps.send<{ results?: unknown }>({ cmd: 'probe', classifyOnly: true, variants: chunk.map(variantOf) });
+      const res = await deps.send<{ results?: unknown }>({ cmd: 'probe', classifyOnly: true, stats: keys, variants: chunk.map(variantOf) });
       const results = array<{ error?: string; userError?: boolean; fallback?: boolean; reason?: string; treeSteps?: number }>(res.results);
       chunk.forEach((c, j) => {
         const r = results[j] ?? {};
@@ -447,28 +449,40 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
         }
       });
     }
+    // Results by candidate. The quick ones run with no full recalculation
+    // allowed: one that turns out to need it joins the slow ones, before the caps.
+    const measured = new Map<Candidate, ProbeVariantResult>();
+    const measure = async (candidates: Candidate[], maxFallbacks: number): Promise<void> => {
+      for (const chunk of planChunks(candidates)) {
+        checkTime();
+        const res = await deps.probe({ stats: keys, maxFallbacks, variants: chunk.map(variantOf) });
+        chunk.forEach((c, j) => measured.set(c, res.results[j]));
+      }
+    };
+    await measure(fast, 0);
+    for (const [c, r] of [...measured]) {
+      if (r.notMeasured === undefined) continue;
+      measured.delete(c);
+      c.fallback = r.notMeasured;
+      c.treeSteps = undefined;
+      slow.push(c);
+    }
     slow.sort((a, b) => a.points - b.points || a.id - b.id || (a.mastery?.effect ?? 0) - (b.mastery?.effect ?? 0));
     const slowCap = Math.max(0, Math.min(MAX_SEARCH_FALLBACKS, fallbackBudget));
     if (slow.length > slowCap) {
       skippedSlow += slow.length - slowCap;
+      skippedReason ??= slow[slowCap].fallback;
       truncated.add(
-        `candidates needing a full recalculation (cluster jewel or skill-granting nodes, masteries in a timeless jewel's radius, ...) were capped at ${MAX_SEARCH_FALLBACKS} per step and ${MAX_PLAN_FALLBACKS} per plan, fewest points first; skippedSlow counts the others`,
+        `candidates needing a full recalculation (cluster jewel or skill-granting nodes, masteries in a timeless jewel's radius, ...; here e.g.: ${skippedReason}) were capped at ${MAX_SEARCH_FALLBACKS} per step and ${MAX_PLAN_FALLBACKS} per plan, fewest points first; skippedSlow counts the others`,
       );
     }
     const keptSlow = slow.slice(0, slowCap);
     fallbackBudget -= keptSlow.length;
-    const kept = [...fast, ...keptSlow];
-    const results: ProbeVariantResult[] = [];
-    for (const chunk of planChunks(kept)) {
-      checkTime();
-      const res = await deps.probe({ stats: keys, variants: chunk.map(variantOf) });
-      results.push(...res.results);
-    }
-    evaluated += kept.length;
+    await measure(keptSlow, keptSlow.length);
+    evaluated += measured.size;
     const current = value(s.stats!);
     const ranked: Ranked[] = [];
-    kept.forEach((cand, i) => {
-      const r = results[i];
+    measured.forEach((r, cand) => {
       if (r.error !== undefined) {
         if (r.userError) return;
         throw new Error(`plan_passive_points: evaluating node ${cand.id} (${cand.name}) failed: ${r.error}`);

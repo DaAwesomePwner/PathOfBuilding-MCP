@@ -108,6 +108,7 @@ async function test2OptionNodes(bridge: LuaBridge): Promise<void> {
 
   // Switching drops the old option's node; undo and a crash replay are exact.
   const change = () => session.setAttributeNodes([{ node: LESSONS, attribute: 'Redblade' }]);
+  await assertParity(session, bridge, base, 'switched choice', { attributes: [{ node: LESSONS, attribute: 'Redblade' }] }, true);
   const switched = await change();
   assert(switched.removed?.some((n) => n.id === MUTEWIND_NODE), `removed: ${JSON.stringify(switched)}`);
   const committed = await state(session, bridge);

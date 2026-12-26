@@ -1083,14 +1083,16 @@ export class BuildSession {
    * How probe() would run each variant, without running any (the bridge's
    * `probe` classifyOnly pass: validation only, nothing computed or changed):
    * `fallback` (a full recalculation) or refused (`error`, `userError`).
+   * `stats`: those the variants will be asked for (one the calculator does
+   * not give exactly rules the copy of the tree out).
    * Names resolve as in probeNamed. community_gap_report budgets its full
    * recalculations with it.
    */
-  async classifyProbe(variants: NamedProbeVariant[]): Promise<ProbeClass[]> {
-    return this.withLock(() => this.classifyProbeUnlocked(variants));
+  async classifyProbe(variants: NamedProbeVariant[], stats: string[] = []): Promise<ProbeClass[]> {
+    return this.withLock(() => this.classifyProbeUnlocked(variants, undefined, stats));
   }
 
-  private async classifyProbeUnlocked(variants: NamedProbeVariant[], itemMode?: 'plain'): Promise<ProbeClass[]> {
+  private async classifyProbeUnlocked(variants: NamedProbeVariant[], itemMode?: 'plain', stats: string[] = []): Promise<ProbeClass[]> {
     const resolver = new NodeNameResolver((command) => this.bridge.send(command));
     const out: ProbeClass[] = new Array(variants.length);
     const toEngine: number[] = [];
@@ -1110,7 +1112,7 @@ export class BuildSession {
         cmd: 'probe',
         ...(itemMode !== undefined ? { itemMode } : {}),
         classifyOnly: true,
-        stats: [],
+        stats,
         variants: chunk.map((i) => checked[i]),
       });
       chunk.forEach((i, j) => {

@@ -34,6 +34,11 @@
 // attribute nodes; an attribute node itself is tried as Strength, Dexterity
 // and Intelligence (unless `attribute` is given) and ranked by the best,
 // which its ranking names.
+// Some reasons for a full recalculation show only once a variant was applied
+// or calculated (a jewel over its limit, passives an item grants, ...). The
+// other what-ifs therefore run with no full recalculation allowed, and a
+// candidate that turns out to need one joins the slow ones before they are
+// capped, so a search never runs more of them than the cap.
 // The build never changes; nothing is pushed to the undo stack or the
 // journal. Callers hold the session lock.
 
@@ -155,8 +160,9 @@ async function listCandidates(
   kind: 'allocate' | 'deallocate',
   maxPoints?: number,
   treeOpts: SearchTreeOptions = {},
+  stats?: string[],
 ): Promise<{ candidates: Candidate[]; refs: (ids: number[]) => NodeRef[] }> {
-  const res = await deps.send<{ nodes: unknown; names: unknown }>({ cmd: 'probe', candidates: kind, maxPoints, ...searchTreeFields(treeOpts) });
+  const res = await deps.send<{ nodes: unknown; names: unknown }>({ cmd: 'probe', candidates: kind, maxPoints, stats, ...searchTreeFields(treeOpts) });
   // The engine's JSON encoder writes an empty list as {}.
   const candidates = (Array.isArray(res.nodes) ? res.nodes : []) as Candidate[];
   for (const c of candidates) {
@@ -168,17 +174,31 @@ async function listCandidates(
 }
 
 /**
+ * How many of `sorted` run, from the start, when each takes `tries` what-ifs
+ * and at most `max` may run in all.
+ */
+function firstWithin(sorted: Candidate[], tries: (c: Candidate) => number, max: number): number {
+  let count = 0;
+  let end = 0;
+  while (end < sorted.length && count + tries(sorted[end]) <= max) count += tries(sorted[end++]);
+  return end;
+}
+
+/**
  * Split the fallback candidates, already in priority order, into the first
- * MAX_SEARCH_FALLBACKS (evaluated) and the rest (reported as skipped).
+ * ones (evaluated; at most MAX_SEARCH_FALLBACKS what-ifs, `tries` per
+ * candidate) and the rest (reported as skipped).
  */
 function capFallbacks(
   slow: Candidate[],
   which: string,
   estimate?: (c: Candidate) => number | undefined,
+  tries: (c: Candidate) => number = () => 1,
 ): { kept: Candidate[]; skipped: SkippedNode[] } {
+  const end = firstWithin(slow, tries, MAX_SEARCH_FALLBACKS);
   return {
-    kept: slow.slice(0, MAX_SEARCH_FALLBACKS),
-    skipped: slow.slice(MAX_SEARCH_FALLBACKS).map((c) => {
+    kept: slow.slice(0, end),
+    skipped: slow.slice(end).map((c) => {
       const est = estimate?.(c);
       return {
         nodeId: c.id,
@@ -197,9 +217,7 @@ function capFallbacks(
  */
 function capCopies(copied: Candidate[], tries: (c: Candidate) => number): { kept: Candidate[]; skipped: SkippedNode[] } {
   const sorted = [...copied].sort((a, b) => a.points - b.points || a.id - b.id);
-  let count = 0;
-  let end = 0;
-  while (end < sorted.length && count + tries(sorted[end]) <= MAX_SEARCH_COPIES) count += tries(sorted[end++]);
+  const end = firstWithin(sorted, tries, MAX_SEARCH_COPIES);
   return {
     kept: sorted.slice(0, end),
     skipped: sorted.slice(end).map((c) => ({
@@ -221,25 +239,45 @@ function interleave<T>(a: T[], b: T[]): T[] {
   return out;
 }
 
+/** The stats a search reads: the default ones (undefined), plus `optimizeFor` when it is not one of them; and their base. */
+async function searchStats(deps: TreeSearchDeps, optimizeFor: string): Promise<{ base: Stats; stats: string[] | undefined }> {
+  const { base } = await deps.probe({ variants: [] }); // the base only: builds no calculator
+  if (optimizeFor in base) return { base, stats: undefined };
+  const stats = [...Object.keys(base), optimizeFor];
+  return { base: (await deps.probe({ stats, variants: [] })).base, stats };
+}
+
 /**
- * Run one variant per candidate (calls of at most MAX_PROBE_VARIANTS). The
- * default stats are read, plus `optimizeFor` when it is not one of them.
+ * Run the candidates' variants (calls of at most MAX_PROBE_VARIANTS), each
+ * candidate's results in order. With `maxFallbacks` 0 no full recalculation
+ * runs: see `late`.
  */
 async function evaluate(
   deps: TreeSearchDeps,
-  variants: ProbeVariant[],
-  optimizeFor: string,
-): Promise<{ base: Stats; results: ProbeVariantResult[] }> {
-  const first = await deps.probe({ variants: [] }); // the base only: builds no calculator
-  const stats = optimizeFor in first.base ? undefined : [...Object.keys(first.base), optimizeFor];
-  let base = first.base;
+  candidates: Candidate[],
+  variantsOf: (c: Candidate) => ProbeVariant[],
+  stats: string[] | undefined,
+  maxFallbacks: number,
+): Promise<Map<Candidate, ProbeVariantResult[]>> {
+  const variants = candidates.flatMap(variantsOf);
   const results: ProbeVariantResult[] = [];
   for (let i = 0; i < variants.length; i += MAX_PROBE_VARIANTS) {
-    const res = await deps.probe({ stats, variants: variants.slice(i, i + MAX_PROBE_VARIANTS) });
-    base = res.base;
-    results.push(...res.results);
+    results.push(...(await deps.probe({ stats, maxFallbacks, variants: variants.slice(i, i + MAX_PROBE_VARIANTS) })).results);
   }
-  return { base, results };
+  let at = 0;
+  return new Map(candidates.map((c) => [c, results.slice(at, (at += variantsOf(c).length))]));
+}
+
+/** The candidates of `measured` that turned out to need a full recalculation, taken out of it and marked with the reason. */
+function takeLate(measured: Map<Candidate, ProbeVariantResult[]>): Candidate[] {
+  const late: Candidate[] = [];
+  for (const [c, results] of measured) {
+    const reason = results.find((r) => r.notMeasured !== undefined)?.notMeasured;
+    if (reason === undefined) continue;
+    measured.delete(c);
+    late.push({ ...c, fallback: reason });
+  }
+  return late;
 }
 
 /** False for a variant refused as user input (unreachable node, ...): skipped. Any other error fails the search. */
@@ -279,31 +317,30 @@ export interface BestNodesOptions extends SearchTreeOptions {
 /** Unallocated nodes whose path costs at most maxPoints, ranked by gain per point (or total gain). */
 export async function findBestNextNodes(deps: TreeSearchDeps, opts: BestNodesOptions): Promise<TreeSearchResult> {
   const fields = searchTreeFields(opts);
-  const { candidates: all, refs } = await listCandidates(deps, 'allocate', opts.maxPoints, fields);
+  const { base, stats } = await searchStats(deps, opts.optimizeFor);
+  const { candidates: all, refs } = await listCandidates(deps, 'allocate', opts.maxPoints, fields, stats);
   const candidates = all.filter((c) => opts.includeJewelSockets || c.type !== 'Socket');
-  const slow = candidates.filter((c) => c.fallback !== undefined).sort((a, b) => a.points - b.points || a.id - b.id);
-  const capped = capFallbacks(slow, 'those with the fewest points');
   // One variant per candidate; a PoE2 attribute node one per attribute (unless `attribute` is given).
   const keysOf = (c: Candidate) => (c.isAttribute && opts.attribute === undefined ? ATTRIBUTE_KEYS : [undefined]);
-  const onCopy = (c: Candidate): boolean => c.fallback === undefined && c.treeSteps !== undefined;
-  const copies = capCopies(candidates.filter(onCopy), (c) => keysOf(c).length);
-  const keptCapped = new Set([...capped.kept, ...copies.kept]);
-  const kept = candidates.filter((c) => (c.fallback === undefined && !onCopy(c)) || keptCapped.has(c));
+  const triesOf = (c: Candidate): number => keysOf(c).length;
+  const variantsOf = (c: Candidate): ProbeVariant[] =>
+    keysOf(c).map((key) => ({ allocate: [c.id], ...fields, ...(key ? { attributes: [{ node: c.id, attribute: key }] } : {}) }));
+  const quick = candidates.filter((c) => c.fallback === undefined);
+  const copies = capCopies(quick.filter((c) => c.treeSteps !== undefined), triesOf);
+  const keptCopies = new Set(copies.kept);
+  const measured = await evaluate(deps, quick.filter((c) => c.treeSteps === undefined || keptCopies.has(c)), variantsOf, stats, 0);
+  const slow = [...candidates.filter((c) => c.fallback !== undefined), ...takeLate(measured)].sort((a, b) => a.points - b.points || a.id - b.id);
+  const capped = capFallbacks(slow, 'those with the fewest points', undefined, triesOf);
+  for (const [c, results] of await evaluate(deps, capped.kept, variantsOf, stats, MAX_SEARCH_FALLBACKS)) measured.set(c, results);
   const skipped = [...capped.skipped, ...copies.skipped];
-  const tries = kept.map(keysOf);
-  const variants: ProbeVariant[] = kept.flatMap((c, i) =>
-    tries[i].map((key) => ({ allocate: [c.id], ...fields, ...(key ? { attributes: [{ node: c.id, attribute: key }] } : {}) })),
-  );
-  const { base, results: flat } = await evaluate(deps, variants, opts.optimizeFor);
   const baseValue = toNumber(base[opts.optimizeFor]);
   const rankings: NodeRanking[] = [];
-  let at = 0;
-  kept.forEach((c, i) => {
+  measured.forEach((results, c) => {
     // The best of the candidate's tries (the first on ties); a refused try is skipped.
     let r: ProbeVariantResult | undefined;
     let attribute: AttributeKey | undefined = opts.attribute !== undefined && c.isAttribute ? opts.attribute : undefined;
-    for (const key of tries[i]) {
-      const res = flat[at++];
+    for (const [i, key] of keysOf(c).entries()) {
+      const res = results[i];
       if (!usable('find_best_next_nodes', c, res)) continue;
       if (r === undefined || toNumber(res.stats[opts.optimizeFor]) > toNumber(r.stats[opts.optimizeFor])) {
         r = res;
@@ -332,7 +369,7 @@ export async function findBestNextNodes(deps: TreeSearchDeps, opts: BestNodesOpt
   const byTotal = (a: NodeRanking, b: NodeRanking): number =>
     b.delta - a.delta || (a.pointsCost ?? 0) - (b.pointsCost ?? 0) || a.nodeId - b.nodeId;
   rankings.sort(opts.rankBy === 'total' ? byTotal : (a, b) => (b.deltaPerPoint ?? 0) - (a.deltaPerPoint ?? 0) || byTotal(a, b));
-  return { rankings: rankings.slice(0, opts.count), evaluated: kept.length, skipped };
+  return { rankings: rankings.slice(0, opts.count), evaluated: measured.size, skipped };
 }
 
 export interface WorstNodesOptions {
@@ -343,15 +380,16 @@ export interface WorstNodesOptions {
 
 /** Allocated nodes ranked by the loss of removing each with its dependents, per refunded point (or in total). */
 export async function findWorstAllocatedNodes(deps: TreeSearchDeps, opts: WorstNodesOptions): Promise<TreeSearchResult> {
-  const { candidates, refs } = await listCandidates(deps, 'deallocate');
-  const fast = candidates.filter((c) => c.fallback === undefined);
-  const fastRun = await evaluate(deps, fast.map((c) => ({ deallocate: [c.id] })), opts.optimizeFor);
-  const baseValue = toNumber(fastRun.base[opts.optimizeFor]);
+  const { base, stats } = await searchStats(deps, opts.optimizeFor);
+  const { candidates, refs } = await listCandidates(deps, 'deallocate', undefined, {}, stats);
+  const variantsOf = (c: Candidate): ProbeVariant[] => [{ deallocate: [c.id] }];
+  const measured = await evaluate(deps, candidates.filter((c) => c.fallback === undefined), variantsOf, stats, 0);
+  const slow = [...candidates.filter((c) => c.fallback !== undefined), ...takeLate(measured)];
+  const baseValue = toNumber(base[opts.optimizeFor]);
 
   // Slow candidates, most promising first (see the header).
   const knownLoss = new Map<number, number>();
-  fast.forEach((c, i) => {
-    const r = fastRun.results[i];
+  measured.forEach(([r], c) => {
     if (r.error === undefined) knownLoss.set(c.id, baseValue - toNumber(r.stats[opts.optimizeFor]));
   });
   const estimate = (c: Candidate): number | undefined => {
@@ -362,7 +400,7 @@ export async function findWorstAllocatedNodes(deps: TreeSearchDeps, opts: WorstN
     }
     return est;
   };
-  const estimates = new Map(candidates.filter((c) => c.fallback !== undefined).map((c) => [c, estimate(c)]));
+  const estimates = new Map(slow.map((c) => [c, estimate(c)]));
   const key = (c: Candidate): number => (opts.rankBy === 'total' ? estimates.get(c)! : perPoint(estimates.get(c)!, c.points));
   const byPoints = (a: Candidate, b: Candidate): number => b.points - a.points || a.id - b.id;
   const withEstimate = [...estimates.keys()].filter((c) => estimates.get(c) !== undefined)
@@ -374,15 +412,10 @@ export async function findWorstAllocatedNodes(deps: TreeSearchDeps, opts: WorstN
       `${opts.rankBy === 'total' ? '' : ' per refunded point'} (a heuristic) and those with no evaluated dependent, largest refund first`,
     (c) => estimates.get(c),
   );
-  const slowRun = keptSlow.length > 0
-    ? await evaluate(deps, keptSlow.map((c) => ({ deallocate: [c.id] })), opts.optimizeFor)
-    : { base: fastRun.base, results: [] };
-  const kept = [...fast, ...keptSlow];
-  const results = [...fastRun.results, ...slowRun.results];
+  for (const [c, results] of await evaluate(deps, keptSlow, variantsOf, stats, MAX_SEARCH_FALLBACKS)) measured.set(c, results);
 
   const rankings: NodeRanking[] = [];
-  kept.forEach((c, i) => {
-    const r = results[i];
+  measured.forEach(([r], c) => {
     if (!usable('find_worst_allocated_nodes', c, r)) return;
     const loss = baseValue - toNumber(r.stats[opts.optimizeFor]);
     const points = r.pointsRemoved ?? c.points;
@@ -405,5 +438,5 @@ export async function findWorstAllocatedNodes(deps: TreeSearchDeps, opts: WorstN
   const byTotal = (a: NodeRanking, b: NodeRanking): number =>
     (a.lossIfRemoved ?? 0) - (b.lossIfRemoved ?? 0) || (b.pointsRefunded ?? 0) - (a.pointsRefunded ?? 0) || a.nodeId - b.nodeId;
   rankings.sort(opts.rankBy === 'total' ? byTotal : (a, b) => (a.lossPerPoint ?? 0) - (b.lossPerPoint ?? 0) || byTotal(a, b));
-  return { rankings: rankings.slice(0, opts.count), evaluated: kept.length, skipped };
+  return { rankings: rankings.slice(0, opts.count), evaluated: measured.size, skipped };
 }
