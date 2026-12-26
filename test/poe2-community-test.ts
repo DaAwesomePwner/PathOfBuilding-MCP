@@ -27,6 +27,11 @@
 //      attribute switch, weapon-set nodes moved to the main tree by a
 //      main-tree path through them), `against` mode (B against C's parts), a
 //      PoE1 build refused; the loaded build, undo and journal unchanged.
+//   2a. What only a comparison reads: rolled mod lines (two rolls of one
+//      unique), Affinity tags (equal to PoB's AffinityItem<tag> counts over the
+//      items it counts; items that differ only in tags are changed), weapon
+//      sets a group is enabled for, its selected skill as PoB counts it, the stats of a switched attribute node, an
+//      item text swap_item takes; none of it in the other snapshots.
 //   2b. compare_builds reads the other build next to the loaded one, exactly as
 //      a real load in an engine of its own gives it: both fixtures, A, B, C
 //      and X, a build with a limb, one with choice nodes, a Weapon Mastery
@@ -402,6 +407,83 @@ async function main(): Promise<void> {
     assert((await liveState()) === stateA, 'compare_builds changed the build, undo depth or journal');
     log('PASS');
 
+    log('Test 2a: rolled lines, Affinity tags, group weapon sets, node stats, item text');
+    interface Changed { slot: string; item?: string; modsOnlyA?: string[]; modsOnlyB?: string[]; affinityTags?: { a: string[]; b: string[] }; itemText?: { a: string; b: string } }
+    type Cmp = { tree: { statChanges?: Array<{ name: string; nameB?: string; a: string[]; b: string[]; count: number; ids: number[] }> }; items: { same: string[]; changed: Changed[]; onlyB: Array<{ slot: string; affinityTags?: string[] }> };
+      gems: { sameGroups: number; changed: Array<Record<string, unknown>> } };
+    const compareTo = (source: string, more: { against?: string; includeItemText?: boolean } = {}): Promise<Cmp> => run((s) => compareBuilds(engine, s, { source, ...more })) as unknown as Promise<Cmp>;
+    /** The loaded build with `items`, as a code, with what a comparison reads of it and PoB's own Affinity counts. */
+    const withItems = (items: Array<[slot: string, text: string]>): Promise<{ code: string; snap: BuildSnapshot; plain: BuildSnapshot; gap: BuildSnapshot; counts: Record<string, number> }> => run(async (s) => {
+      for (const [slot, text] of items) await s.swapItemWithDiff(slot, text);
+      const read = async (options: Parameters<BuildSession['compareSnapshot']>[1]): Promise<BuildSnapshot> => normalizeSnapshot(await s.compareSnapshot<RawSnapshot>(['Life'], options));
+      const [snap, plain, gap] = [await read({ comparison: true }), await read({}), await read({ gapContext: true })];
+      const { multipliers } = await bridgeOf(s).send<{ multipliers: Array<{ name: string; value: number }> }>({ cmd: 'engineSelfTest', op: 'itemMultipliers', prefix: 'AffinityItem' });
+      const code = await s.exportBuild('code');
+      for (let i = 0; i < items.length; i++) await s.undoLastChange();
+      return { code, snap, plain, gap, counts: Object.fromEntries(multipliers.map((m) => [m.name.replace('AffinityItem', ''), m.value])) };
+    });
+    const blackheart = (lifeTags: string, roll: number): string => ['Rarity: UNIQUE', 'Blackheart', 'Iron Ring', 'Item Level: 70', 'Implicits: 1', '{tags:physical_damage,attack}{range:1}Adds 1 to 4 Physical Damage to Attacks',
+      `{tags:${lifeTags}}{range:${roll}}+(20-30) to maximum Life`, '{tags:cold,elemental}+10% to Cold Resistance'].join('\n');
+    const planted: Array<[string, string]> = [
+      ['Ring 1', blackheart('life,resource', 0)],
+      ['Ring 2', ['Rarity: RARE', 'Tag Loop', 'Ruby Ring', 'Item Level: 70', '{tags:life}+40 to maximum Life', '{tags:life,fire}+20% to Fire Resistance'].join('\n')],
+      // Neither counts: a jewel, and a weapon of the set not in use.
+      ['Body Armour Jewel Socket 2', ['Rarity: RARE', 'Tag Gem', 'Ruby', 'Item Level: 70', '{tags:life}+15 to maximum Life'].join('\n')],
+      ['Weapon 1 Swap', ['Rarity: RARE', 'Tag Bow', 'Recurve Bow', 'Item Level: 70', '{tags:speed,life}10% increased Attack Speed'].join('\n')],
+    ];
+    const lowRoll = await withItems(planted);
+    const bySlot = (snap: BuildSnapshot, slot: string): SnapshotItem => snap.items.find((i) => i.slot === slot)!;
+    const tagCounts: Record<string, number> = {};
+    for (const i of lowRoll.snap.items.filter((x) => !x.inactive && !x.hidden)) for (const tag of i.affinityTags ?? []) tagCounts[tag] = (tagCounts[tag] ?? 0) + 1;
+    assert(tagCounts.life === 2 && tagCounts.cold === 1 && (tagCounts.fire ?? 0) >= 1 && isDeepStrictEqual(tagCounts, lowRoll.counts), `Affinity tags: ${JSON.stringify(tagCounts)}, PoB counts ${JSON.stringify(lowRoll.counts)}`);
+    assert(JSON.stringify(bySlot(lowRoll.snap, 'Ring 1').affinityTags) === '["attack","cold","elemental","life","physical_damage","resource"]' &&
+      bySlot(lowRoll.snap, 'Body Armour Jewel Socket 2').affinityTags === undefined && bySlot(lowRoll.snap, 'Body Armour').affinityTags === undefined &&
+      bySlot(lowRoll.snap, 'Weapon 1 Swap').inactive === true, `rows: ${JSON.stringify(lowRoll.snap.items)}`);
+    assert(bySlot(lowRoll.snap, 'Ring 1').mods.includes('+20 to maximum Life') && bySlot(lowRoll.snap, 'Ring 1').mods[0] === '{implicit}Adds 1 to 4 Physical Damage to Attacks', `rolled: ${JSON.stringify(bySlot(lowRoll.snap, 'Ring 1'))}`);
+    for (const [label, snap] of [['no option', lowRoll.plain], ['gapContext', lowRoll.gap]] as const) {
+      const rows = [...snap.tree.nodes, ...snap.items, ...snap.groups] as object[];
+      const added = rows.flatMap((r) => ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'activeSkillCount', 'set1', 'set2', 'set3'].filter((k) => k in r));
+      assert(added.length === 0 && bySlot(snap, 'Ring 1').mods.includes('+(20-30) to maximum Life'), `${label}: ${added.join()} ${JSON.stringify(bySlot(snap, 'Ring 1').mods)}`);
+    }
+    const highRoll = await withItems([['Ring 1', blackheart('life,resource', 1)], ...planted.slice(1)]);
+    const otherTags = await withItems([['Ring 1', blackheart('mana', 0)], ...planted.slice(1)]);
+    const rolls = await compareTo(highRoll.code, { against: lowRoll.code, includeItemText: true });
+    const [rolled] = rolls.items.changed;
+    assert(rolls.items.changed.length === 1 && rolled.slot === 'Ring 1' && JSON.stringify([rolled.modsOnlyA, rolled.modsOnlyB, rolled.affinityTags]) === '[["+20 to maximum Life"],["+30 to maximum Life"],null]',
+      `two rolls: ${JSON.stringify(rolls.items.changed)}`);
+    const fromText = await withItems([['Ring 1', rolled.itemText!.b], ...planted.slice(1)]);
+    assert((await compareTo(fromText.code, { against: highRoll.code })).items.changed.length === 0, `the returned text gives another item: ${rolled.itemText!.b}`);
+    const tagged = await compareTo(otherTags.code, { against: lowRoll.code });
+    assert(JSON.stringify(tagged.items.changed) === JSON.stringify([{ slot: 'Ring 1', item: 'Blackheart (Iron Ring)',
+      affinityTags: { a: ['attack', 'cold', 'elemental', 'life', 'physical_damage', 'resource'], b: ['attack', 'cold', 'elemental', 'mana', 'physical_damage'] } }]), `tags only: ${JSON.stringify(tagged.items.changed)}`);
+    assert(JSON.stringify((await compareTo(lowRoll.code)).items.onlyB.find((i) => i.slot === 'Ring 2')?.affinityTags) === JSON.stringify(bySlot(lowRoll.snap, 'Ring 2').affinityTags), 'tags of a one-sided item');
+    const attributeStats = (cmp.tree as Cmp['tree']).statChanges?.find((c) => c.ids?.includes(ATTRIBUTE_NODE));
+    assert(attributeStats && JSON.stringify([attributeStats.a, attributeStats.b]) === '[["+5 to Dexterity"],["+5 to Intelligence"]]', `attribute node stats: ${JSON.stringify((cmp.tree as Cmp['tree']).statChanges)}`);
+    const exported = decodeBuildCode(codeA);
+    const mainSkill = exported.match(/<Skill [^>]*>/g)![MAIN - 1];
+    const setOff = await compareTo(exported.replace(mainSkill, mainSkill.replace('set2="true"', 'set2="false"').replace('includeInFullDPS="false"', 'includeInFullDPS="true"')));
+    assert(setOff.gems.changed.length === 1 && setOff.gems.sameGroups >= 2 && JSON.stringify(setOff.gems.changed[0]) ===
+      '{"skills":"Lightning Arrow","includeInFullDPS":{"a":false,"b":true},"set2":{"a":true,"b":false}}', `group settings: ${JSON.stringify(setOff.gems)}`);
+    // Supports that grant a skill have an attack and a spell version, of which PoB keeps those that fit the group: the
+    // main group, one of the set in use, one of the other set, and one that is off.
+    const releaseText = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8').trim();
+    const granting = '<Gem nameSpec="Mana Flare" skillId="SupportManaFlarePlayer" level="1" quality="0" enabled="true"/><Gem nameSpec="Static Shocks" skillId="SupportStaticShocksPlayer" level="1" quality="0" enabled="true"/></Skill>';
+    const spark = releaseText.replace('</Skill>', granting);
+    const sparkGem = /<Gem [^>]*nameSpec="Spark"[^>]*>/.exec(releaseText)![0];
+    const second = (attrs: string, selected: number): string => releaseText.replace('</SkillSet>', `<Skill ${attrs} set3="false" mainActiveSkill="${selected}">${sparkGem}${granting}</SkillSet>`);
+    for (const [label, a, b] of [
+      ['main group', spark, spark.replace('mainActiveSkill="1"', 'mainActiveSkill="3"')],
+      ...['enabled="true" set1="true" set2="false"', 'enabled="true" set1="false" set2="true"', 'enabled="false" set1="true" set2="true"'].map((attrs) => [attrs, second(attrs, 1), second(attrs, 3)]),
+    ]) {
+      const { gems } = await compareTo(b, { against: a });
+      assert(gems.changed.length === 1 && JSON.stringify(gems.changed[0].mainActiveSkill) === '{"a":"Spark","b":"Static Shocks"}', `selected skill, ${label}: ${JSON.stringify(gems)}`);
+    }
+    // Turning a group off is no other choice of skill.
+    const off = await compareTo(second('enabled="false" set1="true" set2="false"', 3), { against: second('enabled="true" set1="true" set2="false"', 3) });
+    assert(JSON.stringify(off.gems.changed) === '[{"skills":"Spark","enabled":{"a":true,"b":false}}]', `a group turned off: ${JSON.stringify(off.gems.changed)}`);
+    assert((await liveState()) === stateA, 'the comparison tests changed the build, undo depth or journal');
+    log('PASS');
+
     log('Test 2b: every build reads as a real load of it in an engine of its own');
     const releaseXml = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8').trim();
     const reference = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
@@ -433,13 +515,13 @@ async function main(): Promise<void> {
         made.choices = await maker.exportXML();
       }
       const builds: Record<string, string> = {
-        ...otherBuilds(fixtureXml, releaseXml), ...made, A: decodeBuildCode(codeA), B: decodeBuildCode(codeB), C: decodeBuildCode(codeC), X: decodeBuildCode(codeX),
+        ...otherBuilds(fixtureXml, releaseXml), ...made, sparkSelected: spark.replace('mainActiveSkill="1"', 'mainActiveSkill="3"'), otherSetGroup: second('enabled="true" set1="false" set2="true"', 3), A: decodeBuildCode(codeA), B: decodeBuildCode(codeB), C: decodeBuildCode(codeC), X: decodeBuildCode(codeX),
       };
       const refused: string[] = [];
       for (const [name, xml] of Object.entries(builds)) {
         const [real, read] = await Promise.allSettled([
-          reference.loadBuildXML(xml, name).then(() => reference.send({ cmd: 'compareSnapshot', stats })),
-          live.send({ cmd: 'compareBuild', xml, label: 'source', stats }),
+          reference.loadBuildXML(xml, name).then(() => reference.send({ cmd: 'compareSnapshot', stats, comparison: true, itemText: true })),
+          live.send({ cmd: 'compareBuild', xml, label: 'source', stats, comparison: true, itemText: true }),
         ]);
         assert(real.status === read.status, `${name}: a real load is ${real.status}, compareBuild ${JSON.stringify(read).slice(0, 300)}`);
         if (real.status === 'rejected' || read.status === 'rejected') {
