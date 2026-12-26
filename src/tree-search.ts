@@ -4,10 +4,12 @@
 // The engine lists the candidates (`probe` with `candidates`), then every
 // candidate is one variant: `allocate: [id]` (the node together with its PoB
 // path from the allocated tree) or `deallocate: [id]` (the node together with
-// every node that depends on it). Variants go through PoB's own calculator;
-// the few that need a full recalculation (cluster jewel nodes, jewel sockets
-// holding a jewel, skill-granting nodes, and in find_worst_allocated_nodes
-// nodes whose dependents include such a socket) are capped at
+// every node that depends on it). Variants go through PoB's own calculator,
+// those that move or drop other nodes (a path or dependents with a socketed
+// jewel, PoE2 weapon-set nodes) on the probe's copy of the tree;
+// the few that need a full recalculation (cluster jewel nodes, sockets with a
+// timeless, cluster or skill-granting jewel, skill-granting nodes, and in
+// find_worst_allocated_nodes nodes whose dependents include one) are capped at
 // MAX_SEARCH_FALLBACKS per search, in the order most likely to matter for the
 // ranking, and the rest are reported as skipped:
 //   * find_best_next_nodes: the cheapest paths first;
@@ -19,7 +21,7 @@
 //     Chaos Inoculation goes too). Slow candidates with an estimate go in
 //     order of the lowest estimate per refunded point (or in total, for
 //     rankBy "total"), the larger refund on ties: a travel path to a
-//     socketed jewel (little lost, many points back) before a node near the
+//     cluster jewel (little lost, many points back) before a node near the
 //     class start whose removal takes most of the tree. Those with no
 //     evaluated dependent (cluster jewel nodes and the like) have no
 //     estimate; they go by refund, largest first, and the two queues

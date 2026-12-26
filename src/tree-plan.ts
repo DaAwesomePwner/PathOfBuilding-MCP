@@ -18,7 +18,8 @@
 // (not the calculator's prediction), so the final stats are what applying the
 // returned variant gives. Candidates needing a full recalculation (cluster
 // jewel nodes, skill-granting nodes, masteries in a timeless jewel's radius:
-// the engine classifies every candidate first, as the probe does) are capped
+// the engine classifies every candidate first, as the probe does; not those
+// that only run on the probe's copy of the tree) are capped
 // per expansion (MAX_SEARCH_FALLBACKS, fewest points first) and per plan
 // (MAX_PLAN_FALLBACKS); a time budget (PLAN_TIME_BUDGET_MS, checked between
 // probe chunks too) stops the search, and the best plan already applied is
@@ -43,6 +44,8 @@ import type { Stats } from './lua-bridge.js';
 import { attributeSchema, weaponSetSchema } from './poe2-tree.js';
 import {
   MAX_PROBE_VARIANTS,
+  PROBE_CHUNK_MS,
+  probeCost,
   type AttributeChoice,
   type AttributeKey,
   type ProbeRequest,
@@ -99,6 +102,8 @@ interface Candidate {
   nodes: number[];
   points: number;
   fallback?: string;
+  /** The candidate runs on the probe's copy of the tree (slower than the others). */
+  treeSteps?: number;
   mastery?: { effect: number; stats: string };
   /** PoE2: an attribute node, allocated with this attribute. */
   attribute?: AttributeKey;
@@ -217,8 +222,26 @@ interface Ranked {
 /** Thrown inside the search when the time budget runs out; caught by planPassivePoints. */
 class TimeUp extends Error {}
 
-/** Candidates probed per call between time-budget checks. */
+/** Candidates probed per call between time-budget checks, and their expected time in ms. */
 const PLAN_PROBE_CHUNK = 100;
+const PLAN_PROBE_CHUNK_MS = 2 * PROBE_CHUNK_MS;
+/** `candidates` in calls of at most PLAN_PROBE_CHUNK of them and about PLAN_PROBE_CHUNK_MS. */
+function planChunks(candidates: Candidate[]): Candidate[][] {
+  const out: Candidate[][] = [];
+  let time = 0;
+  for (const c of candidates) {
+    const ms = probeCost(c.treeSteps);
+    const last = out.at(-1);
+    if (last === undefined || last.length >= PLAN_PROBE_CHUNK || time + ms > PLAN_PROBE_CHUNK_MS) {
+      out.push([c]);
+      time = ms;
+    } else {
+      last.push(c);
+      time += ms;
+    }
+  }
+  return out;
+}
 /** Variants per classify-only call (the engine's limit per command). */
 const CLASSIFY_CHUNK = MAX_PROBE_VARIANTS;
 
@@ -408,7 +431,7 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
       checkTime();
       const chunk = all.slice(i, i + CLASSIFY_CHUNK);
       const res = await deps.send<{ results?: unknown }>({ cmd: 'probe', classifyOnly: true, variants: chunk.map(variantOf) });
-      const results = array<{ error?: string; userError?: boolean; fallback?: boolean; reason?: string }>(res.results);
+      const results = array<{ error?: string; userError?: boolean; fallback?: boolean; reason?: string; treeSteps?: number }>(res.results);
       chunk.forEach((c, j) => {
         const r = results[j] ?? {};
         if (r.error !== undefined) {
@@ -419,6 +442,7 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
           c.fallback = r.reason ?? 'needs a full recalculation';
           slow.push(c);
         } else {
+          c.treeSteps = r.treeSteps;
           fast.push(c);
         }
       });
@@ -435,9 +459,9 @@ export async function planPassivePoints(deps: PlanDeps, opts: PlanPointsOptions)
     fallbackBudget -= keptSlow.length;
     const kept = [...fast, ...keptSlow];
     const results: ProbeVariantResult[] = [];
-    for (let i = 0; i < kept.length; i += PLAN_PROBE_CHUNK) {
+    for (const chunk of planChunks(kept)) {
       checkTime();
-      const res = await deps.probe({ stats: keys, variants: kept.slice(i, i + PLAN_PROBE_CHUNK).map(variantOf) });
+      const res = await deps.probe({ stats: keys, variants: chunk.map(variantOf) });
       results.push(...res.results);
     }
     evaluated += kept.length;

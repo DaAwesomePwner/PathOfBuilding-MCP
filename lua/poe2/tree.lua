@@ -36,7 +36,9 @@
 -- the option's effect id as the key; options are named to the user by a label
 -- unique on the node, as PoB's popup names them. A node with a
 -- `variantRequirement` exists only while that option is chosen: PoB drops it
--- when the choice changes, so such a switch needs a full recalculation.
+-- when the choice changes, so a what-if of such a switch runs on the probe's
+-- copy of the tree (lua/tree-copy.lua). The functions that take a `spec` last
+-- read that tree's choices, the build's own without one.
 --
 -- Weapon-set-only nodes (isOnlyWeaponSet, PoB-PoE2 0.27's Weapon Masteries):
 -- ascendancy nodes PoB allocates in a weapon set only, one per parent and set.
@@ -101,9 +103,10 @@ return function(ctx)
 
 	-- The attribute ("str" / "dex" / "int") an allocated attribute node is
 	-- switched to (its hash override), nil when it is not switched.
-	function gameCompat.attributeOf(node)
+	function gameCompat.attributeOf(node, spec)
 		if not (isAttributeNode(node) and node.alloc) then return nil end
-		local override = build.spec and build.spec.hashOverrides and build.spec.hashOverrides[node.id]
+		spec = spec or build.spec
+		local override = spec and spec.hashOverrides and spec.hashOverrides[node.id]
 		return override and ATTRIBUTE_KEYS[override.dn] or nil
 	end
 
@@ -135,9 +138,10 @@ return function(ctx)
 	end
 
 	-- The effect id chosen on an allocated choice node, or nil.
-	local function chosenEffect(node)
+	local function chosenEffect(node, spec)
 		if not (isChoiceNode(node) and node.alloc) then return nil end
-		local override = build.spec and build.spec.hashOverrides and build.spec.hashOverrides[node.id]
+		spec = spec or build.spec
+		local override = spec and spec.hashOverrides and spec.hashOverrides[node.id]
 		return override and override.variantEffectId or nil
 	end
 
@@ -220,13 +224,14 @@ return function(ctx)
 		return grants[treeNode]
 	end
 
-	function gameCompat.noPathReason(node)
+	function gameCompat.noPathReason(node, spec)
+		spec = spec or build.spec
 		local requirement = node.variantRequirement
 		if type(requirement) ~= "table" then return "" end
-		local parent = build.spec.nodes[requirement.nodeId]
-		local option = requirement.effectId and labelOf(build.spec, requirement.nodeId, requirement.effectId)
+		local parent = spec.nodes[requirement.nodeId]
+		local option = requirement.effectId and labelOf(spec, requirement.nodeId, requirement.effectId)
 		if not (parent and option) then return "" end
-		if chosenEffect(parent) == requirement.effectId then return "" end
+		if chosenEffect(parent, spec) == requirement.effectId then return "" end
 		return string.format('. It exists only while "%s" is chosen on node %s (%s)', option, nodeLabel(parent),
 			parent.alloc and "switch it with set_attribute_nodes" or "allocate that node first, with that option in `attributes`")
 	end
@@ -252,7 +257,7 @@ return function(ctx)
 	end
 
 	-- The key chosen on an allocated attribute or choice node, and its text.
-	local function keyOf(node) return gameCompat.attributeOf(node) or chosenEffect(node) end
+	local function keyOf(node, spec) return gameCompat.attributeOf(node, spec) or chosenEffect(node, spec) end
 	local function keyText(spec, id, key)
 		if type(key) == "number" then return labelOf(spec, id, key) or tostring(key) end
 		return key
@@ -401,9 +406,10 @@ return function(ctx)
 		return effectivePath(spec, node, opts and opts.weaponSet or 0)
 	end
 
-	function gameCompat.allocNode(spec, node, opts)
+	-- `path`: the path to allocate, where the caller knows it (allocPath's).
+	function gameCompat.allocNode(spec, node, opts, path)
 		local index = opts and opts.attribute and ATTRIBUTE_GUESS[opts.attribute] or nil
-		withMode(spec, opts and opts.weaponSet or 0, index, function() spec:AllocNode(node) end)
+		withMode(spec, opts and opts.weaponSet or 0, index, function() spec:AllocNode(node, path) end)
 	end
 
 	-- Attribute choices (`attribute` for the batch's new attribute nodes,
@@ -413,7 +419,7 @@ return function(ctx)
 		if not opts then return end
 		local changed = false
 		local function want(id, key)
-			if keyOf(spec.nodes[id]) ~= key then
+			if keyOf(spec.nodes[id], spec) ~= key then
 				switchAttribute(spec, id, key)
 				changed = true
 			end
@@ -444,7 +450,7 @@ return function(ctx)
 		end
 		if changed then spec:BuildAllDependsAndPaths() end
 		for _, id in ipairs(opts.listed) do
-			if keyOf(spec.nodes[id]) ~= opts.attributes[id] then
+			if keyOf(spec.nodes[id], spec) ~= opts.attributes[id] then
 				error("node " .. id .. " could not be switched to " .. keyText(spec, id, opts.attributes[id]), 0)
 			end
 		end
@@ -538,34 +544,36 @@ return function(ctx)
 		return copied and out or set
 	end
 
-	function gameCompat.allocFallbackReason(set)
+	-- Whether allocating `set` changes nodes allocated before, which an added
+	-- node set cannot say: the probe then uses its copy of the tree.
+	function gameCompat.allocNeedsCopy(set)
 		for node in pairs(set) do
-			if node.alloc then return "a main-tree path through weapon-set nodes moves them to the main tree" end
+			-- A main-tree path through weapon-set nodes moves them to the main tree.
+			if node.alloc then return true end
 			-- One per parent and weapon set: PoB drops the one it replaces.
-			if node.isOnlyWeaponSet then return "node " .. nodeLabel(node) .. " may replace another one of its weapon set" end
+			if node.isOnlyWeaponSet then return true end
 		end
-		return nil
+		return false
 	end
 
 	-- Switches of allocated attribute and choice nodes `opts` asks for (no-ops
-	-- left out), as { node, copy, id } each, and why they need a full
-	-- recalculation (an option granting a skill, or nodes that exist only with
-	-- the current one), if they do.
+	-- left out), as { node, copy, id } each; why they need a full recalculation
+	-- (an option granting a skill), if they do; and whether they remove nodes
+	-- that exist only with the current option (the probe then uses its copy of
+	-- the tree).
 	function gameCompat.attributeSwitches(spec, opts)
-		local out, reason = { }, nil
+		local out, reason, removes = { }, nil, false
 		for _, id in ipairs(opts and opts.listed or { }) do
 			local node = spec.nodes[id]
 			if node and node.alloc and keyOf(node) ~= opts.attributes[id] then
 				out[#out + 1] = { id = id, node = node, copy = calcCopy(spec, node, modeOf(node), opts.attributes[id]) }
 				if gameCompat.choiceGrantsSkill(node) then reason = reason or ("an option of node " .. nodeLabel(node) .. " grants a skill") end
 				for _, other in pairs(spec.allocNodes) do
-					if other.variantRequirement and other.variantRequirement.nodeId == id then
-						reason = reason or ("switching node " .. nodeLabel(node) .. " removes the nodes of its current option")
-					end
+					if other.variantRequirement and other.variantRequirement.nodeId == id then removes = true end
 				end
 			end
 		end
-		return out, reason
+		return out, reason, removes
 	end
 
 	-- ------------------------------------------------------------------

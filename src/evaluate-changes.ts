@@ -453,7 +453,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
         `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of tree, item, gem, config and main-skill changes), ranked by one stat or a weighted \`objective\`. The build is not changed; to keep a variant pass it to apply_changes. ` +
         'To search for ideas use find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
         'Rows: `delta` is the change of each stat, `value` the ranked stat; a variant with `mainSkill` is still compared with the current main skill: read its `value`. A refused variant comes last with its `error`. `ignoredMods`: item lines that Path of Building does not count. ' +
-        `Variants with several nodes, tree jewels or granted skills are slower (\`fallback\`): at most ${MAX_FALLBACK_VARIANTS} per call.`,
+        `Variants with tree jewels, granted skills or a mastery plus nodes are slower (\`fallback\`): at most ${MAX_FALLBACK_VARIANTS} per call.`,
       inputSchema: {
         variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS),
         stats: z
