@@ -14,7 +14,7 @@ export function registerEngineTools(tools: ToolRegistrar, engines: EngineRegistr
     'configure_pob_path',
     {
       description:
-        'Tell the server where Path of Building Community is installed, for Path of Exile 1 or for Path of Exile 2 ("Path of Building Community (PoE2)"), and start that game\'s engine. The path is remembered. ' +
+        'Tell the server where Path of Building Community (PoE1) or Path of Building Community (PoE2) is installed and start that game\'s engine. The path is remembered. ' +
         'Use it when a tool says Path of Building is not configured; ask the user for the folder first. A loaded build is carried over; undo history is cleared.',
       inputSchema: {
         pobPath: z
@@ -38,7 +38,7 @@ export function registerEngineTools(tools: ToolRegistrar, engines: EngineRegistr
     'get_engine_info',
     {
       description:
-        'Engine status (ready, unconfigured, stale, failed and so on), Path of Building version, paths, config file and loaded build. ' +
+        'Engine status, Path of Building version, paths, config file and loaded build. ' +
         'The top level is for `game`, `otherEngine` for the other game. Works without a configured engine and starts nothing.',
       inputSchema: {
         game: z.enum(['poe1', 'poe2']).optional().describe('Default: the active game.'),

@@ -165,7 +165,7 @@ tools.engine<{ source: string }>(
   'load_build',
   {
     description:
-      'Load a build from a Path of Building code, a pobb.in or pastebin URL, or XML. It replaces the loaded build and clears undo history; its game becomes the active game. To start from nothing use new_build. ' +
+      'Load a build from a Path of Building code, a pobb.in or pastebin URL, or XML. It replaces the loaded build and clears undo history. To start from nothing use new_build. ' +
       'PoE2: read `campaign` in the reply (quest rewards that are off or not chosen, resistance penalty) before advising on resistances.',
     inputSchema: {
       source: z
@@ -397,7 +397,7 @@ tools.engine<{ slot: string }>(
   'get_item_in_slot',
   {
     description:
-      'Full text (`raw`) and mods of the item in one slot; `empty: true` when there is none.',
+      'The item in one slot: `item.raw` is the full text to use in other tools, the mod lines are in `item.implicits`, `item.explicits` and `item.enchants`. `empty: true` when there is none.',
     inputSchema: {
       slot: z.string().min(1).describe('E.g. "Ring 1", "Body Armour".'),
     },
@@ -419,7 +419,7 @@ tools.engine<{ slot: string; itemText: string }>(
   {
     description:
       'Equip an item and return the stat change. Changes the build; undo_last_change reverts it. To try items first use compare_items. ' +
-      'Get the text from get_item_text or build_item, or from the user. `ignoredMods` lists item lines Path of Building does not count, so the numbers leave them out. ' +
+      'Get the text from get_item_text or build_item, or from the user. `ignoredMods`: item lines Path of Building does not count. ' +
       'Pass on `note`: the item may count for nothing where it is (slot turned off, tree socket not allocated, weapon set not in use).',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
@@ -458,7 +458,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   {
     description:
       'Compare 2-5 items you have the text of against the item equipped in one slot. The build is not changed. Keep one with swap_item. To rank all uniques use find_best_for_slot; to combine item, gem and passive changes use evaluate_changes. ' +
-      'An item that does not fit gets an `error`; the others are still compared. `ignoredMods` lists item lines Path of Building does not count, so the numbers leave them out.',
+      '`ignoredMods`: item lines Path of Building does not count.',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
       items: z
@@ -585,7 +585,7 @@ tools.engine<{
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Node ids or names, each with its shortest path. A name several nodes share is refused with their ids.'),
+        .describe('Node ids or unique names, each with its shortest path.'),
       deallocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
@@ -669,14 +669,14 @@ tools.engine<{
   'allocate_nodes',
   {
     description:
-      'Allocate passive nodes, each with its shortest path, or masteries. Returns the nodes added, the points and the stat change. Changes the build; undo_last_change reverts it. ' +
+      'Allocate passive nodes, each with its shortest path, or masteries. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
       'If one node is refused, nothing changes. Masteries go in `masteries`, not in `nodes`. `points.remaining` below 0: more points spent than the build has.',
     inputSchema: {
       nodes: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Node ids or names, each with its shortest path. A name several nodes share is refused with their ids.'),
+        .describe('Node ids or unique names, each with its shortest path.'),
       masteries: masteriesSchema.optional(),
       weaponSet: weaponSetArg.optional(),
       attribute: attributeArg.optional(),
@@ -691,7 +691,7 @@ tools.engine<{ nodes: Array<string | number> }>(
   'deallocate_nodes',
   {
     description:
-      'Remove passive nodes, each with the nodes that depend on it. Returns the nodes removed, the points refunded and the stat change. Changes the build; undo_last_change reverts it. ' +
+      'Remove passive nodes, each with the nodes that depend on it. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
       'If one node is refused, nothing changes.',
     inputSchema: {
       nodes: nodeRefsSchema.describe('Allocated node ids or names; nodes that depend on them go too.'),
@@ -773,7 +773,7 @@ tools.engine<{ count?: number; optimizeFor?: string; rankBy?: 'perPoint' | 'tota
   {
     description:
       'Rank allocated passive nodes by how little one stat loses without them, each removed with the nodes that depend on it. The build is not changed. Remove one with deallocate_nodes. ' +
-      'Only that one stat is judged. Ascendancy nodes, masteries and sockets with a jewel are left out; nodes in `skipped` were not measured, so one of them can still be the worst.',
+      'Ascendancy nodes, masteries and sockets with a jewel are left out; nodes in `skipped` were not measured, so one of them can still be the worst.',
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Default 10.'),
       optimizeFor: z
@@ -1163,8 +1163,8 @@ tools.engine<{ slot?: string; modSlots?: number }>(
   'suggest_upgrades',
   {
     description:
-      'Rank the item slots of the build by what a realistic better item would add in DPS and EHP, to decide what to upgrade first. The build is not changed. ' +
-      '`gain` compares the present item with an estimated good rare on the same base (`benchmark`: its mods, what each is worth, warnings). It is an estimate, not an item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is already as good. ' +
+      'Rank the item slots of the build by what a realistic better item would add in DPS and EHP. The build is not changed. ' +
+      '`gain` compares the present item with an estimated good rare on the same base (`benchmark`). It is an estimate, not an item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is already as good. ' +
       '`priority: null` means not ranked, not unimportant (flasks, charms, limbs, grafts, Viscera, empty jewel sockets; `note` says why). `suggestedMods` weights are per 1 point of the mod, so a mod with a small weight but large rolls can be worth more.',
     inputSchema: {
       slot: z.string().optional().describe('Only this slot, as list_valid_slots names it: also gives the item text of the benchmark, and estimates an empty jewel socket.'),

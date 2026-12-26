@@ -37,6 +37,7 @@
     "test:phase7": "tsx test/phase7-test.ts",
     "test:integrity": "tsx test/state-integrity-test.ts",
     "test:errors": "tsx test/error-handling-test.ts",
+    "test:strict-schema": "tsx test/strict-schema-test.ts",
     "test:startup": "tsx test/startup-test.ts",
     "test:safety": "tsx test/engine-safety-test.ts",
     "test:source-clone": "tsx test/source-clone-test.ts",

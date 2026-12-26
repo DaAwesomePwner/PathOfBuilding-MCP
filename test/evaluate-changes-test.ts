@@ -20,13 +20,17 @@
 //      through the calculator; each row's deltas equal the change committed
 //      (allocate_nodes `masteries` / set_main_skill) + get_stats; the export
 //      stays byte-identical and the undo depth unchanged.
+// 11b. Rows say why: `fallbackReason` on a fallback row that was measured and
+//      on one that failed after it was applied, `emptied` for the off-hand a
+//      staff displaces (calculator and fallback), `notMeasured` from a stubbed
+//      probe result (more than 50 late fallbacks are impractical here).
 import { mkdtempSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { BuildSession, type NamedProbeVariant, type TreeNodeInfo } from '../src/build-session.js';
 import { DEFAULT_EVALUATE_STATS, evaluateChanges, makeScorer, roundStat, violations,type EvaluateChangesResult, type EvaluateChangesVariant } from '../src/evaluate-changes.js';
 import { LuaBridge, type Stats } from '../src/lua-bridge.js';
-import { PROBE_CHUNK, PROBE_CHUNK_TEXT, variantChunks, type ProbeVariant } from '../src/probe.js';
+import { PROBE_CHUNK, PROBE_CHUNK_TEXT, variantChunks, type ProbeVariant, type ProbeVariantResult } from '../src/probe.js';
 import { setupTestEnv } from './_skip.js';
 
 process.env.POB_MCP_CONFIG_DIR ??= mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-evaluate-'));
@@ -79,8 +83,31 @@ function checkVariantChunks(): void {
   assert(JSON.stringify(variantChunks([3, 1], [{}, { allocate: [1] }, {}, { allocate: [2] }])) === '[[3,1]]' && variantChunks([], []).length === 0, 'indices kept');
 }
 
+/** How a row carries what the probe says about a variant (stubbed results, one of each kind). */
+async function checkRowReasons(): Promise<void> {
+  const results: ProbeVariantResult[] = [
+    { stats: { Life: 5 }, fallback: true, fallbackReason: 'a jewel socket' },
+    { stats: {}, error: 'refused', userError: true, fallback: true, fallbackReason: 'a granted skill' },
+    { stats: {}, error: 'not measured: needs a full recalculation (late)', userError: true, notMeasured: 'late' },
+    { stats: { Life: 9 }, emptied: ['Weapon 2 (Shield)'] } as ProbeVariantResult,
+    { stats: { Life: 1 }, emptied: [] } as ProbeVariantResult,
+  ];
+  const stub = { probeNamed: async () => ({ base: { Life: 1 }, results }) } as unknown as BuildSession;
+  const res = await evaluateChanges(stub, { variants: results.map(() => ({ allocate: [1] })), rankBy: 'Life', stats: ['Life'] });
+  const rows = [...res.results].sort((a, b) => a.index - b.index);
+  assert(JSON.stringify(rows) === JSON.stringify([
+    { index: 0, value: 5, delta: { Life: 4 }, fallback: true, fallbackReason: 'a jewel socket' },
+    { index: 1, error: 'refused', userError: true, fallback: true, fallbackReason: 'a granted skill' },
+    { index: 2, error: 'not measured: needs a full recalculation (late)', userError: true, notMeasured: 'late' },
+    { index: 3, value: 9, delta: { Life: 8 }, emptied: ['Weapon 2 (Shield)'] },
+    { index: 4, value: 1, delta: { Life: 0 } },
+  ]), `stubbed rows: ${JSON.stringify(rows)}`);
+  assert(res.evaluated === 3 && res.failed === 2 && res.fallbacks === 2, 'a variant that was not measured is no fallback');
+}
+
 async function main(): Promise<void> {
   checkVariantChunks();
+  await checkRowReasons();
   const { paths, fixturePath } = setupTestEnv();
   const bridge = new LuaBridge(paths, 120_000);
   const session = new BuildSession(bridge);
@@ -536,6 +563,39 @@ async function main(): Promise<void> {
     assert(tooMany instanceof Error && tooMany.constructor.name === 'UserError' && /50 requested plus 1 more/.test(tooMany.message) && /ExtraStat51/.test(tooMany.message) && !/Life/.test(tooMany.message),
       `too many stats: ${String(tooMany)}`);
     log('   PASS');
+
+    log('11b. Rows say why a variant was slow, failed or emptied a slot');
+    {
+      const sockets = (await session.validSlotsWithWeaponSets()).slots.filter((s) => /^Jewel \d+$/.test(s.slot));
+      const socketed = sockets.find((s) => s.allocated && s.occupied);
+      const unallocated = sockets.find((s) => s.allocated === false);
+      assert(socketed && unallocated, 'fixture needs a socketed jewel and an unallocated socket');
+      const jewel = 'Rarity: RARE\nReason Jewel\nCobalt Jewel\nImplicits: 0\n+7% to maximum Life';
+      const staff = { slot: 'Weapon 1', itemText: 'Rarity: RARE\nReason Staff\nGnarled Branch\nImplicits: 0\n+60 to maximum Life' };
+      const res = await evaluateChanges(session, {
+        variants: [
+          { label: 'jewel', items: [{ slot: socketed.slot, itemText: jewel }] },
+          { label: 'jewel in no socket', allocate: [byId[0].id], items: [{ slot: unallocated.slot, itemText: jewel }] },
+          { label: 'staff', items: [staff] },
+          { label: 'staff and jewel', items: [staff, { slot: socketed.slot, itemText: jewel }] },
+          { label: 'charges', config: { usePowerCharges: true } },
+        ],
+      });
+      const row = (label: string) => res.results.find((r) => r.label === label)!;
+      const slow = row('jewel');
+      assert(slow.error === undefined && slow.fallback === true && slow.fallbackReason?.includes(socketed.slot), `measured fallback: ${JSON.stringify(slow)}`);
+      const failed = row('jewel in no socket');
+      assert(failed.userError === true && failed.fallback === true && failed.fallbackReason?.includes(unallocated.slot), `failed fallback: ${JSON.stringify(failed)}`);
+      const staffRow = row('staff');
+      assert(staffRow.fallback === undefined && staffRow.fallbackReason === undefined && staffRow.emptied?.length === 1 && staffRow.emptied[0].startsWith('Weapon 2 ('),
+        `emptied by the calculator: ${JSON.stringify(staffRow)}`);
+      const both = row('staff and jewel');
+      assert(both.fallback === true && JSON.stringify(both.emptied) === JSON.stringify(staffRow.emptied), `emptied in a fallback: ${JSON.stringify(both)}`);
+      assert(!['fallback', 'fallbackReason', 'notMeasured', 'emptied'].some((k) => k in row('charges')), `a plain row says none of it: ${JSON.stringify(row('charges'))}`);
+      assert(res.fallbacks === 3 && res.failed === 1, `${res.fallbacks} fallbacks, ${res.failed} failed`);
+      assert(undoDepth() === undo0, 'undo depth unchanged');
+      log(`   PASS: ${slow.fallbackReason}; ${staffRow.emptied![0]}`);
+    }
 
     log('12. Masteries and mainSkill (ConvertTreeMasteries.xml, a 3.24 tree)');
     {

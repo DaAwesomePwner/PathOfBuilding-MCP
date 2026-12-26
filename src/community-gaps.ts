@@ -417,14 +417,14 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
         'What the builds of a saved sample (add_sample_builds) have that the loaded build lacks: gear, gems, passive tree and settings, each measured on the loaded build and ranked by its gain (tree rows per passive point). The build is not changed. ' +
         '`share` is the part of the sample that has it; go by `delta`, as popular does not mean better for this build. Rows with `measured: false` have no result (`note` says why), which is not a gain of 0. ' +
         '`assumption: true` marks settings about the fight, not about the character. A weapon can include the off-hand it came with (`best.offHand`). ' +
-        'To keep a row pass its `apply`, if it has one, to apply_changes; for gear get the text with list_samples and `best.from`. The sample must be of the same game as the build.',
+        'To keep a row pass its `apply`, if it has one, to apply_changes; for gear get the text with list_samples and `best.from`.',
       inputSchema: {
         sample: z.string().min(1).max(80).describe('Name from list_samples.'),
         categories: z.array(z.enum(['gear', 'gems', 'tree', 'settings'])).min(1).max(4).optional().describe('Default: all.'),
         minShare: z.number().min(0.05).max(1).optional().describe(`Smallest \`share\` to list (default ${DEFAULT_MIN_SHARE}).`),
         rankBy: z.string().min(1).optional().describe('Stat key (default CombinedDPS).'),
         objective: z
-          .object({
+          .strictObject({
             weights: z
               .record(z.string().min(1), z.number().finite()),
             mode: z.enum(['relative', 'absolute']).optional(),
@@ -432,7 +432,7 @@ export function registerCommunityGaps(tools: ToolRegistrar, store: SampleStore =
           .optional()
           .describe('Weighted score instead of `rankBy`, as in evaluate_changes.'),
         filter: z
-          .object({
+          .strictObject({
             ascendancy: z.string().min(1).max(60).optional(),
             mainSkill: z.string().min(1).max(80).optional(),
             minLevel: z.number().int().min(1).max(100).optional(),
