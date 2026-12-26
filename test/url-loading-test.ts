@@ -339,6 +339,47 @@ async function main(): Promise<void> {
     await expectUserError(() => decodeBuildCode(''), /empty/i);
   });
 
+  // Long enough for several hundred compressed bytes, so there is something to cut.
+  const longXml = `<?xml version="1.0"?><PathOfBuilding>${Array.from({ length: 200 }, (_v, i) => `<Node id="${(i * 7919) % 65521}"/>`).join('')}</PathOfBuilding>`;
+  const b64 = (bytes: Buffer): string => bytes.toString('base64');
+  for (const [kind, bytes] of [['raw', deflateRawSync(Buffer.from(longXml))], ['zlib', deflateSync(Buffer.from(longXml))]] as const) {
+    await test(`a ${kind} code that is cut off says so, wherever it is cut`, async () => {
+      assert.equal(decodeBuildCode(b64(bytes)), longXml);
+      for (const part of [0.1, 0.5, 0.9, 0.99]) {
+        const err = await expectUserError(() => decodeBuildCode(b64(bytes.subarray(0, Math.floor(bytes.length * part)))), /incomplete.*cut off.*copy the whole code again/is);
+        assert.doesNotMatch(err.message, /invalid build code/i);
+      }
+      // Cut in the text, as a paste is, not at a byte of the data.
+      const code = b64(bytes);
+      for (const cut of [5, 6, 7, 40]) await expectUserError(() => decodeBuildCode(code.slice(0, -cut)), /incomplete build code/i);
+    });
+
+    await test(`a damaged ${kind} code that is not cut off keeps the old message`, async () => {
+      const damaged = Buffer.from(bytes);
+      damaged[0] = 0xff; // neither a deflate block type nor a zlib header
+      const err = await expectUserError(() => decodeBuildCode(b64(damaged)), /invalid build code — it is not compressed Path of Building data/i);
+      assert.doesNotMatch(err.message, /incomplete/i);
+    });
+  }
+
+  await test('the too-large error comes before the cut-off one', async () => {
+    const big = Buffer.alloc(MAX_DECODED_BUILD_BYTES * 1.5, 0x20);
+    for (const bomb of [deflateRawSync(big, { level: 9 }), deflateSync(big, { level: 9 })]) {
+      await expectUserError(() => decodeBuildCode(b64(bomb)), /more than/);
+      await expectUserError(() => decodeBuildCode(b64(bomb.subarray(0, bomb.length - 100))), /more than/);
+    }
+  });
+
+  await test('a cut-off download says so', async () => {
+    const code = encodeBuildCode(longXml);
+    await withFetch(
+      async () => new Response(code.slice(0, code.length / 2), { status: 200 }),
+      async () => {
+        await expectUserError(fetchBuildFromURL('https://pobb.in/abc'), /incomplete build code/i);
+      },
+    );
+  });
+
   await test('validateBuildSource accepts line-wrapped codes and normalises them like decoding', () => {
     assert(CODE.length > 80, 'fixture code must be long enough to wrap');
     const wrapped = `  ${CODE.slice(0, 40)}\n${CODE.slice(40, 80)}\r\n ${CODE.slice(80)}  `;

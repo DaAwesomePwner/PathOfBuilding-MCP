@@ -164,6 +164,18 @@ A call that was running when the engine stopped fails with *"The Path of Buildin
 - `Unsupported URL — only pastebin.com and pobb.in URLs are accepted` — pass the full pastebin/pobb URL or extract the raw code yourself
 - `Invalid XML — missing <PathOfBuilding> root element` — only paste the full PoB XML, not a fragment
 
+## "Incomplete build code — it looks cut off"
+
+The build code decodes at first and then ends too early, so part of it is missing. This happens when a chat window, a form field or a terminal shortens a long paste. Nothing was loaded: a part of a build is never used.
+
+**Fix:** copy the whole code again (in Path of Building: Import/Export Build → Generate → Copy) and pass all of it. If the paste keeps being shortened, pass a pobb.in or pastebin link instead. *"Invalid build code — it is not compressed Path of Building data"* is a different case: the text is no build code, or characters in it were changed.
+
+## "Unrecognized key: "…"" (Input validation error)
+
+The call had an argument the tool does not have, for example `get_skill_breakdown({ skillGroupIndex: 5 })` (its argument is `skillIndex`), or a misspelled key in a nested object, such as `alocate` in a variant of `evaluate_changes`. The message names the key and, for a nested object, where it is (`at variants[1]`). The whole call is refused before anything runs: the build, the undo history and the active game stay as they were.
+
+**Fix:** use the argument names of the tool's definition; they are not the same in every tool (`skillIndex`, `skillGroupIndex` and `group` all name a socket group). `game` goes beside `variant` or `variants`, not inside. In maps with free keys (config `options` and `config`, `weights`, `buffs`) an unknown key is not refused this way: the tool checks it itself. If a client still sends arguments of an older server version, restart it so that it reads the tool list again.
+
 ## "No build loaded in the PoE2 engine: `<tool>` has nothing to work on"
 
 The engine runs but holds no build, because nothing was loaded yet or because the last load failed (the message then repeats that error). Path of Building always has a blank level 1 character open; its numbers are never returned as if they were yours. Fix the load and call `load_build` again, or start with `new_build`. When the other game's engine holds a build, the message says to pass that `game`. Loading tools, `compare_builds`, sample tools and look-ups in Path of Building's own data (`search_items`, `list_item_mods`, `build_item`, `lookup_gem`, `search_trade_mods`, ...) work without a build.

@@ -442,7 +442,7 @@ export function registerSlotSearch(tools: ToolRegistrar): void {
         kind: z.enum(['unique', 'anoint']).optional().describe('Default "unique".'),
         rankBy: z.string().min(1).optional().describe('Stat key (default CombinedDPS).'),
         objective: z
-          .object({ weights: weightsSchema, mode: z.enum(['relative', 'absolute']).optional() })
+          .strictObject({ weights: weightsSchema, mode: z.enum(['relative', 'absolute']).optional() })
           .optional()
           .describe('Weighted score instead of `rankBy`, as in evaluate_changes.'),
         limit: z.number().int().min(1).max(MAX_SLOT_LIMIT).optional().describe(`Rows (default ${DEFAULT_SLOT_LIMIT}).`),

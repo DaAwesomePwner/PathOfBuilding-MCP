@@ -109,8 +109,7 @@ export const POE2_NO_SOCKETS_RE = /Flask|Belt|Ring|Amulet|Charm/;
 /** PoE2 gear jewel sockets ("Body Armour Jewel Socket 1") and passive-tree sockets. */
 export const POE2_JEWEL_SLOT_RE = /^Jewel \d+$|Jewel Socket \d+$/;
 const UNIQUE_TEXT = "Search for one of these uniques by its mods instead. PoE1: Watcher's Eye (`slot`: an allocated tree socket without a cluster jewel), Pearl of Tsoatha (a ring slot), Megalomaniac (`slot` optional). " +
-  'PoE2: Megalomaniac, Heart of the Well, Against the Darkness (`slot`: an allocated tree socket, optional). ' +
-  'Most options about the item (sockets, influences, jewelType and so on) are refused with it.';
+  'PoE2: Megalomaniac, Heart of the Well, Against the Darkness (`slot`: an allocated tree socket, optional). Item options (sockets, influences, jewelType) are refused with it.';
 /** "tincture" searches the tincture in the slot (the bridge refuses it when there is none: slotChecks.tinctureTradeRefusal). */
 export const FLASK_TYPES = ['life', 'mana', 'hybrid', 'utility', 'tincture'] as const;
 const FLASK_TYPE_TEXT = '[PoE1 only] Flask slots: the kind of flask to weigh mods on (default: the equipped kind; required for an empty slot). ' +
@@ -155,7 +154,7 @@ export const tradeSearchSchema = {
   slot: z.string().min(1).optional().describe('As list_valid_slots names it: gear or flask slot, abyssal socket ("Belt Abyssal Socket 1"), allocated tree socket ("Jewel 26725"); PoE2 also charm slot, gear jewel socket. Required, except for `unique` Megalomaniac (PoE2: any `unique`).'),
   league: z.string().describe('Exactly as on the trade site, e.g. "Standard" or the current challenge league.'),
   realm: z.enum(['pc', 'xbox', 'sony']).optional().describe('Default "pc"; the consoles are PoE1 only.'),
-  statWeights: z.array(z.object({ stat: z.string().min(1).max(64), weight: z.number().gt(0).lte(10) })).min(1).max(20).optional()
+  statWeights: z.array(z.strictObject({ stat: z.string().min(1).max(64), weight: z.number().gt(0).lte(10) })).min(1).max(20).optional()
     .describe('What to optimise: Path of Building stat names with multipliers (default FullDPS 1, TotalEHP 0.5).'),
   tradeType: z.enum(TRADE_TYPES).optional().describe('Default "available": instant buyout and in person.'),
   includeCorrupted: z.boolean().optional().describe('Weigh corrupted implicits (default: true unless the current item is corrupted).'),
@@ -165,7 +164,7 @@ export const tradeSearchSchema = {
   includeMirrored: z.boolean().optional().describe('Default true; PoE1 `unique` searches always leave mirrored items out.'),
   includeRunes: z.boolean().optional().describe('[PoE2 only] Weapons, helmet, body armour, gloves, boots: also weigh rune and soul core mods (default false).'),
   influences: z.array(z.enum(INFLUENCES)).max(2).optional().describe('[PoE1 only] Influences the item must have (required; Path of Building 2.68 and newer do not weigh them).'),
-  maxPrice: z.object({ amount: z.number().int().positive().max(1_000_000), currency: z.enum(CURRENCIES).optional() }).optional()
+  maxPrice: z.strictObject({ amount: z.number().int().positive().max(1_000_000), currency: z.enum(CURRENCIES).optional() }).optional()
     .describe(MAX_PRICE_TEXT),
   maxLevel: z.number().int().min(1).max(100).optional().describe('Highest level requirement.'),
   sockets: z.number().int().min(1).max(6).optional().describe('PoE1: exact number of empty sockets. PoE2: minimum number of rune sockets.'),
@@ -173,9 +172,9 @@ export const tradeSearchSchema = {
   jewelType: z.enum(JEWEL_TYPES).optional().describe(JEWEL_TYPE_TEXT),
   flaskType: z.enum(FLASK_TYPES).optional().describe(FLASK_TYPE_TEXT),
   unique: z.enum(UNIQUES).optional().describe(UNIQUE_TEXT),
-  requiredMods: z.array(z.object({ tradeId, min: z.number().optional() })).max(10).optional()
+  requiredMods: z.array(z.strictObject({ tradeId, min: z.number().optional() })).max(10).optional()
     .describe('Every listed mod must be on the item, at `min` or more when given.'),
-  weightAdjustments: z.array(z.object({ tradeId, weight: z.number().min(-1000).max(1000) })).max(MAX_FILTERS).optional()
-    .describe('Change the measured weights: set one, add a mod, or drop it (weight 0). Use it for example for resistances, which weigh 0 while yours are capped. PoE1: single resistances and attributes count through their pseudo total; combined ones cannot be weighed.'),
+  weightAdjustments: z.array(z.strictObject({ tradeId, weight: z.number().min(-1000).max(1000) })).max(MAX_FILTERS).optional()
+    .describe('Change the measured weights: set one, add a mod, or drop it (weight 0). E.g. resistances weigh 0 while yours are capped. PoE1: single resistances and attributes count through their pseudo total; combined ones cannot be weighed.'),
   minWeightedSum: z.number().optional().describe("Default: half the current item's weighted sum, 0 without one."),
 };

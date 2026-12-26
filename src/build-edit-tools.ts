@@ -150,8 +150,8 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     {
       description:
         'Make one variant part of the build, in exactly the format evaluate_changes takes, as one step. Changes the build; undo_last_change reverts it. ' +
-        'Try it with evaluate_changes first: the stats come out the same. The whole variant is checked before anything changes, so a refused one changes nothing. ' +
-        'Returns nodes added and removed, points and the stat change. Pass on `note` (PoE2: for example charms that no longer count) and `ignoredMods` (item lines Path of Building does not count).',
+        'Try it with evaluate_changes first: the stats come out the same. A refused variant changes nothing. ' +
+        'Pass on `note` (PoE2: for example charms that no longer count) and `ignoredMods` (item lines Path of Building does not count).',
       inputSchema: {
         variant: variantSchema,
       },
@@ -177,7 +177,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
       inputSchema: {
         gems: z
           .array(
-            z.object({
+            z.strictObject({
               name: z.string().min(1),
               level: gemLevel.optional(),
               quality: gemQuality.optional(),
@@ -279,8 +279,8 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_flask_active',
     {
       description:
-        'Turn a flask slot (PoE2: also a charm slot) on or off, as the "Activate this flask" box in Path of Building, and return the stat change. A flask, tincture or charm counts only while its slot is on. Changes the build; undo_last_change reverts it. ' +
-        'To try it first use evaluate_changes `flasks`. The `flasks` buff of toggle_buffs is something else: the "while using a flask" condition. ' +
+        'Turn a flask slot (PoE2: also a charm slot) on or off and return the stat change. A flask, tincture or charm counts only while its slot is on. Changes the build; undo_last_change reverts it. ' +
+        'To try it first use evaluate_changes `flasks`. Not the `flasks` buff of toggle_buffs (the "while using a flask" condition). ' +
         'PoE2: only as many active charms count as the build has charm slots; `note` says when some are left out.',
       inputSchema: {
         slot: z.string().min(1).describe('E.g. "Flask 1", PoE2 also "Charm 1".'),
@@ -294,7 +294,7 @@ export function registerBuildEditTools(tools: ToolRegistrar, summarize: Summariz
     'set_ascendancy',
     {
       description:
-        "Change the ascendancy, bloodline or class, and return the passives lost, the points and the stat change. A new ascendancy or bloodline removes the passives of the old one. Changes the build; undo_last_change reverts it.",
+        "Change the ascendancy, bloodline or class, and return the passives lost and the stat change. A new ascendancy or bloodline removes the passives of the old one. Changes the build; undo_last_change reverts it.",
       inputSchema: {
         ascendancy: z.string().min(1).max(60).optional().describe('E.g. "Elementalist", or "None".'),
         secondaryAscendancy: z.string().min(1).max(60).optional().describe('[PoE1 only] Bloodline, e.g. "Aul Bloodline", or "None".'),

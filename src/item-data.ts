@@ -237,7 +237,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     'search_items',
     {
       description:
-        "Search Path of Building's unique items and item bases by name, type, slot or mod text: base, slot, level requirement, variants and the first mod lines (`modsMore` counts the rest). " +
+        "Search Path of Building's unique items and item bases by name, type, slot or mod text; gives only the first mod lines. " +
         'get_item_text gives the full item; find_best_for_slot ranks uniques on the build.',
       inputSchema: searchItemsSchema,
     },
@@ -249,7 +249,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     {
       description:
         "Item text to pass to swap_item, compare_items, evaluate_changes or apply_changes: of a `unique`, of a plain normal `base`, or of the build's item in `slot` with another `anoint`. The build is not changed. " +
-        'Ranged mods of a unique take the last number of their range unless `roll` says otherwise, usually better than a real item.',
+        'Uniques come with their best rolls unless `roll` says otherwise, usually better than a real item.',
       inputSchema: itemTextSchema,
     },
     (args, session) => getItemText(session, args),
@@ -271,7 +271,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     {
       description:
         'Make a normal, magic or rare item from a base and mods, and return its text for swap_item, compare_items, evaluate_changes or apply_changes. The build is not changed. ' +
-        'Refused when a mod cannot roll on the base at that item level, for too many prefixes or suffixes, or for two mods of one group. Pass on `warnings`.',
+        'Pass on `warnings`.',
       inputSchema: buildItemSchema,
     },
     (args, session, { game }) => buildItem(session, args, game),

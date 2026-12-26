@@ -13,6 +13,7 @@ export type ToolResponse = { content: TextContent[]; isError?: true };
 
 export interface ToolSchema {
   description: string;
+  /** The arguments by name. Objects nested in them must be `z.strictObject` too (test:strict-schema checks). */
   inputSchema: Record<string, z.ZodTypeAny>;
 }
 
@@ -262,7 +263,7 @@ const SETS_ACTIVE_ON_SUCCESS = new Set(['load_build', 'new_build', 'reset_build'
 export const gameArgument = z
   .enum(['poe1', 'poe2'])
   .optional()
-  .describe('Default: the active game (last loaded, created or reset, or given as `game` in an accepted build-changing call), else PoE1.');
+  .describe('Default: the active game (last loaded, created, reset or changed), else PoE1.');
 
 /** True when the tool changes a build: an explicit `game` on it makes that game active. */
 export function changesBuild(name: string): boolean {
@@ -407,7 +408,8 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
   };
   const register = (name: string, schema: ToolSchema, run: (args: unknown) => Promise<unknown>) => {
     const annotations = TOOL_ANNOTATIONS[name];
-    const full = tagged(name, schema);
+    // Strict: an argument the tool does not have is refused by the SDK, naming it, before anything runs.
+    const full = { ...tagged(name, schema), inputSchema: z.strictObject(schema.inputSchema) };
     server.registerTool(name, annotations ? { ...full, annotations } : full, async (args: unknown) => {
       try {
         return toResponse(await run(args));
