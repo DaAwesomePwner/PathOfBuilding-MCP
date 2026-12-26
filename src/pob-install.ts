@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Game, GAME_INFO } from './game.js';
 
@@ -193,4 +193,32 @@ export function detectUpdateState(dir: string): UpdateState {
     return 'applying';
   }
   return 'none';
+}
+
+/** The real path of `p`, whose last folders may not exist yet. */
+export function realPathOf(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return realpathSync.native(resolved);
+  } catch (error) {
+    const parent = path.dirname(resolved);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === resolved) throw error;
+    return path.join(realPathOf(parent), path.basename(resolved));
+  }
+}
+
+/** `p` for comparing paths: Windows ignores case. */
+export const foldPath = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+/**
+ * Whether `dir` (it need not exist yet; links are followed) is, or lies in, a
+ * Path of Building folder of either game, or `install`: what the server saves
+ * by itself never goes there.
+ */
+export function insidePoBInstall(dir: string, install?: string): boolean {
+  const root = install === undefined ? undefined : foldPath(realPathOf(install));
+  for (let at = realPathOf(dir); ; at = path.dirname(at)) {
+    if (foldPath(at) === root || inspectPoBInstall(at, 'any').ok) return true;
+    if (path.dirname(at) === at) return false;
+  }
 }

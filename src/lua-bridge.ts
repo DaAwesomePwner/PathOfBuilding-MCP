@@ -6,7 +6,7 @@ import { decodeBuildCode, fetchBuildFromURL } from './build-source.js';
 import { circuitOpen, engineDown, loadAfterRestart, MAX_CRASHES } from './engine-messages.js';
 import { Game, GAME_INFO } from './game.js';
 import { ResolvedPaths } from './paths.js';
-import { inspectPoBInstall } from './pob-install.js';
+import { foldPath as fold, insidePoBInstall, inspectPoBInstall, realPathOf } from './pob-install.js';
 import { startTimer } from './timing.js';
 import { UserError } from './validation.js';
 
@@ -151,18 +151,6 @@ export function bridgeWorkingDir(pobPath: string): string {
   return inspected.ok && inspected.info.layout === 'source' ? path.join(pobPath, 'src') : pobPath;
 }
 
-/** The real path of `p`, whose last folders may not exist yet. */
-function realPathOf(p: string): string {
-  const resolved = path.resolve(p);
-  try {
-    return realpathSync.native(resolved);
-  } catch (error) {
-    const parent = path.dirname(resolved);
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === resolved) throw error;
-    return path.join(realPathOf(parent), path.basename(resolved));
-  }
-}
-
 /**
  * The folder under `cacheDir` for the rewritten files of the install at
  * `pobPath`, created if needed: one per install, since PoB loads its files by
@@ -173,13 +161,9 @@ function realPathOf(p: string): string {
  */
 export function prepareRewriteCache(cacheDir: string, pobPath: string): string | undefined {
   try {
-    const fold = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+    if (insidePoBInstall(cacheDir, pobPath)) return undefined;
     const root = realPathOf(cacheDir);
     const install = realPathOf(pobPath);
-    for (let dir = root; ; dir = path.dirname(dir)) {
-      if (fold(dir) === fold(install) || inspectPoBInstall(dir, 'any').ok) return undefined;
-      if (path.dirname(dir) === dir) break;
-    }
     const name = createHash('sha256').update(fold(install)).digest('hex').slice(0, 16);
     const own = path.join(root, name);
     mkdirSync(own, { recursive: true });

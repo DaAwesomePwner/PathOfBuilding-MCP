@@ -1,4 +1,4 @@
-import { configFilePath, loadLastGame, saveLastGame } from './config-store.js';
+import { lastGameFilePath, loadLastGame, saveLastGame } from './config-store.js';
 import { CrashLedger } from './crash-ledger.js';
 import { EngineManager, EngineManagerOptions, PathPrompt } from './engine-manager.js';
 import { Game, GAME_INFO, GAMES, otherGame } from './game.js';
@@ -80,7 +80,7 @@ export class EngineRegistry {
 
   /**
    * Never throws: a lastGame that cannot be saved only costs the next start its
-   * warm engine. The config file is touched only when the game changes, and a
+   * warm engine. The file is touched only when the game changes, and a
    * failed save is not tried again before that, so a slow or broken config
    * folder does not hold up every call.
    */
@@ -92,7 +92,7 @@ export class EngineRegistry {
     } catch (e) {
       if (this.saveFailureLogged) return;
       this.saveFailureLogged = true;
-      this.log(`could not save the game used last to ${configFilePath(this.env)}: ${e instanceof Error ? e.message : String(e)}`);
+      this.log(`could not save the game used last to ${lastGameFilePath(this.env)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
