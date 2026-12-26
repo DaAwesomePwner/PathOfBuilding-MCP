@@ -11,9 +11,10 @@
 -- flagged so that its gem search leaves them out (gameCompat.isGrantedGem);
 -- the rest, and all of PoB 1's, are only granted effects in data.skills, next
 -- to monster skills, minion skills and the helper effects of gems. Of those an
--- effect counts only when PoB flags it `fromItem` or `fromTree`, it is no
--- support, no gem has it, and it is not both hidden and without a description
--- (PoB-PoE2's Thorns: a helper for its calculation).
+-- effect counts only when PoB flags it `fromItem` or `fromTree` (or
+-- UNFLAGGED_ITEM_SKILLS lists it), it is no support, no gem has it, and it is
+-- not both hidden and without a description (PoB-PoE2's Thorns: a helper for
+-- its calculation).
 return function(ctx)
 	local gameCompat, DISPATCH, userError = ctx.gameCompat, ctx.DISPATCH, ctx.userError
 
@@ -24,6 +25,11 @@ return function(ctx)
 	-- The level a granted skill without a gem entry is described at: 20 where
 	-- PoB has it, else its highest one (PoB lists only the levels items grant).
 	local DESCRIBED_LEVEL = 20
+
+	-- Effect ids of skills items grant although PoB does not flag them
+	-- `fromItem`. PoB 1's CallOfSteel: the uniques Entropic Devastation and
+	-- Steelworm say "Grants Call of Steel".
+	local UNFLAGGED_ITEM_SKILLS = { CallOfSteel = true }
 
 	local function norm(name) return (name:lower():gsub("^%s+", ""):gsub("%s+$", "")) end
 
@@ -37,7 +43,7 @@ return function(ctx)
 		end
 		grantedEffects = { }
 		for id, effect in pairs(data.skills) do
-			if (effect.fromItem or effect.fromTree) and not effect.support and not ofGem[effect]
+			if (effect.fromItem or effect.fromTree or UNFLAGGED_ITEM_SKILLS[id]) and not effect.support and not ofGem[effect]
 				and (effect.description or not effect.hidden) then
 				grantedEffects[id] = effect
 			end
@@ -49,7 +55,7 @@ return function(ctx)
 	local function sourceOf(effect, gemData)
 		local uniqueTriggered = gemData and gemData.uniqueTriggered and true or nil
 		return {
-			grantedBy = effect.fromItem and "item" or effect.fromTree and "tree" or nil,
+			grantedBy = (effect.fromItem or UNFLAGGED_ITEM_SKILLS[effect.id]) and "item" or effect.fromTree and "tree" or nil,
 			uniqueTriggered = uniqueTriggered,
 			triggered = uniqueTriggered or (effect.skillTypes and effect.skillTypes[SkillType.InbuiltTrigger]) and true or nil,
 		}

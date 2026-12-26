@@ -95,6 +95,10 @@ async function gemsPoE1(side: Side): Promise<void> {
     await grantedSkill(side, 'aspect of the CAT', { name: 'Aspect of the Cat', grantedBy: 'item', triggered: undefined, statsLevel: 20, maxLevel: 35 }, /Cat's Stealth[\s\S]*Reservation: 25% Mana/);
     await grantedSkill(side, "Abberath's Fury", { grantedBy: 'item', triggered: true, grantedEffectId: 'RepeatingShockwave' }, /Fire Damage/);
     await grantedSkill(side, 'Affliction', { grantedBy: 'tree', triggered: undefined }, /Afflicted Minions/);
+    // Uniques grant it, though PoB does not flag it as an item's skill: by name and by effect id.
+    for (const name of ['Call of Steel', 'CallOfSteel']) {
+      await grantedSkill(side, name, { name: 'Call of Steel', grantedEffectId: 'CallOfSteel', grantedBy: 'item', triggered: undefined, statsLevel: 1 }, /^Calls impale debuffs from enemies/);
+    }
     const aspect = await session.lookupGem('Aspect of the Cat');
     for (const key of ['naturalMaxLevel', 'reqStr', 'reqDex', 'reqInt', 'gemId', 'tags', 'tagString']) assert(!(key in aspect), `no made-up ${key}: ${JSON.stringify(aspect)}`);
     // Two skills of one name; a skill that shares a gem's name: by effect id.
@@ -103,10 +107,13 @@ async function gemsPoE1(side: Side): Promise<void> {
     await grantedSkill(side, 'UniqueEnchantmentOfInfernoOnCrit', { name: 'Commandment of Inferno', statsLevel: 1 }, /when you Crit/);
     await grantedSkill(side, 'CatsStealthTriggeredIntimidatingCry', { name: 'Intimidating Cry', grantedBy: 'item' }, /lose Cat's Stealth/);
     // Monster, minion and helper effects are not found, by name or id; unknown names fail as before.
-    for (const name of ['Beam Nuke', 'GSAzmeriShepherdBeamNuke', 'Call of Steel', 'No Such Skill']) {
+    for (const name of ['Beam Nuke', 'GSAzmeriShepherdBeamNuke', 'On Kill Monster Explosion', 'EnemyExplode', 'No Such Skill']) {
       await expectUserError(name, () => session.lookupGem(name), new RegExp(`^Unrecognised gem name '${name}'$`));
     }
   });
+  // Nothing in PoB's data says what grants Focus: the gem search alone answers, as before.
+  const outcome = (reply: Promise<unknown>) => reply.catch((e: Error) => e.message);
+  deepStrictEqual(await outcome(session.lookupGem('Focus')), await outcome(session.getGemByName('Focus', true)));
   await untouched(side, 'gem changes with a granted skill', () => gemCommandsRefuse(side, 'Aspect of the Cat'));
   log('  ok');
 }
