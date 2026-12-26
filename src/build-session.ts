@@ -2332,7 +2332,7 @@ export class BuildSession {
       const before = await this.bridge.getStats();
 
       // The probe makes the change as the commands below do (deallocations,
-      // then allocations, then switches; same stats, test/phase4-test.ts) and
+      // then allocations, then switches; same result, test/probe-test.ts) and
       // counts the nodes left without a connection to a class start as
       // isTreeConnected does. A request it refuses (a node already allocated,
       // unreachable, listed twice, ...) goes through the mutate path below,

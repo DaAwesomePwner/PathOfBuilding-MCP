@@ -328,12 +328,51 @@ return function(ctx)
 		return first
 	end
 
+	-- How far every node is from the allocated ones weapon set `mode` can use
+	-- (PoB-PoE2's GetAllocationPath, which searches them in table order too).
+	local function modeDistances(spec, mode)
+		local dist, queue = { }, { }
+		for _, node in pairs(spec.allocNodes) do
+			if (node.allocMode or 0) == 0 or node.allocMode == mode then
+				dist[node] = 0
+				queue[#queue + 1] = node
+			end
+		end
+		local i = 1
+		while queue[i] do
+			local node = queue[i]
+			i = i + 1
+			for _, other in ipairs(node.type ~= "Mastery" and node.linked or { }) do
+				local global = other.type == "Keystone" or other.type == "Socket" or other.containJewelSocket
+				if not dist[other] and not other.alloc and not global and other.type ~= "ClassStart" and other.type ~= "AscendClassStart"
+					and (node.ascendancyName == other.ascendancyName or dist[node] == 0 and not other.ascendancyName) then
+					dist[other] = dist[node] + 1
+					queue[#queue + 1] = other
+				end
+			end
+		end
+		return dist
+	end
+
+	-- Whether `path`, found for weapon set `mode`, is not the only shortest one.
+	local function modeTied(spec, path, mode)
+		local dist = modeDistances(spec, mode)
+		for i, step in ipairs(path) do
+			local far = dist[step]
+			if far ~= #path + 1 - i or step.unlockConstraint or step.variantRequirement then return true end
+			for _, other in ipairs(step.linked) do
+				if far > 1 and dist[other] == far - 1 and other ~= path[i + 1] and other.type ~= "Mastery" then return true end
+			end
+		end
+		return false
+	end
+
 	-- Whether PoB's choice of `path` (allocPath of `node`) could be another one on the build's tree.
-	local function tied(node, path, mode)
+	local function tied(spec, node, path, mode)
 		if #(node.intuitiveLeapLikesAffecting or { }) > 0 then return false end
 		if path ~= node.path then
 			-- PoB-PoE2's own search for a weapon set (or its way back through one).
-			return mode == 0 or #path > 1
+			return mode == 0 or modeTied(spec, path, mode)
 		end
 		if mode == 0 and node.pathRoot and (node.pathRoot.allocMode or 0) ~= 0 then return true end
 		for i, step in ipairs(path) do
@@ -400,7 +439,7 @@ return function(ctx)
 				end
 			elseif not mine.alloc then
 				local own = gameCompat.allocPath(spec, mine, opts)
-				if own and tied(mine, own, opts and opts.weaponSet or 0) then
+				if own and tied(spec, mine, own, opts and opts.weaponSet or 0) then
 					slow("node " .. nodeLabel(mine) .. " has several equally short paths")
 				end
 			end

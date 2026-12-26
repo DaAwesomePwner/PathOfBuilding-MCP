@@ -116,7 +116,7 @@ async function test2OptionNodes(bridge: LuaBridge): Promise<void> {
   assert((await session.setAttributeNodes([{ node: LESSONS, attribute: 'Mutewind' }])).unchanged, 'the same option is no change');
 
   // A weapon-set-only node.
-  await assertParity(session, bridge, base, 'weapon mastery', { allocate: [WEAPON_MASTERY], weaponSet: 1 }, true);
+  await assertParity(session, bridge, base, 'weapon mastery', { allocate: [WEAPON_MASTERY], weaponSet: 1 });
   const mastery = () => session.allocateNodes([WEAPON_MASTERY], [], { weaponSet: 1 });
   await mastery();
   const mastered = await state(session, bridge);
