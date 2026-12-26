@@ -34,6 +34,8 @@
 --   gameCompat.skillWarnings: PoB-PoE2's lineage and skill slot warnings.
 --   gameCompat.snapshotGem: compareSnapshot gems (compare_builds, community
 --     samples): the stat set an active gem with several uses, by its label.
+--   gameCompat.compareGroup: a comparison's socket groups (compare_builds
+--     only): whether the group is enabled for each weapon set.
 --   gameCompat.critsRaiseAilment: whether crits raise ailments (diagnose_build).
 --   gameCompat.BREAKDOWN_STATS: Spirit in get_skill_breakdown.
 return function(ctx)
@@ -146,6 +148,12 @@ return function(ctx)
 		if not (labels and #labels > 1) then return end
 		local index = (type(gem.statSet) == "table" and gem.statSet[effect.id]) or 1
 		row.statSet = labels[index] or tostring(index)
+	end
+
+	-- `set3` only on a build that has a third weapon set.
+	function gameCompat.compareGroup(group, row)
+		row.set1, row.set2 = group.set1 ~= false, group.set2 ~= false
+		if ctx.slotChecks.weaponSetCount() >= 3 then row.set3 = group.set3 ~= false end
 	end
 
 	-- ------------------------------------------------------------------

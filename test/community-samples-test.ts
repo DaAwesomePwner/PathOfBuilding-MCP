@@ -536,6 +536,9 @@ async function main(): Promise<void> {
     assert(freshed.dropped.length === 1 && freshed.dropped[0].id === badId && freshed.dropped[0].label === 'now refused' &&
       /Invalid Path of Building XML/.test(freshed.dropped[0].error), `dropped: ${JSON.stringify(freshed.dropped)}`);
     assert(freshed.builds.every((b) => b.snapshot.items.length > 5 && b.snapshot.items.every((i) => typeof i.text === 'string')), 'fresh snapshots carry item text');
+    // Nothing of what only compare_builds reads (`comparison`): the saved format stays as it is, mod lines unrolled.
+    const saved = freshed.builds.flatMap((b) => [...b.snapshot.tree.nodes, ...b.snapshot.items, ...b.snapshot.groups] as object[]);
+    assert(!saved.some((row) => ['stats', 'affinityTags', 'includeInFullDPS', 'mainActiveSkill', 'set1', 'set2', 'set3'].some((k) => k in row)), 'a sample snapshot has comparison fields');
     const after = JSON.parse(readFileSync(sampleFile, 'utf8')) as typeof before;
     assert(after.builds.length === 4 && after.builds[3].id === badId && after.builds[3].snapshot === undefined, 'the refused build stays in the file');
     const version = engine.pobVersion() ?? 'unknown';

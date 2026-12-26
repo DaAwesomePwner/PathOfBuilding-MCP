@@ -7,6 +7,11 @@
 //      other active gems differ (Fireball + Flame Wall vs Fireball +
 //      Frostblink, same supports) are a changed group with `activesAdded` /
 //      `activesRemoved`, not a same group.
+//   0c. The comparison-only fields (no engine): normalizeSnapshot keeps them
+//      and turns empty Lua tables into lists; small nodes with the same name
+//      and stats, and with the same change, are one row with count and ids,
+//      long lists capped with `...More`; socket group settings; Affinity tags;
+//      the item text budget (nothing cut, slots listed in itemTextOmitted).
 //   1. B = the fixture with a 2-point notable allocated, a ring swapped, a
 //      support gem replaced (apply_changes) and a config option set, exported
 //      as a build code and undone. The comparison reports exactly those
@@ -44,13 +49,26 @@
 //      ignores it: no stat change). (An abyss jewel in a socket its item does
 //      not have is marked the same way; PoB 2.68 clears such slots itself on
 //      load and on a swap, so no test builds one.)
+//   9. A flask slot turned on in one build only.
+//  10. Mod lines carry the value PoB counts (range roll, catalyst, corruption),
+//      as often as it counts them, with their prefixes and {disabled}; two
+//      rolls of one unique differ with both values, equal ones are the same.
+//  11. compareSnapshot without `comparison`, and with `gapContext`, has none of
+//      the comparison's fields and keeps the unrolled lines.
+//  12. `includeItemText`: the texts give the same items in swap_item and
+//      evaluate_changes; `applySlot` is the slot evaluate_changes takes.
+//  13. Socket group settings (Full DPS, selected active skill) are changed groups.
+//  14. Node stats: one side only, and nodes whose stats differ between trees.
+//  15. The fixture against a build that shares nothing with it stays under
+//      30,000 characters.
 import { mkdtempSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
-import type { BuildSession } from '../src/build-session.js';
-import { type BuildSnapshot, compareBuilds, COMPARE_STAT_KEYS, diffBuilds, KEY_STATS } from '../src/compare-builds.js';
+import { type BuildSnapshot, compareBuilds, COMPARE_STAT_KEYS, diffBuilds, ITEM_TEXT_BUDGET, KEY_STATS, normalizeSnapshot, type RawSnapshot, type SnapshotGroup, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
+import { BuildSession } from '../src/build-session.js';
 import { EngineManager } from '../src/engine-manager.js';
+import { evaluateChanges } from '../src/evaluate-changes.js';
 import { EngineCommandError, LuaBridge, Stats } from '../src/lua-bridge.js';
 import { UserError } from '../src/validation.js';
 import { setupTestEnv } from './_skip.js';
@@ -170,6 +188,73 @@ function testActiveGems(): void {
   log('PASS');
 }
 
+function testComparisonFields(): void {
+  log('Test 0c: comparison-only fields');
+  const same = (got: unknown, want: unknown, label: string): void =>
+    assert(isDeepStrictEqual(got, want), `${label}: ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+  const side = (part: { nodes?: SnapshotNode[]; items?: SnapshotItem[]; groups?: SnapshotGroup[] }): BuildSnapshot => ({
+    info: { class: 'Witch', mainSkill: 'Vortex' }, stats: {},
+    tree: { points: 0, ascendancyPoints: 0, nodes: part.nodes ?? [] }, items: part.items ?? [], groups: part.groups ?? [], config: {},
+  });
+  type Diff = { tree: Record<string, never>; items: Record<string, never>; gems: Record<string, never> };
+  const diff = (a: Parameters<typeof side>[0], b: Parameters<typeof side>[0], itemText = false): Diff => diffBuilds(side(a), side(b), 'poe1', { itemText }) as Diff;
+
+  const empty = {} as never;
+  const raw = {
+    info: { class: 'Witch' }, stats: [], config: [],
+    tree: { points: 1, ascendancyPoints: 0, nodes: [{ id: 1, stats: empty }, { id: 2, stats: ['x'] }, { id: 3 }] },
+    items: [{ slot: 'Helmet', mods: empty, runes: empty, affinityTags: empty }, { slot: 'Gloves', mods: ['m'], affinityTags: ['fire'], text: 'T' }],
+    groups: [{ enabled: true, gems: empty, includeInFullDPS: true, mainActiveSkill: 'Vortex', set1: true, set2: false, set3: true }],
+  } as unknown as RawSnapshot;
+  const norm = normalizeSnapshot(raw);
+  same(norm.tree.nodes, [{ id: 1, stats: [] }, { id: 2, stats: ['x'] }, { id: 3 }], 'normalized nodes');
+  same(norm.items, [{ slot: 'Helmet', mods: [], runes: [], affinityTags: [] }, { slot: 'Gloves', mods: ['m'], affinityTags: ['fire'], text: 'T' }], 'normalized items');
+  same(norm.groups, [{ enabled: true, gems: [], includeInFullDPS: true, mainActiveSkill: 'Vortex', set1: true, set2: false, set3: true }], 'normalized groups');
+
+  const small = (id: number, name: string, stats: string[]): SnapshotNode => ({ id, name, type: 'Normal', stats });
+  const tree = diff(
+    { nodes: [small(1, 'Str', ['+10 Str']), small(2, 'Str', ['+10 Str']), small(3, 'Dex', ['+10 Dex']), small(7, 'Same', ['s']), { id: 8, name: 'Key', type: 'Keystone', stats: ['old'] },
+      { id: 9, name: 'Mast', type: 'Mastery', effect: 'e' }] },
+    { nodes: [small(1, 'Int', ['+10 Int']), small(2, 'Int', ['+10 Int']), small(7, 'Same', ['s']), { id: 8, name: 'Key', type: 'Keystone', stats: ['new', 'line'] },
+      ...Array.from({ length: 40 }, (_, i) => small(100 + i, 'Life', ['4% Life'])), ...Array.from({ length: 40 }, (_, i) => small(200 + i, `N${i}`, ['x'.repeat(500)])),
+      { id: 300, name: 'Big', type: 'Notable', stats: Array.from({ length: 12 }, (_, i) => `line ${i}`) }] },
+  ).tree as unknown as {
+    onlyA: { normal: number; normalNodes: unknown[]; masteries: unknown[] };
+    onlyB: { normal: number; normalNodes: Array<{ name: string; stats: string[]; count: number; ids: number[] }>; normalNodesMore: number; notables: Array<{ stats: string[]; statsMore: number }> };
+    statChanges: unknown[];
+  };
+  same(tree.statChanges, [{ id: 8, name: 'Key', a: ['old'], b: ['new', 'line'] }, { name: 'Str', nameB: 'Int', a: ['+10 Str'], b: ['+10 Int'], count: 2, ids: [1, 2] }], 'statChanges');
+  same(tree.onlyA, { masteries: [{ id: 9, name: 'Mast', effect: 'e' }], normal: 1, normalNodes: [{ name: 'Dex', stats: ['+10 Dex'], count: 1, ids: [3] }] }, 'onlyA');
+  const life = tree.onlyB.normalNodes[0];
+  assert(tree.onlyB.normal === 80 && life.name === 'Life' && life.count === 40 && life.ids.length === 30 && life.ids[0] === 100, `grouped small nodes: ${JSON.stringify(life)}`);
+  assert(tree.onlyB.normalNodes.length + tree.onlyB.normalNodesMore === 41 && tree.onlyB.normalNodesMore > 0 && tree.onlyB.normalNodes[1].stats[0].length === 160, 'small nodes capped and clipped');
+  assert(tree.onlyB.notables[0].stats.length === 8 && tree.onlyB.notables[0].statsMore === 4, `stat lines capped: ${JSON.stringify(tree.onlyB.notables)}`);
+
+  const group = (extra: Partial<SnapshotGroup>, name = 'Vortex'): SnapshotGroup =>
+    ({ enabled: true, gems: [{ name, level: 20, quality: 0, enabled: true, support: false }], includeInFullDPS: false, mainActiveSkill: name, set1: true, set2: true, ...extra });
+  const gems = diff({ groups: [group({}), group({}, 'Orb'), group({}, 'Only')] }, { groups: [group({ includeInFullDPS: true, mainActiveSkill: 'Vaal Vortex', set2: false, set3: true }), group({}, 'Orb')] }).gems as unknown as
+    { sameGroups: number; changed: unknown[]; onlyA: unknown[] };
+  same(gems.changed, [{ skills: 'Vortex', includeInFullDPS: { a: false, b: true }, mainActiveSkill: { a: 'Vortex', b: 'Vaal Vortex' }, set2: { a: true, b: false } }], 'group settings');
+  assert(gems.sameGroups === 1, `sameGroups ${gems.sameGroups}`);
+  same(gems.onlyA, [{ skills: 'Only', supports: [] }], 'a one-sided group');
+
+  const item = (slot: string, extra: Partial<SnapshotItem> = {}): SnapshotItem => ({ slot, name: 'Thing', base: 'Base', mods: ['m'], ...extra });
+  same((diff({ items: [item('Ring 1', { affinityTags: ['cold', 'fire'] }), item('Ring 2', { affinityTags: ['life'] })] }, { items: [item('Ring 1', { affinityTags: ['fire'] }), item('Ring 2', { affinityTags: ['life'] })] }).items as unknown as
+    { changed: unknown[]; same: string[] }), { same: ['Ring 2'], changed: [{ slot: 'Ring 1', item: 'Thing (Base)', affinityTags: { a: ['cold', 'fire'], b: ['fire'] } }], onlyA: [], onlyB: [] }, 'Affinity tags');
+
+  // Budget: b of Helmet does not fit whole, smaller ones after it still do; equal slots get no text.
+  const text = (n: number, c: string): string => c.repeat(n);
+  const items = diff(
+    { items: [item('Helmet', { text: text(ITEM_TEXT_BUDGET - 100, 'a') }), item('Boots', { text: 'same' }), item('Tree jewel 77', { text: text(60, 'j') })] },
+    { items: [item('Helmet', { mods: ['n'], text: text(101, 'b') }), item('Boots', { text: 'same' }), item('Gloves', { text: text(41, 'g') }), item('Belt', { text: text(40, 'c') })] }, true,
+  ).items as unknown as { same: string[]; changed: Array<{ slot: string; itemText?: Record<string, string> }>; onlyA: Array<Record<string, unknown>>; onlyB: Array<Record<string, unknown>>; itemTextOmitted: string[] };
+  same(items.itemTextOmitted, ['Helmet', 'Gloves'], 'itemTextOmitted');
+  same(items.changed[0].itemText, { a: text(ITEM_TEXT_BUDGET - 100, 'a') }, 'changed item text');
+  same(items.onlyA, [{ slot: 'Tree jewel 77', applySlot: 'Jewel 77', item: 'Thing (Base)', itemText: text(60, 'j') }], 'one-sided item text');
+  same(items.onlyB, [{ slot: 'Gloves', item: 'Thing (Base)' }, { slot: 'Belt', item: 'Thing (Base)', itemText: text(40, 'c') }], 'one-sided item text, b');
+  log('PASS');
+}
+
 /** `xml` with attribute `name` of its first <elem> set to `value` (null: removed). */
 function attr(xml: string, elem: string, name: string, value: string | null): string {
   const out = xml.replace(new RegExp(`<${elem}(\\s[^<>]*?)?(/?)>`), (_m, attrs: string | undefined, end: string) =>
@@ -237,6 +322,7 @@ function differences(a: unknown, b: unknown, at = '', out: string[] = []): strin
 async function main(): Promise<void> {
   testBounds();
   testActiveGems();
+  testComparisonFields();
   const { paths, fixturePath } = setupTestEnv();
   const fixtureXml = readFileSync(fixturePath, 'utf8');
 
@@ -249,7 +335,7 @@ async function main(): Promise<void> {
   };
   const engine = new EngineManager({ temporaryBridgeFactory: noTemporaryEngine });
   const run = <T>(fn: (s: BuildSession) => Promise<T>): Promise<T> => engine.run(fn);
-  const compare = (args: { source: string; against?: string }, on = engine): Promise<Comparison> =>
+  const compare = (args: { source: string; against?: string; includeItemText?: boolean }, on = engine): Promise<Comparison> =>
     on.run((s) => compareBuilds(on, s, args)) as unknown as Promise<Comparison>;
   const liveBridge = (s: BuildSession): LuaBridge => (s as unknown as { bridge: LuaBridge }).bridge;
   const statKeys = [...COMPARE_STAT_KEYS];
@@ -459,8 +545,8 @@ async function main(): Promise<void> {
     const gemsOf: Record<string, string> = {};
     for (const [name, xml] of Object.entries(all)) {
       const [real, read] = await Promise.allSettled([
-        reference.loadBuildXML(xml, name).then(() => reference.send({ cmd: 'compareSnapshot', stats: statKeys })),
-        live.send({ cmd: 'compareBuild', xml, label: 'source', stats: statKeys }),
+        reference.loadBuildXML(xml, name).then(() => reference.send({ cmd: 'compareSnapshot', stats: statKeys, comparison: true, itemText: true })),
+        live.send({ cmd: 'compareBuild', xml, label: 'source', stats: statKeys, comparison: true, itemText: true }),
       ]);
       assert(real.status === read.status, `${name}: a real load is ${real.status}, compareBuild ${JSON.stringify(read).slice(0, 300)} ${String((read as PromiseRejectedResult).reason)}`);
       if (real.status === 'rejected' || read.status === 'rejected') {
@@ -522,7 +608,7 @@ async function main(): Promise<void> {
       `jewel swap: ${JSON.stringify(swapped.items.changed)}`);
     const unsocketed = await compare({ source: codeNoSocket });
     assert(unsocketed.items.changed.length === 0 && unsocketed.items.onlyB.length === 0, `deallocated socket: ${JSON.stringify(unsocketed.items)}`);
-    assert(JSON.stringify(unsocketed.items.onlyA) === JSON.stringify([{ slot: `Tree jewel ${TREE_SOCKET}`, item: 'Cataclysm Stone (Cobalt Jewel)' }]),
+    assert(JSON.stringify(unsocketed.items.onlyA) === JSON.stringify([{ slot: `Tree jewel ${TREE_SOCKET}`, applySlot: `Jewel ${TREE_SOCKET}`, item: 'Cataclysm Stone (Cobalt Jewel)' }]),
       `deallocated socket: ${JSON.stringify(unsocketed.items.onlyA)}`);
     assert(((unsocketed.tree.onlyA as { jewelSockets?: number }).jewelSockets ?? 0) >= 1 && JSON.stringify(unsocketed.tree.onlyB) === '{}',
       `deallocated socket tree: ${JSON.stringify(unsocketed.tree)}`);
@@ -559,6 +645,134 @@ async function main(): Promise<void> {
       `flask slot diff: ${JSON.stringify(flaskDiff.items.changed)}`);
     assert(!flaskDiff.items.same.includes('Flask 2') && flaskDiff.items.same.includes('Flask 3'), 'only Flask 2 differs');
     assert((flaskDiff.stats.TotalEHP?.delta ?? 0) < 0, `turning the Granite Flask off lowers defences: ${JSON.stringify(flaskDiff.stats.TotalEHP)}`);
+    log('PASS');
+
+    /** The build with `itemText` in `slot`, as a code; the loaded build is as before. */
+    const withItem = (slot: string, itemText: string): Promise<string> => run(async (s) => {
+      await s.swapItemWithDiff(slot, itemText);
+      const code = await s.exportBuild('code');
+      await s.undoLastChange();
+      return code;
+    });
+
+    log('Test 10: rolled mod lines');
+    const berek = (cold: number, life: number): string => ['Rarity: UNIQUE', "Berek's Grip", 'Two-Stone Ring', 'Implicits: 1',
+      '{tags:resistance}{range:0.5}+(12-16)% to Cold and Lightning Resistances', `{tags:cold_damage}{range:${cold}}(25-30)% increased Cold Damage`,
+      `{tags:resource}{range:${life}}+(30-50) to maximum Life`, 'Adds 1 to 50 Lightning Damage to Spells and Attacks'].join('\n');
+    const [low, high, lowAgain] = [await withItem('Ring 1', berek(0, 0.5)), await withItem('Ring 1', berek(1, 0.5)), await withItem('Ring 1', berek(0.01, 0.5))];
+    const rolls = await compare({ against: low, source: high });
+    assert(JSON.stringify(rolls.items.changed) === JSON.stringify([{ slot: 'Ring 1', item: "Berek's Grip (Two-Stone Ring)",
+      modsOnlyA: ['25% increased Cold Damage'], modsOnlyB: ['30% increased Cold Damage'] }]), `two rolls: ${JSON.stringify(rolls.items.changed)}`);
+    const equal = await compare({ against: low, source: lowAgain });
+    assert(equal.items.changed.length === 0 && equal.items.same.includes('Ring 1'), `equal rolls: ${JSON.stringify(equal.items)}`);
+    // Catalyst (x1.2 on life), corruption, a line switched off, a crafted and a fractured one, and a variant selected twice.
+    const special = ['Rarity: RARE', 'Rolled Loop', 'Ruby Ring', 'Catalyst: Fertile', 'CatalystQuality: 20',
+      'Variant: One', 'Variant: Two', 'Selected Variant: 1', 'Has Alt Variant: true', 'Selected Alt Variant: 1', 'Allow Duplicate Variants: true', 'Implicits: 1',
+      '{range:0.5}+(20-30)% to Fire Resistance', '{tags:life}{range:0.2}+(30-50) to maximum Life', '{corruptedRange:1.2}{range:0}+(20-30) to Strength',
+      '{variant:1}{range:1}+(5-7) to Intelligence', '{variant:2}+99 to Intelligence', '{disabled}+11 to Dexterity', '{crafted}{range:0.5}+(10-20) to Dexterity', '{fractured}+12 to Strength'].join('\n');
+    const WANT_MODS = ['{implicit}+25% to Fire Resistance', '+40 to maximum Life', '+24 to Strength', '+7 to Intelligence', '+7 to Intelligence', '{disabled}+11 to Dexterity',
+      '{crafted}+15 to Dexterity', '{fractured}+12 to Strength'];
+    const NEW_KEYS = ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'set1', 'set2', 'set3'];
+    const [compared, plain, gap] = await run(async (s) => {
+      await s.swapItemWithDiff('Ring 1', special);
+      const snaps = [await s.compareSnapshot<RawSnapshot>(['Life'], { comparison: true }), await s.compareSnapshot<RawSnapshot>(['Life']), await s.compareSnapshot<RawSnapshot>(['Life'], { gapContext: true })];
+      await s.undoLastChange();
+      return snaps;
+    });
+    const ringMods = (snap: RawSnapshot): string[] => snap.items.find((i) => i.slot === 'Ring 1')!.mods;
+    assert(isDeepStrictEqual(ringMods(compared), WANT_MODS), `rolled lines: ${JSON.stringify(ringMods(compared))}`);
+    log('PASS');
+
+    log('Test 11: other snapshots have none of the comparison\'s fields');
+    for (const [label, snap] of [['no option', plain], ['gapContext', gap]] as const) {
+      const rows = [...snap.tree.nodes, ...snap.items, ...snap.groups] as object[];
+      const added = rows.flatMap((r) => NEW_KEYS.filter((k) => k in r));
+      assert(added.length === 0, `${label}: ${added.join()}`);
+      assert(isDeepStrictEqual(ringMods(snap), ['{implicit}+(20-30)% to Fire Resistance', '+(30-50) to maximum Life', '+(20-30) to Strength', '+(5-7) to Intelligence',
+        '+11 to Dexterity', '{crafted}+(10-20) to Dexterity', '{fractured}+12 to Strength']), `${label}: ${JSON.stringify(ringMods(snap))}`);
+    }
+    assert(JSON.stringify(Object.keys(plain).sort()) === '["config","groups","info","items","ok","stats","tree"]', `keys: ${Object.keys(plain).join()}`);
+    // What the option adds and nothing else: without it (and with the lines unrolled) both are the same.
+    const reduced = JSON.parse(JSON.stringify(compared), (k, v: unknown) => (NEW_KEYS.includes(k) && k !== 'stats' ? undefined : v)) as RawSnapshot;
+    reduced.tree.nodes.forEach((n) => delete n.stats);
+    for (const i of reduced.items) i.mods = plain.items.find((x) => x.slot === i.slot)!.mods;
+    assert(isDeepStrictEqual(reduced, plain), `the option changes other fields: ${differences(reduced, plain).join('; ')}`);
+    log('PASS');
+
+    log('Test 12: item texts and applySlot');
+    type TextRow = { slot: string; applySlot?: string; itemText?: string | { a: string; b: string } };
+    const textsOf = (c: Comparison): TextRow[] => c.items.changed as unknown as TextRow[];
+    assert(textsOf(swapped).every((r) => r.itemText === undefined) && !('itemTextOmitted' in swapped.items), 'item text without includeItemText');
+    const codeSpecial = await withItem('Ring 1', special);
+    for (const [slot, applyTo, code] of [['Ring 1', 'Ring 1', codeSpecial], [`Tree jewel ${TREE_SOCKET}`, `Jewel ${TREE_SOCKET}`, codeJewel]] as const) {
+      const withText = await compare({ source: code, includeItemText: true });
+      const [row] = textsOf(withText);
+      assert(withText.items.changed.length === 1 && row.slot === slot && (row.applySlot ?? row.slot) === applyTo && ('applySlot' in row) === (slot !== applyTo), `row: ${JSON.stringify(row)}`);
+      const texts = row.itemText as { a: string; b: string };
+      assert(/^Rarity: /.test(texts.a) && /^Rarity: /.test(texts.b) && !('itemTextOmitted' in withText.items), `texts: ${JSON.stringify(texts)}`);
+      const evaluated = await run((s) => evaluateChanges(s, { variants: [{ items: [{ slot: applyTo, itemText: texts.b }] }], stats: ['CombinedDPS', 'Life', 'TotalEHP'] }));
+      const row0 = evaluated.results[0] as unknown as { error?: string; delta: Record<string, number> };
+      assert(!row0.error, `${slot}: ${row0.error}`);
+      for (const key of ['CombinedDPS', 'Life', 'TotalEHP']) {
+        const delta = Number(withText.stats[key].b) - Number(withText.stats[key].a);
+        assert(Math.abs(row0.delta[key] - delta) <= Math.max(0.01, Math.abs(delta) * 1e-3), `${slot} ${key}: evaluate_changes ${JSON.stringify(row0)}, compare_builds ${JSON.stringify(withText.stats[key])}`);
+      }
+      const again = await compare({ source: await withItem(applyTo, texts.b), against: code });
+      assert(again.items.changed.length === 0 && again.items.same.includes(slot), `${slot}: swap_item gives another item: ${JSON.stringify(again.items.changed)}`);
+    }
+    const oneSided = await compare({ source: codeNoSocket, includeItemText: true });
+    assert(/^Rarity: RARE\nCataclysm Stone\n/.test(String((oneSided.items.onlyA[0] as TextRow).itemText)), `one-sided text: ${JSON.stringify(oneSided.items.onlyA)}`);
+    log('PASS');
+
+    log('Test 13: socket group settings');
+    const exported = await run((s) => s.exportXML());
+    const skills = exported.match(/<Skill [^>]*>/g)!;
+    const setting = (i: number, name: string, value: string): string => exported.replace(skills[i], attr(skills[i], 'Skill', name, value));
+    const fullDps = await compare({ source: setting(1, 'includeInFullDPS', 'true') });
+    assert(JSON.stringify(fullDps.gems.changed) === JSON.stringify([{ skills: 'Cold Snap + Storm Brand', includeInFullDPS: { a: false, b: true } }]) && fullDps.gems.sameGroups === cmp.gems.sameGroups,
+      `Full DPS: ${JSON.stringify(fullDps.gems)}`);
+    const selected = await compare({ source: setting(1, 'mainActiveSkill', '2') });
+    assert(JSON.stringify(selected.gems.changed) === JSON.stringify([{ skills: 'Cold Snap + Storm Brand', mainActiveSkill: { a: 'Storm Brand', b: 'Cold Snap' } }]), `active skill: ${JSON.stringify(selected.gems)}`);
+    log('PASS');
+
+    log('Test 14: node stats');
+    const listed = cmp.tree.onlyB.notables!.find((n) => n.id === target.id) as unknown as { stats: string[] };
+    assert(listed.stats.length > 0 && cmp.tree.onlyB.normal === 1 && (cmp.tree.onlyB as { normalNodes?: Array<{ count: number; ids: number[]; stats: string[] }> }).normalNodes?.[0].stats.length,
+      `stats of one-sided nodes: ${JSON.stringify(cmp.tree.onlyB)}`);
+    assert(!('statChanges' in cmp.tree), 'statChanges on the same tree');
+    const otherTree = (await compare({ source: masteriesXml })).tree as unknown as { statChanges: Array<{ id?: number; name: string; a: string[]; b: string[] }>; treeVersionNote?: string };
+    const heart = otherTree.statChanges.find((c) => c.name === 'Heart of Ice');
+    assert(heart?.id === 8833 && heart.a.includes('25% increased Cold Damage') && heart.b.includes('30% increased Cold Damage') && otherTree.treeVersionNote, `statChanges: ${JSON.stringify(otherTree.statChanges).slice(0, 600)}`);
+    log('PASS');
+
+    log('Test 15: size against a build that shares nothing');
+    const maker = new BuildSession(reference);
+    await maker.newBuild({ className: 'Marauder', ascendancy: 'Juggernaut', level: 95 });
+    const far = ['Resolute Technique', 'Unwavering Stance', 'Iron Reflexes', 'Unflinching', 'Golem\'s Blood', 'Cloth and Chain', 'Barbarism', 'Devotion', 'Sanctity', 'Discipline and Training',
+      'Bloodless', 'Butchery', 'Robust', 'Juggernaut', 'Hearty', 'Sentinel', 'Art of the Gladiator', 'Bravery', 'Golem Commander', 'Measured Fury', 'Unstoppable', 'Unbreakable'];
+    for (const name of far) {
+      const points = await maker.getPassiveTree();
+      if (((points.summary as { totalPoints?: number }).totalPoints ?? 0) >= 115) break;
+      await maker.allocateNodes([name]).catch((e: unknown) => assert(e instanceof UserError, String(e)));
+    }
+    const slots = ['Weapon 1', 'Weapon 2', 'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Belt', 'Flask 1', 'Flask 3', 'Flask 4', 'Flask 5'];
+    const bases = ['Vaal Axe', '', 'Royal Burgonet', 'Glorious Plate', 'Titan Gauntlets', 'Titan Greaves', 'Onyx Amulet', 'Diamond Ring', 'Ruby Ring', 'Leather Belt', 'Divine Life Flask', 'Ruby Flask', 'Basalt Flask', 'Diamond Flask'];
+    for (const [i, slot] of slots.entries()) {
+      if (!bases[i]) continue;
+      await maker.swapItemWithDiff(slot, [...(slot.startsWith('Flask') ? ['Rarity: MAGIC', bases[i]] : ['Rarity: RARE', `Far Thing ${i}`, bases[i]]), `+${80 + i} to maximum Life`, `+${30 + i}% to Fire Resistance`, `+${31 + i}% to Cold Resistance`,
+        `+${32 + i}% to Lightning Resistance`, `+${40 + i} to Strength`, `Adds ${5 + i} to ${20 + i} Physical Damage to Attacks`].join('\n'));
+    }
+    for (const gems of [['Cyclone', 'Melee Physical Damage', 'Fortify', 'Brutality', 'Infused Channelling'], ['Leap Slam', 'Faster Attacks', 'Momentum'], ['Determination', 'Enlighten'], ['Pride'],
+      ['Molten Shell', 'Steelskin', 'Cast when Damage Taken'], ['Ground Slam', 'Maim', 'Multistrike']]) {
+      await maker.createSocketGroup({ gems: gems.map((name) => ({ name })) }).catch((e: unknown) => assert(e instanceof UserError, String(e)));
+    }
+    await maker.setConfigWithUndo({ usePowerCharges: true, useFrenzyCharges: true, useEnduranceCharges: true, enemyIsBoss: 'Pinnacle' });
+    const different = await compare({ source: await maker.exportBuild('code') });
+    const size = JSON.stringify(different).length;
+    log(`  ${size} characters: ${Object.entries(different).map(([k, v]) => `${k} ${JSON.stringify(v).length}`).join(', ')}; points ${JSON.stringify(different.tree.points)}`);
+    assert(different.tree.points.b >= 90 && different.items.changed.length >= 13 && different.gems.onlyB.length >= 5, 'the build is not much different');
+    assert(size < 30_000, `a default comparison has ${size} characters`);
+    assert((await liveState()) === stateNow, 'the comparisons changed the live build, undo depth or journal');
     log('PASS');
 
     console.log('\nALL COMPARE BUILDS TESTS PASSED');

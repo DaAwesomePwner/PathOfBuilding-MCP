@@ -190,6 +190,11 @@ function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
 gameCompat.socketLetter = "?"
 function gameCompat.snapshotItem(_item, _row) end
 function gameCompat.snapshotGem(_gem, _row) end
+-- The same rows of a comparison (compareSnapshot `comparison`,
+-- lua/compare-snapshot.lua) only: PoE2 adds an item's Affinity tags and the
+-- weapon sets a socket group is enabled for.
+function gameCompat.compareItem(_item, _row) end
+function gameCompat.compareGroup(_group, _row) end
 -- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
 -- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
 function gameCompat.gapGearSockets(_weaponSet) return nil end
@@ -7326,6 +7331,15 @@ local DISPATCH = {
 					buildFlag = build and build.buildFlag == true,
 				}
 			end
+			if op == "itemMultipliers" then
+				-- The multipliers PoB's last calculation counted over the equipped
+				-- items whose name starts with `prefix` (PoE2: "AffinityItem").
+				local env, found = build and build.calcsTab and build.calcsTab.mainEnv, { }
+				for name, value in pairs(env and env.itemModDB and env.itemModDB.multipliers or { }) do
+					if name:sub(1, #tostring(cmd.prefix)) == cmd.prefix then found[#found + 1] = { name = name, value = value } end
+				end
+				return { multipliers = found }
+			end
 			userError("Unknown engineSelfTest op: " .. tostring(op))
 		end,
 	},
@@ -7410,8 +7424,17 @@ do
 	-- committed build), allocated passive nodes, items by slot, socket groups
 	-- and the config input. Changes nothing. (Helpers are locals of the
 	-- handler: the main chunk is at Lua's limit of 200 locals.)
+	-- `comparison` (compare_builds, both sides): rolled mod lines, node stats,
+	-- socket group settings and PoE2's Affinity tags as well
+	-- (lua/compare-snapshot.lua). Samples never set it: their format is fixed.
+	gameCompat.comparison = dofile(bridgeDir .. "/compare-snapshot.lua")({
+		gameCompat = gameCompat,
+		activeEffects = buildEdit.activeEffects,
+		stripColorCodes = stripColorCodes,
+	})
 	DISPATCH.compareSnapshot = {
 		handler = function(cmd)
+			local comparison = cmd.comparison and gameCompat.comparison or nil
 			local stats = probe.probe({ stats = cmd.stats or statKeys }).base
 			local spec = build.spec
 			local points, ascPoints = gameCompat.pointCounts(spec)
@@ -7434,6 +7457,7 @@ do
 					questReward = node.isQuestReward == true or nil,
 					granted = gameCompat.isGrantedPassive(node) or nil,
 				}
+				if comparison then comparison.node(node, nodes[#nodes]) end
 			end
 			table.sort(nodes, function(a, b) return a.id < b.id end)
 
@@ -7491,9 +7515,10 @@ do
 					swap = flags.swap,
 					inactive = flags.inactive,
 					flaskActive = flags.flaskActive,
-					mods = modLines(item),
+					mods = (comparison and comparison.modLines or modLines)(item),
 				}
 				gameCompat.snapshotItem(item, row)
+				if comparison then gameCompat.compareItem(item, row) end
 				items[#items + 1] = row
 			end
 			local activeSet = slotChecks.activeWeaponSet()
@@ -7557,6 +7582,7 @@ do
 					main = build.mainSocketGroup == i or nil,
 					gems = gems,
 				}
+				if comparison then comparison.group(group, groups[i]) end
 			end
 			local result = {
 				info = getBuildInfo(),
@@ -7599,7 +7625,8 @@ do
 	-- which PoB's CompareEntry loads next to the loaded one
 	-- (lua/compare-entry.lua). It goes through loadXML's checks and XML fixes
 	-- (root element, new_build requests, campaign rewards), and `label`
-	-- ("source" / "against") names it in a refusal.
+	-- ("source" / "against") names it in a refusal. `comparison` and
+	-- `itemText` as for compareSnapshot.
 	local entries = dofile(bridgeDir .. "/compare-entry.lua")({
 		GAME = GAME,
 		mainObject = mainObject,
@@ -7637,7 +7664,7 @@ do
 				local body
 				DISPATCH.loadXML.handler({ xml = cmd.xml, compare = function(xmlText)
 					body = entries.read(xmlText, label .. " build", function()
-						return DISPATCH.compareSnapshot.handler({ stats = cmd.stats })
+						return DISPATCH.compareSnapshot.handler({ stats = cmd.stats, comparison = cmd.comparison, itemText = cmd.itemText })
 					end)
 					return { info = { } } -- what loadXML's wrappers add to
 				end })

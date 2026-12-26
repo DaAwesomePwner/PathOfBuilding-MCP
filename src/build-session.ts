@@ -672,20 +672,21 @@ export class BuildSession {
   /**
    * compare_builds' read of the loaded build (the bridge's read-only
    * `compareSnapshot`): build info, the given stat keys, allocated nodes,
-   * items by slot, socket groups and the config input.
+   * items by slot, socket groups and the config input. `comparison` adds what
+   * only compare_builds reads (rolled mod lines, node stats, ...), `itemText`
+   * each item's text.
    */
-  async compareSnapshot<T>(stats: string[], options: { gapContext?: boolean } = {}): Promise<T> {
+  async compareSnapshot<T>(stats: string[], options: { gapContext?: boolean; comparison?: boolean; itemText?: boolean } = {}): Promise<T> {
     if (!this.buildInfo) throw new UserError('No build loaded — call load_build first, or pass `against` to compare two other builds');
     // `gapContext` (community_gap_report): also the weapon set in use and the allocated passive-tree sockets' kinds.
-    const cmd = options.gapContext ? { cmd: 'compareSnapshot', stats, gapContext: true } : { cmd: 'compareSnapshot', stats };
-    return this.withLock(() => this.bridge.send<T>(cmd));
+    return this.withLock(() => this.bridge.send<T>({ cmd: 'compareSnapshot', stats, ...options }));
   }
 
   /**
    * The bridge's `compareBuild`: another build (XML), read next to the loaded
    * one in this engine (compare_builds). Needs no loaded build.
    */
-  async readCompareBuild<T>(command: { cmd: 'compareBuild'; xml: string; label: string; stats: string[] }): Promise<T> {
+  async readCompareBuild<T>(command: { cmd: 'compareBuild'; xml: string; label: string; stats: string[]; comparison?: boolean; itemText?: boolean }): Promise<T> {
     return this.withLock(() => this.bridge.send<T>(command));
   }
 
