@@ -533,7 +533,7 @@ jitCalls = { }
 local start = jit.opt.start
 jit.opt.start = function(...)
   for _, o in ipairs({ ... }) do
-    if ${JSON.stringify(refuse)} ~= "" and o:find(${JSON.stringify(refuse)}, 1, true) and not o:find("=8192", 1, true) then error("refused " .. o) end
+    if ${JSON.stringify(refuse)} ~= "" and o:find(${JSON.stringify(refuse)}, 1, true) then error("refused " .. o) end
   end
   start(...)
   for _, o in ipairs({ ... }) do jitCalls[#jitCalls + 1] = o end
@@ -624,6 +624,8 @@ async function testStableLoads(bridge: LuaBridge, lua: <T>(code: string) => Prom
     ['a SkillDPS row only later ones have', 'self.mainOutput.SkillDPS = n > 1 and { { name = "x", dps = 1, count = 1 } } or { }', 3],
     ['a socket group that changed', 'if n == 2 then build.skillsTab.socketGroupList[1].enabled = not build.skillsTab.socketGroupList[1].enabled end', 3],
     ['a slot that was emptied', 'if n == 2 then build.itemsTab.slots.Belt.selItemId = 0 end', 3],
+    ['a character level that changed', 'if n == 2 then build.characterLevel = build.characterLevel + 1 end', 3],
+    ['a config input that changed', 'if n == 2 then build.configTab.input.testInput = 1 end', 3],
     ['PoB asking for another one', 'if n == 2 then build.buildFlag = true end', 3],
   ];
   for (const [name, code, expected] of cases) {
@@ -632,6 +634,21 @@ async function testStableLoads(bridge: LuaBridge, lua: <T>(code: string) => Prom
     assert((await count()) === expected, `${name}: ${await count()} recalculations, expected ${expected}`);
   }
   await lua('afterRecalc(nil)');
+
+  // Automatic level: PoB sets it from the allocated points after a
+  // recalculation, so a build saved with another level needs the third.
+  const withLevel = (level: number) => xml.replace(/<Build\b[^>]*>/, (tag) =>
+    tag.replace(/ (level|characterLevelAutoMode)="[^"]*"/g, '').replace('<Build', `<Build level="${level}" characterLevelAutoMode="true"`));
+  await bridge.loadBuildXML(withLevel(1));
+  const level = await lua<number>('return build.characterLevel');
+  assert(level > 1, `automatic level still ${level}`);
+  for (const [saved, expected] of [[1, 3], [level, 2]]) {
+    await bridge.loadBuildXML(withLevel(saved));
+    assert((await count()) === expected, `automatic level saved as ${saved}: ${await count()} recalculations, expected ${expected}`);
+    const output = await lua<string>('return flatOutput()');
+    await lua('recalc()');
+    assert((await lua<string>('return flatOutput()')) === output, `automatic level saved as ${saved}: a further recalculation changed the output`);
+  }
 }
 
 interface NodeVariant {
@@ -692,6 +709,14 @@ async function test15Recalculations(): Promise<void> {
     await check('a swap', { deallocate: [c], allocate: [a] }, 2);
     await check('two allocations, and a recalculation that changes the build', { allocate: [a, b] }, 2,
       'afterRecalc(function(_, n) if n == 1 then build.skillsTab.socketGroupList[1].label = "changed" end end)');
+    // PoB sets an automatic level from the points after the recalculation: the next one counts.
+    const session = new BuildSession(bridge);
+    const loadAuto = async () => {
+      await session.newBuild({ className: 'Witch', level: 1 });
+      await bridge.send({ cmd: 'setCharacterLevel', level: 1, autoMode: true });
+    };
+    await loadAuto();
+    await assertSlowVariant(bridge, lua, loadAuto, 'auto level', { allocate: (await plainNodes(bridge, 'allocate')).slice(0, 2) }, 2);
   } finally {
     bridge.killProcess();
   }

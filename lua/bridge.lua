@@ -902,7 +902,8 @@ end
 -- and compiles again. Raise the cap once Launch.lua has set it, and maxtrace
 -- (traces kept) with it, else that limit is hit first; a higher value PoB
 -- asks for itself stays. Speed only: a LuaJIT without jit.opt, or one that
--- refuses an option, runs with what it has.
+-- refuses an option (PoB's own too), runs with what it has, so each option is
+-- set on its own.
 do
 	local launchChunk = assert(pobLoadfile(SCRIPT_PATH .. "/Launch.lua"))
 	local jitLib = rawget(_G, "jit")
@@ -913,11 +914,12 @@ do
 	else
 		local limits = { maxtrace = 60000, maxmcode = 32768 }
 		opt.start = function(...)
+			if select("#", ...) == 0 then return start() end
 			for _, option in ipairs({ ... }) do
 				local name, value = tostring(option):match("^(%a+)=(%d+)$")
 				if limits[name] then limits[name] = math.max(limits[name], tonumber(value)) end
+				pcall(start, option)
 			end
-			return start(...)
 		end
 		launchChunk()
 		opt.start = start
@@ -1031,7 +1033,7 @@ function loadBuildFromXML(xmlText, name)
 	-- EHP and a few derived stats could differ by 5-10% between the first
 	-- getStats and later ones. The second recalculation is the next frame,
 	-- the third the one after it. A recalculation depends only on the build,
-	-- of which it can itself change only what recalcState lists. So when the
+	-- of which its frame can itself change only what recalcState lists. So when the
 	-- second one gave the first one's output and left that state as the first
 	-- one had, the third would repeat it and is skipped; anything else
 	-- (also PoB asking for another recalculation) runs it.

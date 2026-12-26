@@ -1146,12 +1146,15 @@ return function(ctx)
 		return fp
 	end
 
-	-- The part of the committed build a recalculation can itself change, as
-	-- text: allocated nodes (PoE2 allocates item-granted passives), what the
-	-- item slots hold (PoE2 empties charm slots over the limit and weapon slots
-	-- that lost a keystone), the main and Calcs-tab groups and the active skill
-	-- set's groups and gems, every plain field (granted groups come and go, and
-	-- PoE2 sets granted gem levels and weapon sets). When a recalculation left
+	-- The part of the committed build a recalculation's frame can itself change,
+	-- as text: the character level (right after recalculating, PoB sets an
+	-- automatic level from the allocated points) with the enemy level and config
+	-- values PoB then rebuilds from it; allocated nodes (PoE2 allocates
+	-- item-granted passives); what the item slots hold (PoE2 empties charm slots
+	-- over the limit and weapon slots that lost a keystone); the main and
+	-- Calcs-tab groups and the active skill set's groups and gems, every plain
+	-- field (granted groups come and go, and PoE2 sets granted gem levels and
+	-- weapon sets). When a recalculation left
 	-- it as it was, another one would repeat it (see loadBuildFromXML in
 	-- bridge.lua and probeCommit). Values, not identities: PoB-PoE2 makes the
 	-- Thorns group's gem anew every time. `matchesSocket` is left out (only
@@ -1176,6 +1179,8 @@ return function(ctx)
 		end
 		local skillsTab, tab = build.skillsTab, build.itemsTab
 		add("main", build.mainSocketGroup, build.calcsTab.input.skill_number, ctx.selectedWeaponSet(), build.calcsTab.mainEnv.weaponSet)
+		local config = build.configTab
+		add("level", build.characterLevel, config.enemyLevel, plainFields(config.input), plainFields(config.placeholder))
 		local nodes = { }
 		for id, node in pairs(build.spec.allocNodes) do
 			nodes[#nodes + 1] = id .. ":" .. tostring(node.allocMode) .. ":" .. tostring(node.isGrantedPassive)
@@ -1907,10 +1912,11 @@ return function(ctx)
 		build.buildFlag = true
 		ctx.gameCompat.holdSlots(false)
 		local output = ctx.pumpAndRead()
-		if deferred and M.recalcState() ~= deferred then
+		if deferred and (build.buildFlag or M.recalcState() ~= deferred) then
 			-- The recalculation changed the build itself (a skill a node grants,
-			-- a passive an item grants, an emptied slot), so the one above stood in
-			-- for the deferred one and the final one is still to come.
+			-- a passive an item grants, an emptied slot, an automatic level), so
+			-- the one above stood in for the deferred one and the final one is
+			-- still to come.
 			build.buildFlag = true
 			output = ctx.pumpAndRead()
 		end
