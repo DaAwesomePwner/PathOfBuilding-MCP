@@ -122,7 +122,7 @@ Paths are resolved per game in this order: **environment variable → saved conf
 - macOS: `~/Library/Application Support/pob-mcp-server/config.json`
 - Linux: `$XDG_CONFIG_HOME/pob-mcp-server/config.json` (default `~/.config/pob-mcp-server/`)
 
-The file holds one entry per game (`games.poe1`, `games.poe2`, each with its own `pobPath` and `luajitPath`); configuring one game keeps the other's entry. The top-level fields repeat the PoE1 entry, so an older version of this server still reads it, and a file an older version wrote is read as the PoE1 entry. `lastGame` remembers the game you used last, so its engine is ready first at the next start (PoE1's when PoE2's Path of Building is no longer found). The `rewrite-cache` folder beside the file holds Path of Building files adapted to your LuaJIT, for faster starts; it can be deleted at any time.
+The file holds one entry per game (`games.poe1`, `games.poe2`, each with its own `pobPath` and `luajitPath`); configuring one game keeps the other's entry. The top-level fields repeat the PoE1 entry, so an older version of this server still reads it, and a file an older version wrote is read as the PoE1 entry. `lastGame` remembers the game you used last, so its engine is ready first at the next start (PoE1's when PoE2's Path of Building or LuaJIT is no longer found). The `rewrite-cache` folder beside the file holds Path of Building files adapted to your LuaJIT, for faster starts; it can be deleted at any time.
 
 The saved community samples (`add_sample_builds`) are one JSON file each in a `samples/` folder next to it (`<config dir>/samples/<name>.json`), never inside the PoB install.
 
@@ -142,7 +142,7 @@ PoB updates itself in place (both editions). The server reads each game's PoB ve
 
 ## Path of Exile 2
 
-One server serves both games with the same tools. Each game has its own engine: when the server connects, one engine starts in the background: PoE2's when you used PoE2 last and its Path of Building is found, else PoE1's. The other starts on the first call for its game, so a PoE1-only setup never starts or looks for anything PoE2.
+One server serves both games with the same tools. Each game has its own engine: when the server connects, one engine starts in the background: PoE2's when you used PoE2 last and its Path of Building and LuaJIT are found, else PoE1's. The other starts on the first call for its game, so a PoE1-only setup never starts or looks for anything PoE2.
 
 - **Which game a call uses.** Every engine tool takes an optional `game` (`"poe1"` / `"poe2"`). Without it the call uses the **active game**: the game of the last successful `load_build`, `new_build` or `reset_build`, or of the last call with an explicit `game` to a tool that changes a build (that call makes its game active as soon as it is accepted, whatever its outcome). With neither, PoE1. The game is decided once when the call starts. An explicit `game` on a read-only tool does not change the active game.
 - **`load_build` picks the game from the build**: a build XML with the root element `<PathOfBuilding>` is PoE1, `<PathOfBuilding2>` is PoE2 (codes, pobb.in and pastebin links are decoded first). A `game` argument that contradicts the build is refused. Replies of `load_build`, `new_build`, `reset_build`, `undo_last_change`, `export_build` and every tool that changes the build carry `game`. `get_engine_info` reports both engines and `activeGame`.
