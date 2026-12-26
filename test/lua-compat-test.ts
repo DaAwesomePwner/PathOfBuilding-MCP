@@ -6,7 +6,7 @@
 // Needs only a luajit binary.
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -798,6 +798,20 @@ async function bridgeTests(luajit: string, root: string): Promise<void> {
   check(prepareRewriteCache(path.join(root, 'a-file'), pob) === undefined, 'a file where the folder should be: no cache');
   console.log('PASS: no cache inside a PoB folder of either layout, or where no folder can be');
 
+  // The install's own folder replaced by a link into PoB (a junction on Windows).
+  const redirected = path.join(root, 'redirected');
+  const leaf = prepareRewriteCache(redirected, pob)!;
+  rmSync(leaf, { recursive: true });
+  symlinkSync(pob, leaf, 'junction');
+  const sentinel = path.join(pob, 'keep.tmp');
+  writeFileSync(sentinel, 'keep');
+  utimesSync(sentinel, new Date(0), new Date(0));
+  const pobTime = statSync(pob).mtimeMs;
+  const untouched = (): boolean => existsSync(sentinel) && statSync(pob).mtimeMs === pobTime;
+  check(prepareRewriteCache(redirected, pob) === undefined && untouched(), 'PoB must stay untouched behind a linked folder');
+  check((await childFolder(redirected)) === 'nil' && untouched(), 'a linked folder must not reach the child');
+  console.log('PASS: a link in place of the install folder is refused');
+
   const own = prepareRewriteCache(cacheDir, pob);
   check(own, 'expected a cache folder');
   const old = new Date(Date.now() - 3_600_000);
@@ -805,6 +819,9 @@ async function bridgeTests(luajit: string, root: string): Promise<void> {
   for (const name of ['old.tmp', 'old.rewrite']) utimesSync(path.join(own, name), old, old);
   utimesSync(own, old, old); // the install not started for longest
   writeFileSync(path.join(cacheDir, 'keep.txt'), '');
+  const link = path.join(cacheDir, '0123456789abcdef');
+  symlinkSync(pob, link, 'junction');
+  utimesSync(pob, new Date(0), new Date(0)); // followed, the link would be the first to go
   const others = Array.from({ length: 7 }, (_, i) => prepareRewriteCache(cacheDir, install(`other-${i}`)));
   check(new Set([own, ...others]).size === 8 && existsSync(own), 'eight installs should each keep a folder');
   prepareRewriteCache(cacheDir, pob);
@@ -813,6 +830,7 @@ async function bridgeTests(luajit: string, root: string): Promise<void> {
   prepareRewriteCache(cacheDir, install('other-8'));
   check(existsSync(own) && !existsSync(others[0]!) && others.slice(1).every((d) => existsSync(d!)), 'only the longest unused install should go');
   check(existsSync(path.join(cacheDir, 'keep.txt')), 'only install folders may be pruned');
+  check(existsSync(link) && existsSync(sentinel) && existsSync(path.join(pob, 'Launch.lua')), 'pruning must not follow or remove a link');
   console.log('PASS: stale temp files and the longest unused installs are dropped');
 }
 

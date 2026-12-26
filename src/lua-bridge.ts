@@ -1,6 +1,6 @@
 import { ChildProcess, spawn } from 'child_process';
 import { createHash } from 'crypto';
-import { mkdirSync, readdirSync, realpathSync, rmSync, statSync, utimesSync } from 'fs';
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, utimesSync } from 'fs';
 import path from 'path';
 import { decodeBuildCode, fetchBuildFromURL } from './build-source.js';
 import { circuitOpen, engineDown, loadAfterRestart, MAX_CRASHES } from './engine-messages.js';
@@ -167,8 +167,9 @@ function realPathOf(p: string): string {
  * The folder under `cacheDir` for the rewritten files of the install at
  * `pobPath`, created if needed: one per install, since PoB loads its files by
  * relative path. Drops temp files of killed engines and the folders of installs
- * not started for longest. Undefined (no cache) when it cannot be created or
- * lies inside a Path of Building folder of either game.
+ * not started for longest. Undefined (no cache) when it cannot be created, lies
+ * inside a Path of Building folder of either game, or is a link: that could
+ * lead into one, and nothing here may write or delete there.
  */
 export function prepareRewriteCache(cacheDir: string, pobPath: string): string | undefined {
   try {
@@ -182,17 +183,18 @@ export function prepareRewriteCache(cacheDir: string, pobPath: string): string |
     const name = createHash('sha256').update(fold(install)).digest('hex').slice(0, 16);
     const own = path.join(root, name);
     mkdirSync(own, { recursive: true });
+    if (fold(realpathSync.native(own)) !== fold(own)) return undefined;
     try {
       const now = new Date();
       utimesSync(own, now, now); // last use, for the pruning below
-      const age = (p: string): number => now.getTime() - statSync(p).mtimeMs;
+      const age = (p: string): number => now.getTime() - lstatSync(p).mtimeMs;
       for (const file of readdirSync(own)) {
         const full = path.join(own, file);
         if (file.endsWith('.tmp') && age(full) > STALE_REWRITE_TEMP_MS) rmSync(full, { force: true });
       }
-      readdirSync(root)
-        .filter((entry) => /^[0-9a-f]{16}$/.test(entry) && entry !== name)
-        .map((entry) => ({ full: path.join(root, entry), age: age(path.join(root, entry)) }))
+      readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^[0-9a-f]{16}$/.test(entry.name) && entry.name !== name)
+        .map((entry) => ({ full: path.join(root, entry.name), age: age(path.join(root, entry.name)) }))
         .sort((a, b) => a.age - b.age)
         .slice(MAX_REWRITE_CACHE_INSTALLS - 1)
         .forEach(({ full }) => rmSync(full, { recursive: true, force: true }));

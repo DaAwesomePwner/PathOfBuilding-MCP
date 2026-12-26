@@ -10,8 +10,8 @@
  *  - failing loads return errors and the engine recovers
  *  - getBuildInfo reports treeVersion / latestTreeVersion
  *  - Lua print() cannot corrupt the JSON protocol
- *  - the cache of rewritten PoB files: a second PoE2 boot uses it and gives the
- *    same stats, and neither game's PoB folder changes (needs POB2_PATH)
+ *  - the cache of rewritten PoB files: later PoE2 boots (live and temporary) read
+ *    it and write only a missing entry, with the same stats, and neither game's PoB folder changes (needs POB2_PATH)
  */
 import { spawnSync } from 'child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
@@ -434,18 +434,42 @@ async function rewriteCacheTest(): Promise<void> {
       await s.loadBuild(xml);
       return (s as unknown as { bridge: LuaBridge }).bridge.getStats();
     });
-    // A file missed by a later boot would be written again, with a new mtime.
     const written = snapshotTree(cacheDir);
     const entries = [...written.keys()].filter((f) => f.endsWith('.rewrite'));
     if (entries.length === 0) {
       const native = spawnSync(poe2.paths.luajitPath, ['-e', `assert(loadstring([==[${ALL_EXTENSIONS}]==]))`]).status === 0;
       assert(native, 'The first PoE2 boot cached no rewritten file');
     }
-    const warm = await read();
+    /**
+     * One entry is removed before `boot`. Its coming back shows the cache is on
+     * for that engine; a file that was not read from its entry would be written
+     * again, with a new mtime, so the others keeping theirs shows they were read.
+     */
+    const readsCache = async <T>(label: string, removed: string | undefined, boot: () => Promise<T>): Promise<T> => {
+      if (removed === undefined) return boot(); // native: nothing is cached
+      const file = path.join(cacheDir, removed);
+      const others = snapshotTree(cacheDir);
+      others.delete(removed);
+      const content = readFileSync(file);
+      rmSync(file);
+      const result = await boot();
+      assert(existsSync(file) && readFileSync(file).equals(content), `${label}: the removed entry ${removed} was not written again`);
+      const problems = diffDir(others, snapshotTree(cacheDir)).filter((p) => p !== `${removed} was created`);
+      assert(problems.length === 0, `${label}: entries were not read: ${problems.join('; ')}`);
+      return result;
+    };
+    assert(entries.length !== 1, 'Several PoE2 files should be cached');
+    // The smallest ones, so that the boot below is timed almost fully warm.
+    const [first, second] = entries.sort((a, b) => written.get(a)!.size - written.get(b)!.size);
+    const warm = await readsCache('temporary engine', first, read);
     assert(JSON.parse(warm.stats).Life > 0 && warm.stats === JSON.stringify(live), 'Stats differ on a boot from the cache');
+    await readsCache('live engine', second, () => engine.reload());
+    const reloaded = await engine.run((s) => (s as unknown as { bridge: LuaBridge }).bridge.getStats());
+    assert(JSON.stringify(reloaded) === warm.stats, 'Stats differ after the live engine booted from the cache');
+    const settled = snapshotTree(cacheDir);
     await engine1.run(async (s) => s.newBuild({ className: 'Witch' }));
-    const kept = diffDir(written, snapshotTree(cacheDir)).filter((p) => !p.endsWith(' was created'));
-    assert(kept.length === 0, `Entries should be used, not written again: ${kept.join('; ')}`);
+    const kept = diffDir(settled, snapshotTree(cacheDir)).filter((p) => !p.endsWith(' was created'));
+    assert(kept.length === 0, `A PoE1 boot must leave the PoE2 entries alone: ${kept.join('; ')}`);
     rmSync(cacheDir, { recursive: true, force: true });
     const cold = await read();
     assert(cold.stats === warm.stats, 'Stats differ between a boot that rewrites and one from the cache');

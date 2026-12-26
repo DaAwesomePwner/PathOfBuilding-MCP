@@ -16,6 +16,7 @@ import { BuildSession } from '../src/build-session.js';
 import type { LuaBridge } from '../src/lua-bridge.js';
 import { decodeBuildCode as reexportedDecode } from '../src/lua-bridge.js';
 import { parseBuildURL, UserError, validateBuildSource } from '../src/validation.js';
+import './_skip.js'; // temporary config folder
 
 const XML = '<?xml version="1.0"?><PathOfBuilding><Build level="90" className="Witch"/></PathOfBuilding>';
 const CODE = encodeBuildCode(XML);
