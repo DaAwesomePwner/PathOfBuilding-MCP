@@ -434,8 +434,9 @@ async function test8Convert(): Promise<void> {
   }
   // Same rule for what-if probes: a probe whose engine died fails its call
   // without starting a fresh engine (compare_items runs on the `probe`
-  // command), and the restore after a fallback variant (several node changes:
-  // snapshot, `probeCommit`, restore) whose engine died never runs on one.
+  // command), and the restore after a fallback variant (an item in a tree
+  // jewel socket: snapshot, `probeCommit`, restore) whose engine died never
+  // runs on one.
   for (const fault of ['exitOn_probe', 'exitOn_probeCommit']) {
     const bridge = newBridge(120_000, fault);
     const { session, base } = await primedSession(bridge);
@@ -443,7 +444,7 @@ async function test8Convert(): Promise<void> {
     const spawns = bridge.getSpawnCount();
     const e = await rejection(fault === 'exitOn_probe'
       ? session.compareItems('Ring 1', [RING_A])
-      : session.probe({ variants: [{ allocate: reachable }] }));
+      : session.probe({ variants: [{ allocate: reachable, items: [{ slot: 'Jewel 36634', unequip: true }] }] }));
     // A `probe` crash has nothing to restore; a fallback's restore is refused on the dead engine.
     const expected = fault === 'exitOn_probe' ? /exited unexpectedly/ : /stopped during this call/;
     assert(!(e instanceof UserError) && expected.test(e.message), `${fault}: probe on a dead engine: ${e.message}`);

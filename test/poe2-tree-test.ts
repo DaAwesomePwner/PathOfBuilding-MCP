@@ -46,7 +46,8 @@ import {
   STATS, assert, log, assertSameStats, specState, fingerprint, state, assertSameState, weaponSets, overrides, expectUserError, undoAndReplay, assertParity,
 } from './_poe2-tree-state.js';
 import type { ProbeVariant } from '../src/probe.js';
-import { assertWholeOutputParity, randomTreeChange, seededPick, treeCandidates, untouchedState, wholeOutputBridge } from './probe-test.js';
+import { MAX_SEARCH_COPIES } from '../src/tree-search.js';
+import { assertComparisonsApart, assertWholeOutputParity, randomTreeChange, seededPick, treeCandidates, untouchedState, wholeOutputBridge } from './probe-test.js';
 import { setupTestEnv } from './_skip.js';
 
 const env = setupTestEnv('poe2');
@@ -356,9 +357,50 @@ export async function test3bTreeCopy(): Promise<void> {
     }
     assert(onCopy >= 10, `only ${onCopy} of ${random.length} random variants ran on the copy`);
     log(`  ${random.length} random variants equal the full recalculation (${onCopy} on the copy)`);
+
+    // A comparison with a build on another tree version between them (compare_builds uses this engine).
+    const release = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8');
+    await assertComparisonsApart(session, bridge, release, [named[1][1], named[2][1], named[5][1]]);
+    log('  comparisons between variants on the copy change neither');
   } finally {
     await bridge.shutdown();
   }
+  log('  ok');
+}
+
+// Main-tree paths through weapon-set nodes take them over, on the copy of the
+// tree. With a tree surrounded by them nearly every candidate does: the search
+// runs MAX_SEARCH_COPIES of those what-ifs, fewest points first, and names the rest.
+async function test3cSearchCap(bridge: LuaBridge): Promise<void> {
+  log('Test 3c: find_best_next_nodes caps the what-ifs on the copy of the tree');
+  const session = await primedSession(bridge);
+  const pick = seededPick(77);
+  const around = (await bridge.send<{ nodes: Array<{ id: number; type: string; points: number }> }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 4, weaponSet: 1 }))
+    .nodes.filter((n) => n.points >= 2 && n.type !== 'Socket').map((n) => n.id);
+  for (let i = 0; i < 14; i++) {
+    const id = pick(around);
+    if (weaponSets(await specState(bridge))[id] === undefined) await session.allocateNodes([id], [], { weaponSet: 1 });
+  }
+  const before = await state(session, bridge);
+  type Listed = { id: number; type: string; points: number; treeSteps?: number; isAttribute?: boolean };
+  const listed = (await bridge.send<{ nodes: Listed[] }>({ cmd: 'probe', candidates: 'allocate', maxPoints: 10 })).nodes.filter((n) => n.type !== 'Socket');
+  const tries = (nodes: Listed[]): number => nodes.reduce((n, c) => n + (c.isAttribute ? 3 : 1), 0);
+  const copies = listed.filter((n) => n.treeSteps !== undefined);
+  assert(tries(copies) > 2 * MAX_SEARCH_COPIES, `only ${tries(copies)} what-ifs on the copy: the cap is not exercised`);
+
+  const started = Date.now();
+  const res = await session.findBestNextNodes(5000, 'CombinedDPS', false, 10);
+  const ms = Date.now() - started;
+  const skipped = new Set(res.skipped.map((n) => n.nodeId));
+  const kept = copies.filter((n) => !skipped.has(n.id));
+  assert(res.evaluated + res.skipped.length === listed.length, `evaluated ${res.evaluated} + skipped ${res.skipped.length} of ${listed.length}`);
+  assert(res.rankings.length === res.evaluated && res.rankings.every((r) => !skipped.has(r.nodeId)), 'every evaluated node is ranked');
+  assert(res.skipped.every((s) => copies.some((n) => n.id === s.nodeId) && s.reason.includes(`at most ${MAX_SEARCH_COPIES} such what-ifs`)),
+    `only capped nodes are skipped, with the reason: ${JSON.stringify(res.skipped[0])}`);
+  assert(tries(kept) <= MAX_SEARCH_COPIES && tries(kept) > MAX_SEARCH_COPIES - 3, `${tries(kept)} what-ifs on the copy were run`);
+  assert(Math.max(...kept.map((n) => n.points)) <= Math.min(...res.skipped.map((s) => s.points)), 'the nodes with the fewest points come first');
+  assertSameState('after the capped search', await state(session, bridge), before);
+  log(`  ${listed.length} candidates, ${copies.length} on the copy: ${res.evaluated} evaluated, ${res.skipped.length} skipped, ${ms} ms`);
   log('  ok');
 }
 
@@ -619,7 +661,7 @@ function testAttributeCopy(): void {
 async function main(): Promise<void> {
   testAttributeCopy();
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
+  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test3cSearchCap, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {

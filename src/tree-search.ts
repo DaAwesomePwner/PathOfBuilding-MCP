@@ -12,7 +12,10 @@
 // find_worst_allocated_nodes nodes whose dependents include one) are capped at
 // MAX_SEARCH_FALLBACKS per search, in the order most likely to matter for the
 // ranking, and the rest are reported as skipped:
-//   * find_best_next_nodes: the cheapest paths first;
+//   * find_best_next_nodes: the cheapest paths first (and so are the what-ifs
+//     on the copy of the tree, at most MAX_SEARCH_COPIES: on a PoE2 build
+//     whose tree is surrounded by weapon-set nodes nearly every path takes
+//     one over, which can be over a thousand candidates);
 //   * find_worst_allocated_nodes: the calculator candidates are evaluated
 //     first; a slow candidate's removal also removes every evaluated
 //     candidate among its dependents (with their own dependents), and the
@@ -51,6 +54,12 @@ export const DEFAULT_MAX_POINTS = 3;
 export const MAX_MAX_POINTS = 10;
 /** Candidates needing a full recalculation (~0.1-0.3 s each) evaluated per search, so a search stays within a few seconds. */
 export const MAX_SEARCH_FALLBACKS = 8;
+/**
+ * find_best_next_nodes: what-ifs on the copy of the tree (~20-50 ms each) per
+ * search, so that even a build with a thousand of them takes about 5 s. The
+ * default maxPoints rarely has as many.
+ */
+export const MAX_SEARCH_COPIES = 250;
 /** Removed nodes listed per find_worst_allocated_nodes ranking (removedNodeCount has them all). */
 const MAX_LISTED_NODES = 25;
 
@@ -101,7 +110,7 @@ export interface TreeSearchResult {
   rankings: NodeRanking[];
   /** Candidates evaluated. */
   evaluated: number;
-  /** Candidates not evaluated because they need a full recalculation each and the cap was reached. */
+  /** Candidates not evaluated because they need a full recalculation, or the copy of the tree, and the cap was reached. */
   skipped: SkippedNode[];
 }
 
@@ -119,6 +128,8 @@ interface Candidate {
   nodes: number[];
   points: number;
   fallback?: string;
+  /** Set when its what-if runs on the probe's copy of the tree. */
+  treeSteps?: number;
   /** PoE2: an attribute node. */
   isAttribute?: boolean;
 }
@@ -177,6 +188,26 @@ function capFallbacks(
         reason: `needs a full recalculation (${c.fallback}); at most ${MAX_SEARCH_FALLBACKS} such nodes, ${which}, are evaluated per call`,
       };
     }),
+  };
+}
+
+/**
+ * The candidates whose what-ifs (`tries` each) run on the copy of the tree,
+ * fewest points first, up to MAX_SEARCH_COPIES what-ifs; the rest as skipped.
+ */
+function capCopies(copied: Candidate[], tries: (c: Candidate) => number): { kept: Candidate[]; skipped: SkippedNode[] } {
+  const sorted = [...copied].sort((a, b) => a.points - b.points || a.id - b.id);
+  let count = 0;
+  let end = 0;
+  while (end < sorted.length && count + tries(sorted[end]) <= MAX_SEARCH_COPIES) count += tries(sorted[end++]);
+  return {
+    kept: sorted.slice(0, end),
+    skipped: sorted.slice(end).map((c) => ({
+      nodeId: c.id,
+      nodeName: c.name,
+      points: c.points,
+      reason: `its path changes nodes allocated before (slower to evaluate); at most ${MAX_SEARCH_COPIES} such what-ifs, those with the fewest points, are run per call: lower maxPoints`,
+    })),
   };
 }
 
@@ -252,11 +283,14 @@ export async function findBestNextNodes(deps: TreeSearchDeps, opts: BestNodesOpt
   const candidates = all.filter((c) => opts.includeJewelSockets || c.type !== 'Socket');
   const slow = candidates.filter((c) => c.fallback !== undefined).sort((a, b) => a.points - b.points || a.id - b.id);
   const capped = capFallbacks(slow, 'those with the fewest points');
-  const keptSlow = new Set(capped.kept);
-  const kept = candidates.filter((c) => c.fallback === undefined || keptSlow.has(c));
-  const skipped = capped.skipped;
   // One variant per candidate; a PoE2 attribute node one per attribute (unless `attribute` is given).
-  const tries = kept.map((c) => (c.isAttribute && opts.attribute === undefined ? ATTRIBUTE_KEYS : [undefined]));
+  const keysOf = (c: Candidate) => (c.isAttribute && opts.attribute === undefined ? ATTRIBUTE_KEYS : [undefined]);
+  const onCopy = (c: Candidate): boolean => c.fallback === undefined && c.treeSteps !== undefined;
+  const copies = capCopies(candidates.filter(onCopy), (c) => keysOf(c).length);
+  const keptCapped = new Set([...capped.kept, ...copies.kept]);
+  const kept = candidates.filter((c) => (c.fallback === undefined && !onCopy(c)) || keptCapped.has(c));
+  const skipped = [...capped.skipped, ...copies.skipped];
+  const tries = kept.map(keysOf);
   const variants: ProbeVariant[] = kept.flatMap((c, i) =>
     tries[i].map((key) => ({ allocate: [c.id], ...fields, ...(key ? { attributes: [{ node: c.id, attribute: key }] } : {}) })),
   );

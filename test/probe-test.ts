@@ -354,6 +354,37 @@ export const treeCandidates = async (bridge: LuaBridge, candidates: string, maxP
   (await bridge.send<{ nodes: Array<{ id: number; type: string; points: number; fallback?: string }> }>({ cmd: 'probe', candidates, maxPoints })).nodes;
 
 /** 18. */
+/**
+ * compare_builds reads `otherXml` inside the engine that holds the copy of the
+ * tree: variants on the copy (`variants`) and comparisons give the same
+ * results in any order as apart. The build is loaded again to start without a copy.
+ */
+export async function assertComparisonsApart(session: BuildSession, bridge: LuaBridge, otherXml: string, variants: ProbeVariant[]): Promise<void> {
+  const xml = await session.exportXML();
+  const measure = async (variant: ProbeVariant): Promise<string> => {
+    const r = (await session.probe({ stats: ['@all'], variants: [variant] })).results[0];
+    assert(r.error === undefined && r.fallback === undefined, `comparison: the variant must run on the copy of the tree: ${r.error ?? r.fallbackReason}`);
+    return JSON.stringify(r.stats);
+  };
+  const compare = async (): Promise<string> =>
+    JSON.stringify(await session.readCompareBuild<Record<string, unknown>>({ cmd: 'compareBuild', xml: otherXml, label: 'source', stats: ['Life', 'CombinedDPS', 'TotalEHP'] }));
+  await session.loadBuild(xml);
+  const want: string[] = [];
+  for (const v of variants) want.push(await measure(v));
+  assert(new Set(want).size === variants.length, 'comparison: the variants must differ from each other');
+  const before = await untouchedState(session, bridge);
+  const withCopy = await compare();
+  for (const [i, v] of variants.entries()) {
+    assert((await measure(v)) === want[i], `variant ${i} on the copy differs after a comparison`);
+    assert((await compare()) === withCopy, `the comparison after variant ${i} differs`);
+  }
+  assert((await untouchedState(session, bridge)) === before, 'comparisons between variants changed the build');
+  // A comparison first, then the copy.
+  await session.loadBuild(xml);
+  assert((await compare()) === withCopy, 'the comparison differs while there is no copy of the tree');
+  for (const [i, v] of variants.entries()) assert((await measure(v)) === want[i], `variant ${i} differs when the copy is made after a comparison`);
+}
+
 export async function treeCopyTests(paths: ConstructorParameters<typeof LuaBridge>[0], fixtureXml: string): Promise<void> {
   log('18. Variants on the copy of the tree, over the whole main output');
   const bridge = await wholeOutputBridge(paths, 'poe1');
@@ -413,6 +444,11 @@ export async function treeCopyTests(paths: ConstructorParameters<typeof LuaBridg
     }
     assert(onCopy >= 10, `only ${onCopy} of ${variants.length} random variants ran on the copy`);
     log(`   ${variants.length} random variants equal the full recalculation (${onCopy} on the copy)`);
+
+    // A comparison with a build on another tree version between them (compare_builds uses this engine).
+    const apart = [{ deallocate: [meek, leaf] }, { allocate: near.slice(0, 2) }, { deallocate: [leap] }];
+    await assertComparisonsApart(session, bridge, readFileSync(new URL('./fixtures/ConvertTreeMasteries.xml', import.meta.url), 'utf8'), apart);
+    log('   comparisons between variants on the copy change neither');
 
     // Each kind on its own: on the copy (no `slow`), or a full recalculation with its reason.
     const pair = near.slice(0, 2);
