@@ -448,6 +448,18 @@ async function main(): Promise<void> {
     assert.deepEqual(loadConfig(env2).games, { poe2: { pobPath: '/only2' } });
   });
 
+  await test('config: a null pobVersion (install without version metadata) survives the lastGame save', () => {
+    const env = { POB_MCP_CONFIG_DIR: tmp('cfg-null-') };
+    const one = { pobPath: '/one', pobVersion: null };
+    saveGameConfig('poe1', one, env);
+    saveLastGame('poe2', env);
+    const raw = JSON.parse(readFileSync(configFilePath(env), 'utf8'));
+    assert.deepEqual(raw.games.poe1, one);
+    assert.equal(raw.pobVersion, null, 'in the top-level mirror too');
+    saveGameConfig('poe2', { pobPath: '/two' }, env);
+    assert.deepEqual(loadConfig(env).games.poe1, one);
+  });
+
   await test('config lastGame: saved next to the game entries, none / invalid = poe1, unreadable file left alone', () => {
     const env = { POB_MCP_CONFIG_DIR: path.join(tmp('cfg-last-'), 'nested') };
     const file = configFilePath(env);

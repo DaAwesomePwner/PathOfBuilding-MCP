@@ -78,8 +78,14 @@ export class EngineRegistry {
     return this.active;
   }
 
-  /** Never throws: a lastGame that cannot be saved only costs the next start its warm engine. */
+  /**
+   * Never throws: a lastGame that cannot be saved only costs the next start its
+   * warm engine. The config file is touched only when the game changes, and a
+   * failed save is not tried again before that, so a slow or broken config
+   * folder does not hold up every call.
+   */
   setActive(game: Game): void {
+    if (game === this.active) return;
     this.active = game;
     try {
       saveLastGame(game, this.env);

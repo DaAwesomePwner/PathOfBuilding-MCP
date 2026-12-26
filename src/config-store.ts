@@ -62,7 +62,7 @@ function readGameEntry(obj: Record<string, unknown>): SavedGameConfig | undefine
   const out: SavedGameConfig = {};
   if (typeof obj.pobPath === 'string') out.pobPath = obj.pobPath;
   if (typeof obj.luajitPath === 'string') out.luajitPath = obj.luajitPath;
-  if (typeof obj.pobVersion === 'string') out.pobVersion = obj.pobVersion;
+  if (typeof obj.pobVersion === 'string' || obj.pobVersion === null) out.pobVersion = obj.pobVersion;
   if (typeof obj.savedAt === 'string') out.savedAt = obj.savedAt;
   return Object.keys(out).length > 0 ? out : undefined;
 }

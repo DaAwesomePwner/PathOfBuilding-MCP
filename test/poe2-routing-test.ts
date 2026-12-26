@@ -441,6 +441,33 @@ async function part1LastGame(luajit: string): Promise<void> {
   assert.equal(saveErrors().length, 1);
   assert.equal(s.reg.resolveGame(), 'poe2');
   await s.reg.shutdown();
+
+  // One save attempt per change of game. The file is changed behind the registry's back, so any later access shows.
+  const once = { ...env, POB_MCP_CONFIG_DIR: tmp('cfg-once-') };
+  const onceFile = configFilePath(once);
+  let reg = fakeRegistry(once, luajit);
+  reg.setActive('poe2');
+  rmSync(onceFile);
+  reg.setActive('poe2');
+  assert.ok(!existsSync(onceFile), 'the same game again does not touch the saved file');
+  reg.setActive('poe1');
+  saveLastGame('poe2', once);
+  reg.setActive('poe1');
+  assert.equal(JSON.parse(readFileSync(onceFile, 'utf8')).lastGame, 'poe2', 'nor for PoE1');
+  // After a failed save too: with the folder repaired, only the next change of game saves again.
+  const repaired = path.join(tmp('cfg-repaired-'), 'cfg');
+  writeFileSync(repaired, '');
+  const later = { ...env, POB_MCP_CONFIG_DIR: repaired };
+  const failures: string[] = [];
+  reg = fakeRegistry(later, luajit, failures);
+  reg.setActive('poe2');
+  assert.equal(failures.length, 1);
+  rmSync(repaired);
+  reg.setActive('poe2');
+  assert.ok(!existsSync(repaired), 'a failed save is not tried again for the same game');
+  reg.setActive('poe1');
+  reg.setActive('poe2');
+  assert.equal(JSON.parse(readFileSync(configFilePath(later), 'utf8')).lastGame, 'poe2');
   log('PASS 1c2');
 }
 
