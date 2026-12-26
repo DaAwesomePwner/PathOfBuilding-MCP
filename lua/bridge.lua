@@ -141,9 +141,6 @@ function gameCompat.finishAllocations(_spec, _opts, _before) end
 -- weapon-set and attribute changes of nodes allocated before, and the tree
 -- state a crash replay reproduces exactly).
 function gameCompat.allocReport(_result, _before, _opts) end
--- Why the calculator cannot reproduce allocating `set` under `opts` exactly
--- (PoE2: a main-tree path through weapon-set nodes), or nil.
-function gameCompat.allocFallbackReason(_set, _opts) return nil end
 -- The node set the calculator reads for allocating `set`, the path of node
 -- `target` (PoE2: copies with the weapon set and the chosen attributes
 -- applied); PoE1: `set` itself.
