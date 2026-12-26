@@ -4,7 +4,8 @@
 //   1. lookup_gem: the order (gem, granted skill with a gem entry, granted
 //      skill without one, abbreviation), effect ids, several skills of one
 //      name, monster and helper skills, and the same reply whatever order
-//      Lua's pairs() goes in (lua/lookups.lua on stand-in data).
+//      Lua's pairs() goes in (lua/lookups.lua on stand-in data). Every PoE2
+//      granted skill with a gem entry is described at a level it has.
 //   2. get_passive_tree `nodes`: ids and names, unallocated passives, shared
 //      names and their cap, changed nodes (tattoo, timeless jewel, attribute),
 //      recipes, passives off the tree, requests that match nothing.
@@ -12,7 +13,7 @@
 //      undo stack and probe fingerprint are the same after the lookups.
 import { execFileSync } from 'node:child_process';
 import { deepStrictEqual } from 'node:assert';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BuildSession, type LookedUpNode, type NodeLookup } from '../src/build-session.js';
@@ -118,6 +119,57 @@ async function gemsPoE1(side: Side): Promise<void> {
   log('  ok');
 }
 
+/** Every granted skill PoB-PoE2 has a gem entry for, with the levels its data files list (as `level:Spirit`). */
+function grantedGemEntries(env: TestEnv): Array<{ id: string; levels: Map<number, number | undefined> }> {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-lookups-'));
+  try {
+    const script = path.join(dir, 'granted.lua');
+    writeFileSync(script, `
+local function names() return setmetatable({ }, { __index = function(_, key) return key end }) end
+SkillType, ModFlag, KeywordFlag = names(), setmetatable({ }, { __index = function() return 0 end }), setmetatable({ }, { __index = function() return 0 end })
+local function stub() return { } end
+local skills = { }
+for _, file in ipairs({ "act_str", "act_dex", "act_int", "other", "minion", "spectre", "sup_str", "sup_dex", "sup_int" }) do
+	dofile(arg[1] .. "/Data/Skills/" .. file .. ".lua")(skills, stub, stub, stub)
+end
+for _, gem in pairs(dofile(arg[1] .. "/Data/Gems.lua")) do
+	local effect = skills[gem.grantedEffectId]
+	if effect and (effect.fromItem or effect.fromTree) then
+		local row = { gem.grantedEffectId }
+		for level, values in pairs(effect.levels) do
+			if type(level) == "number" then row[#row + 1] = level .. ":" .. (values.spiritReservationFlat or "") end
+		end
+		print(table.concat(row, " "))
+	end
+end
+`);
+    const { pobPath, luajitPath } = env.paths;
+    const root = existsSync(path.join(pobPath, 'Launch.lua')) ? pobPath : path.join(pobPath, 'src');
+    return execFileSync(luajitPath, [script, root], { encoding: 'utf8' }).split(/\r?\n/).filter(Boolean).sort().map((line) => {
+      const [id, ...levels] = line.split(' ');
+      return { id, levels: new Map(levels.map((l) => l.split(':')).map(([level, spirit]) => [Number(level), spirit ? Number(spirit) : undefined])) };
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Each is described at a level it has: `naturalMaxLevel` or, where the skill lacks that one, `statsLevel`. */
+async function everyGrantedGemEntry(side: Side): Promise<void> {
+  const entries = grantedGemEntries(side.env);
+  assert(entries.length > 50 && entries.some((e) => e.id === 'MetaCastOnMeleeKillPlayer'), `granted skills with a gem entry: ${entries.length}`);
+  for (const { id, levels } of entries) {
+    const skill = await side.session.lookupGem(id);
+    const text = `${id}: ${JSON.stringify(skill)}`;
+    assert(skill.grantedSkill === true && skill.grantedEffectId === id, text);
+    assert((skill.naturalMaxLevel === undefined) !== (skill.statsLevel === undefined), `one level: ${text}`);
+    const level = (skill.naturalMaxLevel ?? skill.statsLevel)!;
+    assert(levels.has(level) && skill.maxLevel === Math.max(...levels.keys()), `levels ${[...levels.keys()]}: ${text}`);
+    assert(skill.spiritReservation === levels.get(level), `Spirit ${levels.get(level)}: ${text}`);
+  }
+  log(`  ${entries.length} granted skills with a gem entry`);
+}
+
 async function gemsPoE2(side: Side): Promise<void> {
   log('Test 2: lookup_gem on PoE2');
   const { session } = side;
@@ -136,6 +188,14 @@ async function gemsPoE2(side: Side): Promise<void> {
     await grantedSkill(side, 'Ice Fragments', { grantedEffectId: 'IceFragmentsPlayer', uniqueTriggered: true, triggered: true }, /Projectiles which explode/);
     deepStrictEqual((await session.lookupGem('Ice Fragments')).sameName, ['AscendancyFragmentsOfThePastFragmentPlayer', 'TriggeredIceFragmentsOnHitPlayer']);
     await grantedSkill(side, 'TriggeredIceFragmentsOnHitPlayer', { name: 'Ice Fragments', triggered: true, statsLevel: 20, naturalMaxLevel: undefined }, /Hit a Frozen Enemy/);
+    // The gem entry's natural maximum level (1) is no level of the skill: described at one it has.
+    await grantedSkill(side, 'MetaCastOnMeleeKillPlayer', { name: 'Cast on Melee Kill', maxLevel: 8, statsLevel: 8, spiritReservation: 60 }, /./);
+    await grantedSkill(side, 'MetaCastOnMeleeStunPlayer', { maxLevel: 8, statsLevel: 8 }, /./);
+    await grantedSkill(side, 'PinnacleOfPowerPlayer', { name: 'Pinnacle of Power', maxLevel: 20, statsLevel: 20 }, /Cost: 93 Mana[\s\S]*Cooldown Time: 4\.00 sec/);
+    for (const name of ['MetaCastOnMeleeKillPlayer', 'MetaCastOnMeleeStunPlayer', 'PinnacleOfPowerPlayer']) {
+      assert(!('naturalMaxLevel' in await session.lookupGem(name)), `${name}: no naturalMaxLevel`);
+    }
+    await everyGrantedGemEntry(side);
     for (const name of ['Beam Nuke', 'ArcSkeletonMageMinion', 'ThornsPlayer']) {
       await expectUserError(name, () => session.lookupGem(name), /^Unrecognised gem name/);
     }

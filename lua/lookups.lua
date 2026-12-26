@@ -22,8 +22,9 @@ return function(ctx)
 	-- Gems and granted skills
 	-- ------------------------------------------------------------------
 
-	-- The level a granted skill without a gem entry is described at: 20 where
-	-- PoB has it, else its highest one (PoB lists only the levels items grant).
+	-- The level a granted skill is described at when it has no gem entry, or
+	-- lacks its entry's natural maximum level: 20 where PoB has it, else its
+	-- highest one (PoB lists only the levels items grant).
 	local DESCRIBED_LEVEL = 20
 
 	-- Effect ids of skills items grant although PoB does not flag them
@@ -75,15 +76,22 @@ return function(ctx)
 
 	-- `skill` = { effect, gemData (nil: only in data.skills) }.
 	local function describeGranted(skill)
-		local effect, row = skill.effect, nil
-		if skill.gemData then
-			row = describeGem(skill.gemData)
-		else
-			local level, highest = nil, nil
-			for l in pairs(effect.levels or { }) do
-				if type(l) == "number" and l > (highest or 0) then highest = l end
+		local effect, gemData, row = skill.effect, skill.gemData, nil
+		local levels, highest = effect.levels or { }, nil
+		for l in pairs(levels) do
+			if type(l) == "number" and l > (highest or 0) then highest = l end
+		end
+		local level = levels[DESCRIBED_LEVEL] and DESCRIBED_LEVEL or highest
+		if gemData then
+			if not level or levels[gemData.naturalMaxLevel] then
+				row = describeGem(gemData)
+			else
+				-- PoB's entry with a level the skill has; PoB's own stays as it is.
+				row = describeGem(setmetatable({ naturalMaxLevel = level }, { __index = gemData }))
+				row.naturalMaxLevel, row.statsLevel = nil, level
 			end
-			level = effect.levels and effect.levels[DESCRIBED_LEVEL] and DESCRIBED_LEVEL or highest
+			row.maxLevel = highest
+		else
 			row = { name = effect.name, grantedEffectId = effect.id, isSupport = false, statsLevel = level, maxLevel = highest }
 			-- A stand-in gem for PoB's tooltip, never part of the reply. It
 			-- reads the attack tag to choose between attack and cast time lines.
@@ -96,7 +104,7 @@ return function(ctx)
 			if not row.stats then row.statsLevel = nil end
 		end
 		row.grantedSkill = true
-		for key, value in pairs(sourceOf(effect, skill.gemData)) do row[key] = value end
+		for key, value in pairs(sourceOf(effect, gemData)) do row[key] = value end
 		return row
 	end
 
