@@ -59,8 +59,9 @@ return function(ctx)
 		local row = { base = (baseMin + baseMax) / 2, incPct = mods:Sum("INC", cfg, unpack(names)), moreMult = mods:More(cfg, unpack(names)) }
 		local from = { }
 		for _, other in ipairs(calcs.TYPES) do
-			if other ~= damageType and ((skill.conversionTable[other][damageType] or 0) > 0 and typeBase(out, other) > 0
-				or (skill.gainTable[other][damageType] or 0) > 0 and convertedBase(skill, out, other) > 0) then
+			-- PoB's gains include those of a type from itself.
+			if other ~= damageType and (skill.conversionTable[other][damageType] or 0) > 0 and typeBase(out, other) > 0
+				or (skill.gainTable[other][damageType] or 0) > 0 and convertedBase(skill, out, other) > 0 then
 				from[#from + 1] = other
 			end
 		end

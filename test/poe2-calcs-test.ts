@@ -68,6 +68,7 @@ async function testGainSources({ session, read }: Live): Promise<void> {
   same(await sources('100% of Lightning Damage Converted to Cold Damage', ...gains), { Cold: ['Lightning'], Chaos: ['Cold'] }, 'all lightning converted');
   same(await sources('50% of Lightning Damage Converted to Cold Damage', ...gains), { Lightning: undefined, Cold: ['Lightning'], Chaos: ['Lightning', 'Cold'] }, 'half of the lightning converted');
   same(await sources(...gains), { Lightning: undefined, Chaos: ['Lightning'] }, 'no cold damage');
+  same(await sources('Gain 5% of Damage as Extra Damage of all Elements'), { Lightning: ['Lightning'], Cold: ['Lightning'], Fire: ['Lightning'] }, 'gain of the same type');
   await session.setConfigWithUndo({ customMods: '' });
   const plain = (await read()).calcs.damage!.hit!.types.Lightning;
   assert(plain.rollMult === undefined && plain.roundingMult !== undefined && Math.abs(plain.roundingMult - 1) < 0.01, `rounding: ${JSON.stringify(plain)}`);
