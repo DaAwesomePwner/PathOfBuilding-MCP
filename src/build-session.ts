@@ -2250,9 +2250,10 @@ export class BuildSession {
   /**
    * The passive tree; with `masteries` (node ids or mastery names; a name
    * lists every mastery of that name, allocated ones first) also each
-   * mastery's effect options (`masteryOptions`).
+   * mastery's effect options (`masteryOptions`); with `nodes` (ids or exact
+   * names of any passives of the build's tree) what those do (`nodeLookup`).
    */
-  async getPassiveTree(masteries?: Array<string | number>): Promise<PassiveTreeInfo> {
+  async getPassiveTree(masteries?: Array<string | number>, nodes?: Array<string | number>): Promise<PassiveTreeInfo> {
     return this.withLock(async () => {
       const allocatedRes = await this.bridge.send<{ ok: true; nodes: TreeNodeInfo[] }>({
         cmd: 'getAllocatedNodesDetailed',
@@ -2265,6 +2266,11 @@ export class BuildSession {
         const res = await this.bridge.send<{ ok: true; masteries: MasteryOptions[] }>({ cmd: 'masteryOptions', nodes: masteries });
         masteryOptions = (res.masteries ?? []).map((m) => ({ ...m, options: Array.isArray(m.options) ? m.options : undefined }));
       }
+      let nodeLookup: NodeLookup[] | undefined;
+      if (nodes && nodes.length > 0) {
+        const res = await this.bridge.send<{ ok: true; lookup: NodeLookup[] }>({ cmd: 'lookupNodes', nodes });
+        nodeLookup = res.lookup.map((entry) => ({ ...entry, nodes: Array.isArray(entry.nodes) ? entry.nodes : [] }));
+      }
       const allocated = allocatedRes.nodes ?? [];
       return {
         allocatedNodes: allocated,
@@ -2272,6 +2278,7 @@ export class BuildSession {
         notables: allocated.filter((n) => n.isNotable),
         summary: summaryRes.summary,
         ...(masteryOptions ? { masteryOptions } : {}),
+        ...(nodeLookup ? { nodeLookup } : {}),
       };
     });
   }
@@ -2618,7 +2625,16 @@ export class BuildSession {
     });
   }
 
-  /** `describe` adds the gem's `description` and `stats` as PoB's gem tooltip shows them (lookup_gem). */
+  /**
+   * lookup_gem: a gem as `getGemByName` finds it, or a skill only an item or a
+   * passive grants (`grantedSkill`), by name or effect id. For showing only:
+   * commands that change gems never resolve a granted skill.
+   */
+  async lookupGem(name: string): Promise<GemLookup> {
+    return this.withLock(async () => (await this.bridge.send<{ ok: true; gem: GemLookup }>({ cmd: 'lookupGem', name })).gem);
+  }
+
+  /** `describe` adds the gem's `description` and `stats` as PoB's gem tooltip shows them. */
   async getGemByName(name: string, describe = false): Promise<GemDataInfo> {
     return this.withLock(async () => {
       const result = await this.bridge.send<{ ok: true; gem: GemDataInfo }>({
@@ -4405,6 +4421,41 @@ export interface PassiveTreeInfo {
   summary: PassiveTreeSummary;
   /** With get_passive_tree `masteries`: each mastery's effect options. */
   masteryOptions?: MasteryOptions[];
+  /** With get_passive_tree `nodes`: one entry per request, in their order. */
+  nodeLookup?: NodeLookup[];
+}
+
+/** A passive of the build's tree as the build has it (lua/lookups.lua). */
+export interface LookedUpNode {
+  id: number;
+  name: string;
+  /** The tree's own name, when a tattoo, a timeless jewel or a choice changed it. */
+  treeName?: string;
+  type: string;
+  allocated: boolean;
+  /** false: a passive not on the tree itself (cluster jewel notables, anoint-only ones). */
+  onTree?: false;
+  ascendancyName?: string;
+  stats: string[];
+  /** PoE1: the effect id chosen on an allocated mastery. */
+  effect?: number;
+  /** PoE2, allocated nodes: the weapon set, the attribute or the option chosen. */
+  weaponSet?: number;
+  attribute?: string;
+  choice?: string;
+  /** PoE2: what `attributes` can choose on an attribute node, or a choice node's options; PoE1: a mastery's effects. */
+  options?: string[] | Array<{ name: string; stats: string[] }> | Array<{ effect: number; stats: string }>;
+  /** What anoints it. */
+  recipe?: string;
+}
+
+export interface NodeLookup {
+  request: string | number;
+  /** Every match by id; at most 20, allocated ones first (`more`: matches left out). */
+  nodes: LookedUpNode[];
+  more?: number;
+  /** Why nothing matched. */
+  reason?: string;
 }
 
 export type { NodeRanking, RankBy, TreeSearchResult } from './tree-search.js';
@@ -4497,6 +4548,20 @@ export interface GemDataInfo {
   stats?: string[];
   statsMore?: number;
   statsError?: string;
+}
+
+/** lookup_gem's reply: a gem, or a granted skill, which has no gem fields when PoB has no gem entry for it. */
+export interface GemLookup extends Omit<GemDataInfo, 'tags'> {
+  tags?: string[];
+  grantedSkill?: true;
+  grantedBy?: 'item' | 'tree';
+  /** Something triggers it; `uniqueTriggered`: PoB marks it as a unique item's own triggered skill. */
+  triggered?: true;
+  uniqueTriggered?: true;
+  /** The level `stats` are given for, when there is no naturalMaxLevel. */
+  statsLevel?: number;
+  /** Effect ids of other granted skills of the same name. */
+  sameName?: string[];
 }
 
 /**

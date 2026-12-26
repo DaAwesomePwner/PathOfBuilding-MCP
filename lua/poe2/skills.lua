@@ -26,6 +26,8 @@
 --     (gemType, family, familyIds, tier, gemTier, weaponRequirements,
 --     isLineage, isMeta, maxLevel, statSets, spiritReservation; no
 --     isVaal / isAwakened).
+--   gameCompat.isGrantedGem: gem entries of skills only items and passives
+--     grant (lookup_gem).
 --   gameCompat.gemRow: socket group gem fields (family, familyIds,
 --     isLineage, corrupted, corruptLevel, superseded, statSets + statSet,
 --     spiritReservation).
@@ -62,6 +64,12 @@ return function(ctx)
 	-- ------------------------------------------------------------------
 	-- Gem data
 	-- ------------------------------------------------------------------
+
+	-- What SkillsTab:FindSkillGem leaves out.
+	function gameCompat.isGrantedGem(gemData)
+		local effect = gemData.grantedEffect
+		return (gemData.uniqueTriggered or effect.fromItem or effect.fromTree) and true or false
+	end
 
 	local function familyIds(effect)
 		local out = { }

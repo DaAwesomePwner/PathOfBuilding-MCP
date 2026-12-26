@@ -34,12 +34,23 @@ async function test1Options(bridge: LuaBridge): Promise<void> {
   await session.newBuild({ className: 'Shadow', ascendancy: 'Assassin', level: 90 });
   await session.loadBuild(await session.exportXML());
   const base = await state(session, bridge);
+  // get_passive_tree `nodes`: the options with their stats, and on an allocated node the one chosen.
+  const looked = async (ref: string | number) => (await session.getPassiveTree(undefined, [ref])).nodeLookup![0].nodes;
+  const [free] = await looked('Into the Shadows');
+  const options = free.options as Array<{ name: string; stats: string[] }>;
+  assert(free.id === SHADOWS && !free.allocated && free.choice === undefined && free.ascendancyName === 'Assassin', `unallocated: ${JSON.stringify(free)}`);
+  assert(options.map((o) => o.name).join() === 'Veil of Night,Elusive Shade' && options.every((o) => o.stats.length > 0 && !free.stats.includes(o.stats[0])), `options: ${JSON.stringify(free)}`);
+  assertSameState('after the lookup', await state(session, bridge), base);
   await expectUserError('unknown option', () => session.allocateNodes([SHADOWS], [], { attributes: [{ node: SHADOWS, attribute: 'Whitefang' }] }),
     /has no single option "Whitefang"; its options are "Veil of Night", "Elusive Shade"/);
   assertSameState('after the refusal', await state(session, bridge), base);
   const pick = () => session.allocateNodes([SHADOWS], [], { attributes: [{ node: SHADOWS, attribute: 'Elusive Shade' }] });
   assert((await pick()).added.find((n) => n.id === SHADOWS)?.choice === 'Elusive Shade', 'the option chosen');
   const chosen = await state(session, bridge);
+  const [taken] = await looked(SHADOWS);
+  assert(taken.allocated && taken.choice === 'Elusive Shade' && taken.stats.includes(options[1].stats[0]) && !taken.stats.includes(options[0].stats[0])
+    && JSON.stringify(taken.options) === JSON.stringify(options), `allocated: ${JSON.stringify(taken)}`);
+  assert((await looked('Into the Shadows')).some((n) => n.id === SHADOWS), "found by the tree's name with an option chosen");
   const fresh = await undoAndReplay(bridge, session, 'allocated with an option', base, chosen, pick);
   // Without a choice PoB takes the first option; switching is one undoable step.
   assert((await session.allocateNodes([SHADOWS])).added.find((n) => n.id === SHADOWS)?.choice === 'Veil of Night', 'the first option by default');

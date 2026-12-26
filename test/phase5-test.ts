@@ -136,6 +136,15 @@ async function main(): Promise<void> {
     assert(/less Area of Effect/i.test(concText.stats!.join('\n')) && concText.stats!.some((l) => /Cost.*Multiplier: 140%/.test(l)), `Concentrated Effect text: ${JSON.stringify(concText)}`);
     log('PASS: descriptions and stat lines');
 
+    log('Test 2b: lookup_gem on a skill only an item grants');
+    const aspect = JSON.parse(extractText(await call(client, 'lookup_gem', { name: 'Aspect of the Spider' }))) as GemText & { grantedSkill?: boolean; grantedBy?: string; tags?: string[] };
+    assert(aspect.grantedSkill === true && aspect.grantedBy === 'item' && aspect.description && aspect.stats?.length && aspect.tags === undefined, `Aspect of the Spider: ${JSON.stringify(aspect)}`);
+    const twins = await call(client, 'lookup_gem', { name: 'Commandment of Inferno' });
+    assert(isError(twins) && JSON.stringify(twins).includes('EnchantmentOfInfernoOnKill4'), `several skills of one name: ${JSON.stringify(twins)}`);
+    const monster = await call(client, 'lookup_gem', { name: 'Beam Nuke' });
+    assert(isError(monster) && JSON.stringify(monster).includes("Unrecognised gem name 'Beam Nuke'"), `a monster skill: ${JSON.stringify(monster)}`);
+    log('PASS: granted skill');
+
     // Test 3: lookup_gem on a support
     log('Test 3: lookup_gem (Concentrated Effect)');
     const conc = JSON.parse(extractText(await call(client, 'lookup_gem', { name: 'Concentrated Effect' }))) as {
