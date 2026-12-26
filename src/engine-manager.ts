@@ -1,5 +1,6 @@
+import path from 'node:path';
 import { AsyncMutex, BuildSession } from './build-session.js';
-import { configFilePath, loadConfig, saveGameConfig } from './config-store.js';
+import { configDir, configFilePath, loadConfig, saveGameConfig } from './config-store.js';
 import { CrashLedger } from './crash-ledger.js';
 import { EngineGate } from './engine-gate.js';
 import * as msg from './engine-messages.js';
@@ -135,10 +136,12 @@ export class EngineManager {
     this.game = opts.game ?? 'poe1';
     this.ledger = opts.ledger ?? new CrashLedger();
     this.env = opts.env ?? process.env;
-    this.bridgeFactory = opts.bridgeFactory ?? ((p, o) => new LuaBridge(p, 60_000, o));
+    // Shared by both games and by temporary engines: LuaBridge keeps one folder per install in it.
+    const rewriteCacheDir = path.join(configDir(this.env), 'rewrite-cache');
+    this.bridgeFactory = opts.bridgeFactory ?? ((p, o) => new LuaBridge(p, 60_000, { ...o, rewriteCacheDir }));
     this.temporaryBridgeFactory =
       opts.temporaryBridgeFactory ??
-      ((p, o) => new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game }));
+      ((p, o) => new LuaBridge(p, o.timeoutMs, { testFaults: o.testFaults, game: o.game, rewriteCacheDir }));
     this.log = opts.log ?? ((line) => process.stderr.write(`pob-mcp-server: ${line}\n`));
     this.resolveOptions = opts.resolveOptions ?? {};
   }

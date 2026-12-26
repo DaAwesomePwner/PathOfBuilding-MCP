@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import './_skip.js'; // temporary config folder
 
 // Keep the fixture under the checkout so its children can resolve --import tsx.
 const root = fileURLToPath(new URL('../', import.meta.url));

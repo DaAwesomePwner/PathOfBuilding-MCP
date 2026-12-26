@@ -17,6 +17,7 @@ import {
   type SampleStoreFsOps,
 } from '../src/sample-store.js';
 import { UserError } from '../src/validation.js';
+import './_skip.js'; // temporary config folder
 
 /** Unit tests for the community sample store; no PoB or LuaJIT needed. */
 

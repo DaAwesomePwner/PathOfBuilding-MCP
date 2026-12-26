@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveLuaJIT } from '../src/luajit-paths.js';
@@ -11,6 +12,22 @@ import {
 } from '../src/paths.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
+
+// Importing this module gives the test process, and the servers it starts, a
+// temporary config folder unless the environment names one, so no suite ever
+// writes to the user's own (saved paths, samples, rewritten PoB files). A suite
+// that needs nothing else from here imports it for this alone.
+if (!process.env.POB_MCP_CONFIG_DIR) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-test-config-'));
+  process.env.POB_MCP_CONFIG_DIR = dir;
+  process.on('exit', () => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Windows: a process that is still ending may hold a file. Never fail the test for it.
+    }
+  });
+}
 
 export interface TestEnv {
   paths: ResolvedPaths;
