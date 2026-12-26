@@ -220,6 +220,25 @@ async function main(): Promise<void> {
       );
     }
     log(`PASS: tree restored exactly after allocating ${target.id}`);
+
+    log('Test: readCompareBuild needs no loaded build and waits its turn');
+    const empty = new BuildSession(bridge);
+    const sent: unknown[] = [];
+    const send = bridge.send;
+    bridge.send = (async (cmd: unknown) => {
+      sent.push(cmd);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { order: sent.length };
+    }) as typeof bridge.send;
+    try {
+      const command = { cmd: 'compareBuild' as const, xml: '<PathOfBuilding/>', label: 'other', stats: ['Life'] };
+      const answers = await Promise.all([1, 2].map(() => empty.readCompareBuild<{ order: number }>(command)));
+      assert(!empty.hasBuild() && sent.every((cmd) => cmd === command), `sent ${JSON.stringify(sent)}`);
+      assert(answers.map((a) => a.order).join() === '1,2', `both commands ran at once: ${JSON.stringify(answers)}`);
+    } finally {
+      bridge.send = send;
+    }
+    log('PASS: readCompareBuild');
   } finally {
     bridge.killProcess();
   }

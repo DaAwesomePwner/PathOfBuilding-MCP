@@ -897,7 +897,33 @@ local function stripColorCodes(text)
 	return (tostring(text):gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", ""))
 end
 
-assert(pobLoadfile(SCRIPT_PATH .. "/Launch.lua"))()
+-- Launch.lua caps LuaJIT's compiled code at 8 MB (maxmcode, in KB). A larger
+-- build overflows that on most loads, and LuaJIT then throws all of it away
+-- and compiles again. Raise the cap once Launch.lua has set it, and maxtrace
+-- (traces kept) with it, else that limit is hit first; a higher value PoB
+-- asks for itself stays. Speed only: a LuaJIT without jit.opt, or one that
+-- refuses an option, runs with what it has.
+do
+	local launchChunk = assert(pobLoadfile(SCRIPT_PATH .. "/Launch.lua"))
+	local jitLib = rawget(_G, "jit")
+	local opt = type(jitLib) == "table" and type(jitLib.opt) == "table" and jitLib.opt or { }
+	local start = opt.start
+	if type(start) ~= "function" then
+		launchChunk()
+	else
+		local limits = { maxtrace = 60000, maxmcode = 32768 }
+		opt.start = function(...)
+			for _, option in ipairs({ ... }) do
+				local name, value = tostring(option):match("^(%a+)=(%d+)$")
+				if limits[name] then limits[name] = math.max(limits[name], tonumber(value)) end
+			end
+			return start(...)
+		end
+		launchChunk()
+		opt.start = start
+		for name, value in pairs(limits) do pcall(start, name .. "=" .. value) end
+	end
+end
 mainObject.continuousIntegrationMode = os.getenv("CI")
 runCallback("OnInit")
 runCallback("OnFrame")
@@ -959,18 +985,66 @@ function newBuild()
 	build = mainObject.main.modes["BUILD"]
 end
 
+-- Whether two calculation outputs are exactly equal: every scalar, at any
+-- depth (minion and Full DPS outputs included; NaN equals NaN, 0 is not -0).
+-- An output also links to engine objects (the skill behind a requirement, and
+-- through it that pass's env), which are compared the same way. Functions
+-- there are closures made anew by every pass, so any two of them count as
+-- equal. A worklist, not recursion: those links nest hundreds deep.
+function gameCompat.sameOutput(a, b)
+	if type(a) ~= "table" or type(b) ~= "table" then return false end
+	local todo, top, pairOf = { a, b }, 2, { }
+	while top > 0 do
+		local x, y = todo[top - 1], todo[top]
+		top = top - 2
+		if not rawequal(x, y) and pairOf[x] ~= y then
+			if pairOf[x] then return false end -- one table where the other output has two
+			pairOf[x] = y
+			for k, v in pairs(x) do
+				local w = rawget(y, k)
+				if type(v) ~= type(w) then return false end
+				if type(v) == "table" then
+					todo[top + 1], todo[top + 2], top = v, w, top + 2
+				elseif type(v) == "number" then
+					if v ~= w and (v == v or w == w) or v == 0 and 1 / v ~= 1 / w then return false end
+				elseif type(v) ~= "function" and v ~= w then
+					return false
+				end
+			end
+			for k in pairs(y) do
+				if rawget(x, k) == nil then return false end
+			end
+		end
+	end
+	return true
+end
+
 function loadBuildFromXML(xmlText, name)
 	scrubStaleBuildState()
 	suppressDevAutoSave()
 	mainObject.main:SetMode("BUILD", false, name or "", xmlText)
+	-- The first recalculation: this frame opens the build, and PoB's
+	-- Build:Init ends with a CalcsTab:BuildOutput.
 	runCallback("OnFrame")
 	build = mainObject.main.modes["BUILD"]
-	-- Force a full rebuild + extra frame so calc results stabilize before
-	-- the first stat query. Without this, EHP and a few derived stats can
-	-- drift by ~5-10% on the very first getStats vs subsequent queries.
+	-- Recalculate until the results are stable before the first stat query:
+	-- EHP and a few derived stats could differ by 5-10% between the first
+	-- getStats and later ones. The second recalculation is the next frame,
+	-- the third the one after it. A recalculation depends only on the build,
+	-- of which it can itself change only what recalcState lists. So when the
+	-- second one gave the first one's output and left that state as the first
+	-- one had, the third would repeat it and is skipped; anything else
+	-- (also PoB asking for another recalculation) runs it.
 	if build then
+		local calcs = build.calcsTab
+		local output = calcs and calcs.mainOutput
+		local state = output and mainObject.main.mode == "BUILD" and not mainObject.promptMsg and gameCompat.recalcState()
 		build.buildFlag = true
 		runCallback("OnFrame")
+		if state and not mainObject.promptMsg and not build.buildFlag and build.calcsTab == calcs and calcs.mainOutput ~= output
+			and gameCompat.recalcState() == state and gameCompat.sameOutput(output, calcs.mainOutput) then
+			return
+		end
 		build.buildFlag = true
 		runCallback("OnFrame")
 	end
@@ -3677,7 +3751,9 @@ buildEdit.COMMANDS = { applyChanges = true, createSocketGroup = true, deleteSock
 -- `treeOpts` (gameCompat.treeOptions; PoE2 only, nil otherwise): the weapon
 -- set and attribute choices, checked with the batch and applied around each
 -- PassiveSpec:AllocNode (gameCompat.allocNode / finishAllocations).
-local function allocNodesBatch(nodeIds, strict, masteries, treeOpts)
+-- `deferRecalc` (probeCommit only): leave the recalculation to the caller
+-- (build.buildFlag stays set).
+local function allocNodesBatch(nodeIds, strict, masteries, treeOpts, deferRecalc)
 	if strict then nodeBatch.record = { } end
 	masteries = masteries or { }
 	local nodes = batchNodes(nodeIds)
@@ -3780,7 +3856,7 @@ local function allocNodesBatch(nodeIds, strict, masteries, treeOpts)
 	gameCompat.allocReport(result, before, treeOpts)
 	build.buildFlag = true
 	nodeBatch.recordApplied(strict, result)
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	return result
 end
 
@@ -3788,7 +3864,8 @@ end
 -- that depended on them), by id, as nodeBatch.describe tables. Nodes are
 -- looked up by id at every step (see allocNodesBatch); one an earlier node
 -- of the batch already removed (it depended on it) is skipped.
-local function deallocNodesBatch(nodeIds, strict)
+-- `deferRecalc`: as for allocNodesBatch.
+local function deallocNodesBatch(nodeIds, strict, deferRecalc)
 	if strict then nodeBatch.record = { } end
 	local nodes = batchNodes(nodeIds)
 	if strict then nodeBatch.strictChecks(nodes, false) end
@@ -3815,7 +3892,7 @@ local function deallocNodesBatch(nodeIds, strict)
 	local result = { removed = nodeBatch.lostSince(before) }
 	build.buildFlag = true
 	nodeBatch.recordApplied(strict, result)
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	return result
 end
 
@@ -7273,6 +7350,7 @@ do
 		GAME = GAME,
 		gameCompat = gameCompat,
 	})
+	gameCompat.recalcState = probe.recalcState
 	DISPATCH.getAvailableSupports = {
 		handler = function(cmd) return { supports = getAvailableSupports(cmd, probe) } end,
 	}

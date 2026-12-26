@@ -1146,6 +1146,54 @@ return function(ctx)
 		return fp
 	end
 
+	-- The part of the committed build a recalculation can itself change, as
+	-- text: allocated nodes (PoE2 allocates item-granted passives), what the
+	-- item slots hold (PoE2 empties charm slots over the limit and weapon slots
+	-- that lost a keystone), the main and Calcs-tab groups and the active skill
+	-- set's groups and gems, every plain field (granted groups come and go, and
+	-- PoE2 sets granted gem levels and weapon sets). When a recalculation left
+	-- it as it was, another one would repeat it (see loadBuildFromXML in
+	-- bridge.lua and probeCommit). Values, not identities: PoB-PoE2 makes the
+	-- Thorns group's gem anew every time. `matchesSocket` is left out (only
+	-- PoB's gem list reads it, and a load's first recalculation does not set
+	-- it), and a group without `mainActiveSkill` counts as 1, as PoB reads it.
+	function M.recalcState()
+		local lines = { }
+		local function add(...)
+			local parts = { ... }
+			for i = 1, select("#", ...) do parts[i] = tostring(parts[i]) end
+			lines[#lines + 1] = table.concat(parts, "|")
+		end
+		local function plainFields(object)
+			local out = { }
+			for k, v in pairs(object) do
+				if type(v) ~= "table" and type(v) ~= "function" and k ~= "matchesSocket" and k ~= "mainActiveSkill" then
+					out[#out + 1] = tostring(k) .. "=" .. tostring(v)
+				end
+			end
+			table.sort(out)
+			return table.concat(out, ",")
+		end
+		local skillsTab, tab = build.skillsTab, build.itemsTab
+		add("main", build.mainSocketGroup, build.calcsTab.input.skill_number, ctx.selectedWeaponSet(), build.calcsTab.mainEnv.weaponSet)
+		local nodes = { }
+		for id, node in pairs(build.spec.allocNodes) do
+			nodes[#nodes + 1] = id .. ":" .. tostring(node.allocMode) .. ":" .. tostring(node.isGrantedPassive)
+		end
+		table.sort(nodes)
+		add("nodes", table.concat(nodes, ","))
+		for _, slot in ipairs(tab.orderedSlots) do add("slot", slot.slotName, slot.selItemId, slot.active) end
+		for gi, group in ipairs(skillsTab.socketGroupList) do
+			add("group", gi, group.mainActiveSkill or 1, plainFields(group))
+			for gj, gem in ipairs(group.gemList) do
+				add("gem", gi, gj, plainFields(gem), ctx.gameCompat.gemTables(gem), gem.explodeSource)
+			end
+		end
+		local set = skillsTab.skillSets and skillsTab.skillSets[skillsTab.activeSkillSetId]
+		add("removed", set and ctx.gameCompat.removedGroupsText(set))
+		return table.concat(lines, "\n")
+	end
+
 	local function fingerprintDiff(a, b)
 		local n = math.max(#a, #b)
 		for i = 1, n do
@@ -1845,15 +1893,27 @@ return function(ctx)
 			for i, node in ipairs(list) do out[i] = node.id end
 			return out
 		end
-		if #checked.removeList > 0 then ctx.deallocNodesBatch(ids(checked.removeList)) end
-		if #checked.addList > 0 or #checked.masteries > 0 or (checked.treeOpts and #checked.treeOpts.listed > 0) then
-			ctx.allocNodesBatch(ids(checked.addList), false, checked.masteries, checked.treeOpts)
-		end
+		-- The last node batch leaves its recalculation to the final one below:
+		-- both would be of the same build. Kept: the one between deallocations
+		-- and allocations (it can change the allocated tree the paths start
+		-- from), and the one before the main skill is set from the groups it built.
+		local allocates = #checked.addList > 0 or #checked.masteries > 0 or (checked.treeOpts and #checked.treeOpts.listed > 0)
+		local defer = not checked.mainSkill
+		if #checked.removeList > 0 then ctx.deallocNodesBatch(ids(checked.removeList), false, defer and not allocates) end
+		if allocates then ctx.allocNodesBatch(ids(checked.addList), false, checked.masteries, checked.treeOpts, defer) end
 		checkSocketsApplied(checked.items)
 		if checked.mainSkill then commitMainSkill(checked.mainSkill) end
+		local deferred = defer and (allocates or #checked.removeList > 0) and M.recalcState() or nil
 		build.buildFlag = true
 		ctx.gameCompat.holdSlots(false)
 		local output = ctx.pumpAndRead()
+		if deferred and M.recalcState() ~= deferred then
+			-- The recalculation changed the build itself (a skill a node grants,
+			-- a passive an item grants, an emptied slot), so the one above stood in
+			-- for the deferred one and the final one is still to come.
+			build.buildFlag = true
+			output = ctx.pumpAndRead()
+		end
 		local refusal = ctx.gameCompat.whatIfRefusal(build.calcsTab.mainEnv, checked, true)
 		if refusal then userError(refusal) end
 		local added, removed = { }, { }
