@@ -533,8 +533,94 @@ function M.rewrite(src)
 	return out, controlCount + navCount + count
 end
 
+-- ---------------------------------------------------------------------------
+-- Rewrite cache: rewriting PoB-PoE2's files takes about half a second per boot,
+-- so the results are kept in the folder POB_MCP_REWRITE_CACHE names. The server
+-- sets it (src/lua-bridge.ts: one folder per install, never inside a PoB
+-- folder); without it nothing is cached. An entry holds this module's own text,
+-- the file's source and the rewritten source, the last one twice, and is used
+-- only when all of them match exactly: there is no hash to collide and no
+-- version to bump, and a damaged entry never loads. Every failure here is
+-- silent and means a rewrite in memory.
+-- ---------------------------------------------------------------------------
+-- Kept now: bridge.lua replaces the global ones with guarded versions.
+local rawOpen, rawRename, rawRemove = io.open, os.rename, os.remove
+
+local function readAll(path)
+	local f = rawOpen(path, "rb")
+	if not f then return nil end
+	local data = f:read("*a") -- nil when `path` is a folder
+	f:close()
+	return data
+end
+
+local cacheDir = os.getenv("POB_MCP_REWRITE_CACHE")
+-- A relative folder would be inside PoB's, the working directory.
+if cacheDir and not (cacheDir:find("^[/\\]") or cacheDir:find("^%a:[/\\]")) then cacheDir = nil end
+local rewriterText
+if cacheDir then
+	local self = debug.getinfo(1, "S").source:match("^@(.+)$")
+	rewriterText = self and readAll(self)
+	if not rewriterText then cacheDir = nil end
+end
+
+-- One entry per path PoB loads the file by, so a new PoB version overwrites the
+-- old one's. The checksum only keeps names apart that are cut or cleaned alike.
+local function entryPath(path)
+	local sum = 5381
+	for i = 1, #path do sum = (sum * 33 + path:byte(i)) % 4294967296 end
+	return ("%s/%s-%08x.rewrite"):format(cacheDir, path:gsub("[^%w%.%-]", "_"):sub(-60), sum)
+end
+
+-- What an entry for `src` starts with, up to the length of the rewritten text.
+local function entryHead(src)
+	return ("pob-mcp rewrite %d %d\n"):format(#rewriterText, #src) .. rewriterText .. src
+end
+
+local function readEntry(path, src)
+	local data = readAll(entryPath(path))
+	if not data then return nil end
+	local head = entryHead(src)
+	if data:sub(1, #head) ~= head then return nil end
+	local size, at = data:match("^\n(%d+)\n()", #head + 1)
+	size = tonumber(size)
+	if not size or #data ~= at - 1 + 2 * size then return nil end
+	local rewritten = data:sub(at, at + size - 1)
+	return data:sub(at + size) == rewritten and rewritten or nil
+end
+
+-- Text no other process writing the same entry has in its temp file's name.
+local function processTag()
+	local pid = 0
+	pcall(function()
+		local ffi = require("ffi")
+		local name = ffi.os == "Windows" and "_getpid" or "getpid"
+		ffi.cdef("int " .. name .. "(void);")
+		pid = ffi.C[name]()
+	end)
+	return ("%d-%d-%s"):format(pid, os.time(), tostring({}):match("0x(%x+)") or "0")
+end
+
+local tag
+local function writeEntry(path, src, rewritten)
+	tag = tag or processTag()
+	local target = entryPath(path)
+	local temp = target .. "." .. tag .. ".tmp"
+	local f = rawOpen(temp, "wb")
+	if not f then return end
+	local written = f:write(entryHead(src), "\n", #rewritten, "\n", rewritten, rewritten)
+	local closed = f:close() -- a full disk may show only here
+	if written and closed then
+		if rawRename(temp, target) then return end
+		-- Windows does not rename onto an existing file.
+		rawRemove(target)
+		if rawRename(temp, target) then return end
+	end
+	rawRemove(temp)
+end
+
 --- Drop-in for `loadfile(path)`: same results for any file that parses
---- untouched; otherwise retries with `M.rewrite`, keeping
+--- untouched; otherwise retries with `M.rewrite` (or its cached result), keeping
 --- the chunk name `@path` and, if the retry also fails, the original error.
 function M.loadfile(path)
 	local func, err = loadfile(path)
@@ -543,12 +629,21 @@ function M.loadfile(path)
 	if not f then return nil, err end
 	local src = f:read("*a")
 	f:close()
+	local original = src
+	if cacheDir and original then
+		local ok, cached = pcall(readEntry, path, original)
+		local hit = ok and cached and loadstring(cached, "@" .. path)
+		if hit then return hit end
+	end
 	if src:sub(1, 3) == "\239\187\191" then src = src:sub(4) end
 	if src:sub(1, 1) == "#" then src = "--" .. src end
 	local rewritten, count = M.rewrite(src)
 	if count == 0 then return nil, err end
 	local func2 = loadstring(rewritten, "@" .. path)
-	if func2 then return func2 end
+	if func2 then
+		if cacheDir then pcall(writeEntry, path, original, rewritten) end
+		return func2
+	end
 	return nil, err
 end
 

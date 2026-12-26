@@ -1,4 +1,6 @@
 import { ChildProcess, spawn } from 'child_process';
+import { createHash } from 'crypto';
+import { mkdirSync, readdirSync, realpathSync, rmSync, statSync, utimesSync } from 'fs';
 import path from 'path';
 import { decodeBuildCode, fetchBuildFromURL } from './build-source.js';
 import { circuitOpen, engineDown, loadAfterRestart, MAX_CRASHES } from './engine-messages.js';
@@ -74,9 +76,20 @@ export interface LuaBridgeOptions {
    * never passed through.
    */
   testFaults?: string;
+  /**
+   * Folder for the PoB files lua/compound-assign.lua had to rewrite, kept for
+   * the next boot (see prepareRewriteCache). Only this option turns the cache
+   * on; the server's own environment value is never passed through.
+   */
+  rewriteCacheDir?: string;
 }
 
 const TEST_FAULTS_ENV = 'POB_MCP_TEST_FAULTS';
+const REWRITE_CACHE_ENV = 'POB_MCP_REWRITE_CACHE';
+/** Installs that keep their rewritten files; the longest unused beyond these are dropped. */
+const MAX_REWRITE_CACHE_INSTALLS = 8;
+/** A temp file this old was left by an engine killed while writing it. */
+const STALE_REWRITE_TEMP_MS = 10 * 60_000;
 
 /**
  * An error the engine reported for one command (its JSON reply carried
@@ -138,6 +151,60 @@ export function bridgeWorkingDir(pobPath: string): string {
   return inspected.ok && inspected.info.layout === 'source' ? path.join(pobPath, 'src') : pobPath;
 }
 
+/** The real path of `p`, whose last folders may not exist yet. */
+function realPathOf(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return realpathSync.native(resolved);
+  } catch (error) {
+    const parent = path.dirname(resolved);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === resolved) throw error;
+    return path.join(realPathOf(parent), path.basename(resolved));
+  }
+}
+
+/**
+ * The folder under `cacheDir` for the rewritten files of the install at
+ * `pobPath`, created if needed: one per install, since PoB loads its files by
+ * relative path. Drops temp files of killed engines and the folders of installs
+ * not started for longest. Undefined (no cache) when it cannot be created or
+ * lies inside a Path of Building folder of either game.
+ */
+export function prepareRewriteCache(cacheDir: string, pobPath: string): string | undefined {
+  try {
+    const fold = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const root = realPathOf(cacheDir);
+    const install = realPathOf(pobPath);
+    for (let dir = root; ; dir = path.dirname(dir)) {
+      if (fold(dir) === fold(install) || inspectPoBInstall(dir, 'any').ok) return undefined;
+      if (path.dirname(dir) === dir) break;
+    }
+    const name = createHash('sha256').update(fold(install)).digest('hex').slice(0, 16);
+    const own = path.join(root, name);
+    mkdirSync(own, { recursive: true });
+    try {
+      const now = new Date();
+      utimesSync(own, now, now); // last use, for the pruning below
+      const age = (p: string): number => now.getTime() - statSync(p).mtimeMs;
+      for (const file of readdirSync(own)) {
+        const full = path.join(own, file);
+        if (file.endsWith('.tmp') && age(full) > STALE_REWRITE_TEMP_MS) rmSync(full, { force: true });
+      }
+      readdirSync(root)
+        .filter((entry) => /^[0-9a-f]{16}$/.test(entry) && entry !== name)
+        .map((entry) => ({ full: path.join(root, entry), age: age(path.join(root, entry)) }))
+        .sort((a, b) => a.age - b.age)
+        .slice(MAX_REWRITE_CACHE_INSTALLS - 1)
+        .forEach(({ full }) => rmSync(full, { recursive: true, force: true }));
+    } catch {
+      // Clean-up only: a read-only folder still serves its entries.
+    }
+    return own;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * A failed load after which the engine holds no build at all: it could not put
  * back the one that was open (the bridge's loadXML says so).
@@ -188,6 +255,7 @@ export class LuaBridge {
   /** Process handle captured by dispose(), so forceKill() still reaches it after references are cleared. */
   private retiredProcess: ChildProcess | null = null;
   private testFaults: string | undefined;
+  private readonly rewriteCacheDir: string | undefined;
   private readonly game: Game;
   /** Processes that reached "ready". A start after the first is a respawn. */
   private spawnCount = 0;
@@ -206,6 +274,7 @@ export class LuaBridge {
     // breaker can't be reset by swapping bridge instances.
     this.crashCount = options.initialCrashCount ?? 0;
     this.testFaults = options.testFaults;
+    this.rewriteCacheDir = options.rewriteCacheDir;
     this.game = options.game ?? 'poe1';
   }
 
@@ -634,13 +703,18 @@ export class LuaBridge {
     }
   }
 
-  /** The server's environment without the test fault switch, plus this bridge's own test faults, if any. */
+  /**
+   * The server's environment without the test fault switch and the rewrite
+   * cache folder, plus this bridge's own ones, if any.
+   */
   private childEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(process.env)) {
-      if (key.toUpperCase() !== TEST_FAULTS_ENV) env[key] = value;
+      if (![TEST_FAULTS_ENV, REWRITE_CACHE_ENV].includes(key.toUpperCase())) env[key] = value;
     }
     if (this.testFaults) env[TEST_FAULTS_ENV] = this.testFaults;
+    const rewriteCache = this.rewriteCacheDir && prepareRewriteCache(this.rewriteCacheDir, this.pobPath);
+    if (rewriteCache) env[REWRITE_CACHE_ENV] = rewriteCache;
     return env;
   }
 

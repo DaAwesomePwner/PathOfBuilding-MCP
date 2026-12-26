@@ -10,14 +10,18 @@
  *  - failing loads return errors and the engine recovers
  *  - getBuildInfo reports treeVersion / latestTreeVersion
  *  - Lua print() cannot corrupt the JSON protocol
+ *  - the cache of rewritten PoB files: a second PoE2 boot uses it and gives the
+ *    same stats, and neither game's PoB folder changes (needs POB2_PATH)
  */
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
+import { spawnSync } from 'child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { inflateSync } from 'zlib';
+import { EngineManager } from '../src/engine-manager.js';
 import { LuaBridge, Stats } from '../src/lua-bridge.js';
 import { UserError } from '../src/validation.js';
-import { setupTestEnv } from './_skip.js';
+import { setupTestEnv, skipOrFail } from './_skip.js';
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(msg);
@@ -86,6 +90,17 @@ function diffDir(before: DirSnapshot, after: DirSnapshot): string[] {
     if (!before.has(name)) problems.push(`${name} was created`);
   }
   return problems;
+}
+
+/** Files under `dir` with size and mtime, by path from it (.git and the app's own imgui.ini left out). */
+function snapshotTree(dir: string): DirSnapshot {
+  const out: DirSnapshot = new Map();
+  for (const rel of readdirSync(dir, { recursive: true }) as string[]) {
+    if (/^\.git([\\/]|$)|^imgui\.ini$/.test(rel)) continue;
+    const st = statSync(path.join(dir, rel));
+    out.set(rel, st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : { size: -1, mtimeMs: 0 });
+  }
+  return out;
 }
 
 function statsDiffer(a: Stats, b: Stats): boolean {
@@ -379,7 +394,74 @@ async function main(): Promise<void> {
   }
 }
 
-main().then(() => {
+/** Every construct lua/compound-assign.lua rewrites in PoB-PoE2: a LuaJIT that parses them never uses the cache. */
+const ALL_EXTENSIONS =
+  'const t = {} local n = 1 n += 1 local v = t?.x local f = |a| -> a ' +
+  'for i = 1, 2 do if i == 1 then continue end n = i end';
+
+async function rewriteCacheTest(): Promise<void> {
+  if (!process.env.POB2_PATH?.trim()) {
+    skipOrFail(' (rewrite cache)', 'POB2_PATH is not set');
+    return;
+  }
+  const poe1 = setupTestEnv();
+  const poe2 = setupTestEnv('poe2');
+  const xml = readFileSync(poe2.fixturePath, 'utf8');
+  const configDir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-rewrites-'));
+  const cacheDir = path.join(configDir, 'rewrite-cache');
+  const env = {
+    ...process.env,
+    POB_PATH: poe1.paths.pobPath,
+    POB2_PATH: poe2.paths.pobPath,
+    LUAJIT_PATH: poe2.paths.luajitPath,
+    POB_MCP_CONFIG_DIR: configDir,
+  };
+  const before = [poe1, poe2].map((e) => snapshotTree(e.paths.pobPath));
+  const engine = new EngineManager({ game: 'poe2', env, log: () => undefined });
+  const engine1 = new EngineManager({ game: 'poe1', env, log: () => undefined });
+  /** Boot time and every stat of the fixture, read by a temporary engine. */
+  const read = async (): Promise<{ stats: string; ms: number }> => {
+    const started = performance.now();
+    return engine.withTemporaryEngine(async (b) => {
+      const ms = performance.now() - started;
+      await b.loadBuildXML(xml, 'Core');
+      return { stats: JSON.stringify(await b.getStats()), ms };
+    });
+  };
+  try {
+    log('Test 11: The cache of rewritten files (default bridges of both games)');
+    const live = await engine.run(async (s) => {
+      await s.loadBuild(xml);
+      return (s as unknown as { bridge: LuaBridge }).bridge.getStats();
+    });
+    // A file missed by a later boot would be written again, with a new mtime.
+    const written = snapshotTree(cacheDir);
+    const entries = [...written.keys()].filter((f) => f.endsWith('.rewrite'));
+    if (entries.length === 0) {
+      const native = spawnSync(poe2.paths.luajitPath, ['-e', `assert(loadstring([==[${ALL_EXTENSIONS}]==]))`]).status === 0;
+      assert(native, 'The first PoE2 boot cached no rewritten file');
+    }
+    const warm = await read();
+    assert(JSON.parse(warm.stats).Life > 0 && warm.stats === JSON.stringify(live), 'Stats differ on a boot from the cache');
+    await engine1.run(async (s) => s.newBuild({ className: 'Witch' }));
+    const kept = diffDir(written, snapshotTree(cacheDir)).filter((p) => !p.endsWith(' was created'));
+    assert(kept.length === 0, `Entries should be used, not written again: ${kept.join('; ')}`);
+    rmSync(cacheDir, { recursive: true, force: true });
+    const cold = await read();
+    assert(cold.stats === warm.stats, 'Stats differ between a boot that rewrites and one from the cache');
+    for (const [i, e] of [poe1, poe2].entries()) {
+      const problems = diffDir(before[i], snapshotTree(e.paths.pobPath));
+      assert(problems.length === 0, `${e.paths.pobPath} changed: ${problems.join('; ')}`);
+    }
+    log(`PASS: ${entries.length} files cached; PoE2 boot ${Math.round(cold.ms)} ms rewriting, ${Math.round(warm.ms)} ms from the cache; PoB folders unchanged`);
+  } finally {
+    await engine.shutdown();
+    await engine1.shutdown();
+    rmSync(configDir, { recursive: true, force: true });
+  }
+}
+
+main().then(rewriteCacheTest).then(() => {
   log('ALL ENGINE SAFETY TESTS PASSED');
   process.exit(0);
 }).catch((error: unknown) => {
