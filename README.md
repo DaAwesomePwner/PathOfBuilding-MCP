@@ -122,7 +122,7 @@ Paths are resolved per game in this order: **environment variable → saved conf
 - macOS: `~/Library/Application Support/pob-mcp-server/config.json`
 - Linux: `$XDG_CONFIG_HOME/pob-mcp-server/config.json` (default `~/.config/pob-mcp-server/`)
 
-The file holds one entry per game (`games.poe1`, `games.poe2`, each with its own `pobPath` and `luajitPath`); configuring one game keeps the other's entry. The top-level fields repeat the PoE1 entry, so an older version of this server still reads it, and a file an older version wrote is read as the PoE1 entry. `lastGame` remembers the game you used last, so its engine is ready first at the next start (PoE1's when PoE2's Path of Building or LuaJIT is no longer found). The `rewrite-cache` folder beside the file holds Path of Building files adapted to your LuaJIT, for faster starts; it can be deleted at any time.
+The file holds one entry per game (`games.poe1`, `games.poe2`, each with its own `pobPath` and `luajitPath`); configuring one game keeps the other's entry. The top-level fields repeat the PoE1 entry, so an older version of this server still reads it, and a file an older version wrote is read as the PoE1 entry. `last-game.json` beside it remembers the game you used last, so its engine is ready first at the next start (PoE1's when PoE2's Path of Building or LuaJIT is no longer found). The `rewrite-cache` folder there holds Path of Building files adapted to your LuaJIT, for faster starts; it can be deleted at any time.
 
 The saved community samples (`add_sample_builds`) are one JSON file each in a `samples/` folder next to it (`<config dir>/samples/<name>.json`), never inside the PoB install.
 

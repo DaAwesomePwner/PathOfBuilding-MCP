@@ -214,6 +214,12 @@ return function(ctx)
 		return false
 	end
 
+	-- Whether removing `set` can empty a weapon slot.
+	function T.losesWeapons(set)
+		for node in pairs(set) do if losesWeapons(node) then return true end end
+		return false
+	end
+
 	local function slowNode(spec, node, removed)
 		if node.expansionJewel ~= nil then return "node " .. nodeLabel(node) .. " is a cluster jewel expansion socket" end
 		local jewel = slowJewel(jewelIn(spec, node))

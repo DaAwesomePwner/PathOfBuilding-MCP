@@ -217,9 +217,9 @@ return function(ctx)
 	-- Why the one change `set` needs a full recalculation, or nil, and whether
 	-- it takes the copy of the tree (`losesMore`: deallocSet's).
 	local function oneChange(spec, set, adding, losesMore)
-		local reason = treeCopy.slowSet(set, false)
+		local reason = treeCopy.slowSet(set, not adding)
 		if reason or not (losesMore or needsCopy(spec, set, adding)) then return reason, false end
-		return treeCopy.slowSet(set, not adding) or treeCopy.slowBuild(), true
+		return treeCopy.slowBuild(), true
 	end
 
 	-- Whether changing `set` can add or remove a skill: a node granting one,
@@ -1407,11 +1407,13 @@ return function(ctx)
 					.. "); make that change first, then pick the main skill by its new group index")
 			end
 		end
-		-- A fallback that only changes the passive tree and no skill: the
-		-- caller may snapshot and restore just the passive tree around it.
+		-- A fallback that only changes the passive tree, no skill and no item
+		-- (PoB-PoE2 can empty a weapon slot): the caller may snapshot and
+		-- restore just the passive tree around it.
 		local touched = nodeSet or (swap and { [swap.add] = true, [swap.remove] = true })
 		local treeOnly = reason ~= nil and touched ~= nil and #parsedItems == 0 and #flasks == 0 and config == nil
 			and #gems == 0 and mainSkill == nil and not switchReason and not touchesSkills(build.spec, touched)
+			and (adding or not treeCopy.losesWeapons(touched))
 		-- With the party tab's "export buffs" option on, CalcPerform computes
 		-- the MAIN pass differently from the CALCULATOR pass (only MAIN collects
 		-- buff exports, and that branch can apply non-unique flasks to a minion

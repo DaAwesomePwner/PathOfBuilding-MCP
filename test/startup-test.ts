@@ -788,19 +788,23 @@ async function part2(): Promise<void> {
     const scen = await client.callTool({ name: 'list_scenarios', arguments: {} });
     assert.ok(!(scen as ToolResult).isError, 'static tools still work while unconfigured');
   });
-  // PoE2 used last with neither game found, with no LuaJIT, or a broken config: the server still starts and answers.
-  const brokenCases: Array<[string, string, Record<string, string>]> = [
-    ['no PoB', '{"version":2,"lastGame":"poe2","games":{}}', { POB_PATH: path.join(os.tmpdir(), 'no-such-pob-dir') }],
+  // PoE2 used last with neither game found, with no LuaJIT, or broken files: the server still starts and answers.
+  const brokenCases: Array<[string, Record<string, string>, Record<string, string>]> = [
+    ['no PoB', { 'last-game.json': '{"lastGame":"poe2"}' }, { POB_PATH: path.join(os.tmpdir(), 'no-such-pob-dir') }],
     [
       'no LuaJIT',
-      '{"version":2,"lastGame":"poe2","games":{}}',
+      { 'last-game.json': '{"lastGame":"poe2"}' },
       { POB_PATH: makeFakePoB('1.2.3'), POB2_PATH: makeFakePoB('0.2.3', true), LUAJIT_PATH: path.join(os.tmpdir(), 'no-such-luajit') },
     ],
-    ['broken config', '{"version":2,"lastGame":"poe2",', { POB_PATH: path.join(os.tmpdir(), 'no-such-pob-dir') }],
+    [
+      'broken files',
+      { 'last-game.json': '{"lastGame":"poe2"', 'config.json': '{"version":2,' },
+      { POB_PATH: path.join(os.tmpdir(), 'no-such-pob-dir') },
+    ],
   ];
-  for (const [what, config, extra] of brokenCases) {
+  for (const [what, files, extra] of brokenCases) {
     const dir = tmp('cfg-');
-    write(path.join(dir, 'config.json'), config);
+    for (const [name, text] of Object.entries(files)) write(path.join(dir, name), text);
     await withServer(serverEnv({ ...extra, POB_MCP_CONFIG_DIR: dir }), async (client) => {
       for (const game of ['poe1', 'poe2']) {
         const r = await client.callTool({ name: 'get_stats', arguments: { game } });
@@ -808,7 +812,7 @@ async function part2(): Promise<void> {
         assert.match(textOf(r), /configure_pob_path/, what);
       }
     });
-    assert.equal(readFileSync(path.join(dir, 'config.json'), 'utf8'), config, what);
+    for (const [name, text] of Object.entries(files)) assert.equal(readFileSync(path.join(dir, name), 'utf8'), text, what);
   }
   log(`PASS 2 (${'tools listed, isError mentions configure_pob_path'})`);
 }
@@ -1024,7 +1028,7 @@ async function part3LastGame(real: { pobPath: string; luajitPath: string }, poe1
   log(`3e: the engine of the game used last is warm after a restart (PoB-PoE2 at ${pob2})`);
   const cfg = tmp('cfg-');
   const env = serverEnv({ POB_PATH: real.pobPath, POB2_PATH: pob2, LUAJIT_PATH: real.luajitPath, POB_MCP_CONFIG_DIR: cfg });
-  const lastGame = () => JSON.parse(readFileSync(path.join(cfg, 'config.json'), 'utf8')).lastGame;
+  const lastGame = () => JSON.parse(readFileSync(path.join(cfg, 'last-game.json'), 'utf8')).lastGame;
   const startedLines = (server: { stderr: () => string }) => server.stderr().match(/engine started: Path of Building.*/g) ?? [];
   /** Wait, without calling a tool, for the engine started in the background; leave a second one time to show up. */
   const warmed = async (server: { pid: number; stderr: () => string }, poe2: boolean) => {
@@ -1046,7 +1050,7 @@ async function part3LastGame(real: { pobPath: string; luajitPath: string }, poe1
   await withServer(env, async (client, server) => {
     await warmed(server, false);
     assert.doesNotMatch(server.stderr(), /Path of Exile 2/, 'PoE2 is not touched while PoE1 was used last');
-    assert.ok(!existsSync(path.join(cfg, 'config.json')));
+    assert.ok(!existsSync(path.join(cfg, 'last-game.json')));
     await load(client, readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Core.xml'), 'utf8'), 'poe2');
   });
   await withServer(env, async (client, server) => {

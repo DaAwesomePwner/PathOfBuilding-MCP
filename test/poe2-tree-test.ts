@@ -530,6 +530,44 @@ async function test6PoE1Only(bridge: LuaBridge): Promise<void> {
   log('  ok');
 }
 
+/**
+ * PoB empties a weapon slot when the passive that allowed the weapons goes, in
+ * a full recalculation only: removing Giant's Blood beside an off-hand it
+ * allowed, alone, under a node it depends on or with others, is one; it gives
+ * what the commit gives and puts the item back.
+ */
+async function test6bWeaponKeystone(bridge: LuaBridge): Promise<void> {
+  log("Test 6b: removing Giant's Blood empties the off-hand it allowed");
+  const GIANTS_BLOOD = 32349;
+  const session = new BuildSession(bridge);
+  await session.newBuild({ className: 'Warrior', level: 90, treeVersion: '1_0' });
+  await session.allocateNodes([GIANTS_BLOOD]);
+  await session.swapItemWithDiff('Weapon 1', 'Rarity: RARE\nTest Hammer\nFelled Greatclub');
+  await session.swapItemWithDiff('Weapon 2', 'Rarity: RARE\nTest Guard\nHardwood Targe\n+37% to Fire Resistance');
+  const keys = ['FireResist', 'Armour', 'CombinedDPS', 'TotalEHP', 'Life'];
+  const before = [await session.exportXML(), await fingerprint(bridge)];
+  const parent = (await bridge.send<{ nodes: Array<{ id: number; nodes: number[] }> }>({ cmd: 'probe', candidates: 'deallocate' })).nodes
+    .find((n) => n.id !== GIANTS_BLOOD && n.nodes.includes(GIANTS_BLOOD));
+  assert(parent, "no node Giant's Blood depends on");
+  const fire = (await session.getStats()).FireResist as number;
+  for (const deallocate of [[GIANTS_BLOOD], [parent.id], [parent.id, GIANTS_BLOOD]]) {
+    const sim = await session.simulatePassiveChange([], deallocate);
+    const probed = (await session.probe({ stats: keys, variants: [{ deallocate }] })).results[0];
+    assert(JSON.stringify([await session.exportXML(), await fingerprint(bridge)]) === JSON.stringify(before), `what-if ${deallocate} changed the build`);
+    await session.applyChanges({ deallocate });
+    const real = await session.getStats();
+    assert(real.FireResist === fire - 37, `the commit keeps the off-hand: ${fire} -> ${real.FireResist}`);
+    for (const key of keys) {
+      assert(sim.after[key] === real[key], `simulate ${deallocate}: ${key} ${sim.after[key]}, committed ${real[key]}`);
+      assert(probed.stats[key] === real[key], `probe ${deallocate}: ${key} ${probed.stats[key]}, committed ${real[key]}`);
+    }
+    assert(probed.fallback === true, `${deallocate}: not a full recalculation`);
+    await session.undoLastChange();
+    assert(await session.exportXML() === before[0], `undo of ${deallocate} differs`);
+  }
+  log(`PASS: FireResist ${fire} -> ${fire - 37} in the what-ifs too, build unchanged`);
+}
+
 /** The installed engine exports the numeric selection on both Items and ItemSet. */
 async function testThirdSet(bridge: LuaBridge): Promise<void> {
   const session = new BuildSession(bridge);
@@ -688,7 +726,7 @@ function testAttributeCopy(): void {
 async function main(): Promise<void> {
   testAttributeCopy();
   // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test3cSearchCap, test4ClassesAndCosts, test5Searches, test6PoE1Only, testThirdSet]) {
+  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test3cSearchCap, test4ClassesAndCosts, test5Searches, test6PoE1Only, test6bWeaponKeystone, testThirdSet]) {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {
