@@ -108,6 +108,7 @@ async function test2OptionNodes(bridge: LuaBridge): Promise<void> {
 
   // Switching drops the old option's node; undo and a crash replay are exact.
   const change = () => session.setAttributeNodes([{ node: LESSONS, attribute: 'Redblade' }]);
+  await assertParity(session, bridge, base, 'switched choice', { attributes: [{ node: LESSONS, attribute: 'Redblade' }] }, true);
   const switched = await change();
   assert(switched.removed?.some((n) => n.id === MUTEWIND_NODE), `removed: ${JSON.stringify(switched)}`);
   const committed = await state(session, bridge);
@@ -116,7 +117,7 @@ async function test2OptionNodes(bridge: LuaBridge): Promise<void> {
   assert((await session.setAttributeNodes([{ node: LESSONS, attribute: 'Mutewind' }])).unchanged, 'the same option is no change');
 
   // A weapon-set-only node.
-  await assertParity(session, bridge, base, 'weapon mastery', { allocate: [WEAPON_MASTERY], weaponSet: 1 }, true);
+  await assertParity(session, bridge, base, 'weapon mastery', { allocate: [WEAPON_MASTERY], weaponSet: 1 });
   const mastery = () => session.allocateNodes([WEAPON_MASTERY], [], { weaponSet: 1 });
   await mastery();
   const mastered = await state(session, bridge);
