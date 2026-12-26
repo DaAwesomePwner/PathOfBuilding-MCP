@@ -1290,7 +1290,8 @@ async function main(): Promise<void> {
   // (with configure_pob_path / get_engine_info), even when PoB or LuaJIT can't
   // be found. Engine-backed tools await the background boot via
   // engine.ensureReady(), so no tool call can race the end-of-init replay.
-  // Only PoE1 pre-warms; the PoE2 engine boots on the first call for PoE2.
+  // Only the engine of the game used last pre-warms (PoE1 by default); the
+  // other game's boots on its first call.
   const transport = new StdioServerTransport();
   await server.connect(transport);
   engines.setPathPrompts((game) => createPathPrompt(server, engines, game));

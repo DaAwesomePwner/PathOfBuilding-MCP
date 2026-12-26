@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { configDir, configFilePath, loadConfig, saveConfig, saveGameConfig } from '../src/config-store.js';
+import { configDir, configFilePath, loadConfig, loadLastGame, saveConfig, saveGameConfig, saveLastGame } from '../src/config-store.js';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { CrashLedger } from '../src/crash-ledger.js';
 import { isNetworkOrDevicePath, normalizeUserPath } from '../src/path-utils.js';
@@ -446,6 +446,69 @@ async function main(): Promise<void> {
     const raw3 = JSON.parse(readFileSync(configFilePath(env2), 'utf8'));
     assert.equal(raw3.pobPath, undefined);
     assert.deepEqual(loadConfig(env2).games, { poe2: { pobPath: '/only2' } });
+  });
+
+  await test('config: a null pobVersion (install without version metadata) survives the lastGame save', () => {
+    const env = { POB_MCP_CONFIG_DIR: tmp('cfg-null-') };
+    const one = { pobPath: '/one', pobVersion: null };
+    saveGameConfig('poe1', one, env);
+    saveLastGame('poe2', env);
+    const raw = JSON.parse(readFileSync(configFilePath(env), 'utf8'));
+    assert.deepEqual(raw.games.poe1, one);
+    assert.equal(raw.pobVersion, null, 'in the top-level mirror too');
+    saveGameConfig('poe2', { pobPath: '/two' }, env);
+    assert.deepEqual(loadConfig(env).games.poe1, one);
+  });
+
+  await test('config lastGame: saved next to the game entries, none / invalid = poe1, unreadable file left alone', () => {
+    const env = { POB_MCP_CONFIG_DIR: path.join(tmp('cfg-last-'), 'nested') };
+    const file = configFilePath(env);
+    const raw = () => JSON.parse(readFileSync(file, 'utf8'));
+    // No file: PoE1, and saving PoE1 creates none.
+    assert.equal(loadLastGame(env), 'poe1');
+    saveLastGame('poe1', env);
+    assert.ok(!existsSync(path.dirname(file)), 'saving the default writes nothing');
+    // PoE2 is saved without inventing a game entry.
+    saveLastGame('poe2', env);
+    assert.deepEqual(raw(), { version: 2, lastGame: 'poe2', games: {} });
+    assert.equal(loadLastGame(env), 'poe2');
+    // Configuring either game keeps it, and it keeps both entries and the PoE1 mirror.
+    const one = { pobPath: '/one', luajitPath: '/lj1', pobVersion: '2.69.0', savedAt: 'then' };
+    const two = { pobPath: '/two', luajitPath: '/lj2' };
+    saveGameConfig('poe1', one, env);
+    saveGameConfig('poe2', two, env);
+    assert.deepEqual(raw(), { version: 2, ...one, lastGame: 'poe2', games: { poe1: one, poe2: two } });
+    saveLastGame('poe1', env);
+    assert.deepEqual(raw(), { version: 2, ...one, lastGame: 'poe1', games: { poe1: one, poe2: two } });
+    saveConfig(loadConfig(env), env);
+    assert.equal(raw().lastGame, 'poe1', 'loadConfig → saveConfig keeps it');
+    // The saved value again: the file is not rewritten.
+    const compact = JSON.stringify(raw());
+    writeFileSync(file, compact);
+    saveLastGame('poe1', env);
+    assert.equal(readFileSync(file, 'utf8'), compact);
+    // An invalid value is ignored (= none saved), and the rest of the file is still read.
+    for (const bad of ['poe3', 'POE2', 2, null, ['poe2'], { game: 'poe2' }]) {
+      const text = JSON.stringify({ version: 2, lastGame: bad, games: { poe2: two } });
+      writeFileSync(file, text);
+      assert.deepEqual(loadConfig(env), { version: 2, games: { poe2: two } }, JSON.stringify(bad));
+      assert.equal(loadLastGame(env), 'poe1');
+      saveLastGame('poe1', env);
+      assert.equal(readFileSync(file, 'utf8'), text);
+    }
+    // A v1 file still reads as PoE1; saving PoE2 makes it v2 with the entry an older server reads.
+    writeFileSync(file, JSON.stringify(one));
+    assert.equal(loadLastGame(env), 'poe1');
+    saveLastGame('poe2', env);
+    assert.deepEqual(raw(), { version: 2, ...one, lastGame: 'poe2', games: { poe1: one } });
+    // A file that cannot be parsed is not replaced by this save.
+    for (const broken of ['{"version":2,"games":{"poe1":{"pobPath":"/one"}},}', '[]', '']) {
+      writeFileSync(file, broken);
+      assert.equal(loadLastGame(env), 'poe1');
+      saveLastGame('poe1', env);
+      assert.throws(() => saveLastGame('poe2', env));
+      assert.equal(readFileSync(file, 'utf8'), broken);
+    }
   });
 
   // ---------------------------------------------------------------- per-game discovery

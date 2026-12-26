@@ -1,11 +1,11 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { Game, GAMES } from './game.js';
+import { Game, GAMES, isGame } from './game.js';
 import { homeDir } from './path-utils.js';
 
 /**
  * Small per-user JSON config holding the PoB / LuaJIT paths chosen via
- * `configure_pob_path`. Location:
+ * `configure_pob_path` and the game used last. Location:
  *   POB_MCP_CONFIG_DIR (override, used by tests)
  *   Windows: %APPDATA%\pob-mcp-server\config.json
  *   macOS:   ~/Library/Application Support/pob-mcp-server/config.json
@@ -23,13 +23,15 @@ export interface SavedGameConfig {
 
 /**
  * config.json v2: `{ version: 2, pobPath?, luajitPath?, pobVersion?, savedAt?,
- * games: { poe1?, poe2? } }`. Each game keeps its own paths; the top-level
- * fields mirror `games.poe1` so an older server (v1 reader) still finds its
- * PoE1 entry. A v1 file (top-level fields only) is read as PoE1 and rewritten
- * as v2 on the next save.
+ * lastGame?, games: { poe1?, poe2? } }`. Each game keeps its own paths; the
+ * top-level fields mirror `games.poe1` so an older server (v1 reader) still
+ * finds its PoE1 entry. A v1 file (top-level fields only) is read as PoE1 and rewritten
+ * as v2 on the next save. `lastGame` is the game used last (absent = PoE1); it
+ * only decides which engine the next server start warms up.
  */
 export interface SavedConfig {
   version: 2;
+  lastGame?: Game;
   games: Partial<Record<Game, SavedGameConfig>>;
 }
 
@@ -60,9 +62,29 @@ function readGameEntry(obj: Record<string, unknown>): SavedGameConfig | undefine
   const out: SavedGameConfig = {};
   if (typeof obj.pobPath === 'string') out.pobPath = obj.pobPath;
   if (typeof obj.luajitPath === 'string') out.luajitPath = obj.luajitPath;
-  if (typeof obj.pobVersion === 'string') out.pobVersion = obj.pobVersion;
+  if (typeof obj.pobVersion === 'string' || obj.pobVersion === null) out.pobVersion = obj.pobVersion;
   if (typeof obj.savedAt === 'string') out.savedAt = obj.savedAt;
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** The file's text as v2 (a v1 file is read as PoE1); null when it is not a JSON object. Throws on invalid JSON. */
+function parseConfig(raw: string): SavedConfig | null {
+  const parsed = JSON.parse(raw) as unknown;
+  if (!isObject(parsed)) return null;
+  const out = emptyConfig();
+  if (parsed.version === 2) {
+    if (isGame(parsed.lastGame)) out.lastGame = parsed.lastGame;
+    const games = isObject(parsed.games) ? parsed.games : {};
+    for (const game of GAMES) {
+      const value = games[game];
+      const entry = isObject(value) ? readGameEntry(value) : undefined;
+      if (entry) out.games[game] = entry;
+    }
+  } else {
+    const entry = readGameEntry(parsed); // v1: one PoE1 install at the top level
+    if (entry) out.games.poe1 = entry;
+  }
+  return out;
 }
 
 /**
@@ -78,21 +100,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SavedConfig {
     return emptyConfig();
   }
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!isObject(parsed)) return emptyConfig();
-    const out = emptyConfig();
-    if (parsed.version === 2) {
-      const games = isObject(parsed.games) ? parsed.games : {};
-      for (const game of GAMES) {
-        const value = games[game];
-        const entry = isObject(value) ? readGameEntry(value) : undefined;
-        if (entry) out.games[game] = entry;
-      }
-    } else {
-      const entry = readGameEntry(parsed); // v1: one PoE1 install at the top level
-      if (entry) out.games.poe1 = entry;
-    }
-    return out;
+    return parseConfig(raw) ?? emptyConfig();
   } catch (e) {
     process.stderr.write(`pob-mcp-server: ignoring unreadable config ${file}: ${String(e)}\n`);
     return emptyConfig();
@@ -107,7 +115,12 @@ export function saveConfig(config: SavedConfig, env: NodeJS.ProcessEnv = process
   const file = configFilePath(env);
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  const out = { version: 2, ...(config.games.poe1 ?? {}), games: config.games };
+  const out = {
+    version: 2,
+    ...(config.games.poe1 ?? {}),
+    ...(config.lastGame ? { lastGame: config.lastGame } : {}),
+    games: config.games,
+  };
   writeFileSync(tmp, `${JSON.stringify(out, null, 2)}\n`, 'utf8');
   renameSync(tmp, file);
   return file;
@@ -115,11 +128,49 @@ export function saveConfig(config: SavedConfig, env: NodeJS.ProcessEnv = process
 
 /**
  * Save one game's entry (configure_pob_path), keeping the other game's entry
- * as it is on disk: read, merge, write. It is synchronous from the read to
- * the rename, so no other save in this process can interleave with it (the
- * in-process mutex the design asks for).
+ * and lastGame as they are on disk: read, merge, write. It is synchronous from
+ * the read to the rename, so no other save in this process can interleave with
+ * it (the in-process mutex the design asks for).
  */
 export function saveGameConfig(game: Game, entry: SavedGameConfig, env: NodeJS.ProcessEnv = process.env): string {
   const current = loadConfig(env);
-  return saveConfig({ version: 2, games: { ...current.games, [game]: entry } }, env);
+  return saveConfig({ ...current, games: { ...current.games, [game]: entry } }, env);
+}
+
+/**
+ * The saved config, throwing when the file exists but cannot be read or
+ * parsed (loadConfig calls that an empty config).
+ */
+function readConfigStrict(env: NodeJS.ProcessEnv): SavedConfig {
+  const file = configFilePath(env);
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return emptyConfig();
+    throw e;
+  }
+  const config = parseConfig(raw);
+  if (!config) throw new Error(`${file} does not hold a JSON object`);
+  return config;
+}
+
+/** The game used last, PoE1 when none is saved or the file is unreadable (no warning: loadConfig gives it). */
+export function loadLastGame(env: NodeJS.ProcessEnv = process.env): Game {
+  try {
+    return readConfigStrict(env).lastGame ?? 'poe1';
+  } catch {
+    return 'poe1';
+  }
+}
+
+/**
+ * Save the game used last, keeping both games' entries: read, merge, write, as
+ * saveGameConfig. Writes nothing when that game is already the saved one (none
+ * saved = PoE1). Throws when the file is unreadable: nobody asked for this
+ * save, so it must not replace paths a user can still repair by hand.
+ */
+export function saveLastGame(game: Game, env: NodeJS.ProcessEnv = process.env): void {
+  if (loadLastGame(env) === game) return;
+  saveConfig({ ...readConfigStrict(env), lastGame: game }, env);
 }

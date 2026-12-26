@@ -1,3 +1,4 @@
+import { configFilePath, loadLastGame, saveLastGame } from './config-store.js';
 import { CrashLedger } from './crash-ledger.js';
 import { EngineManager, EngineManagerOptions, PathPrompt } from './engine-manager.js';
 import { Game, GAME_INFO, GAMES, otherGame } from './game.js';
@@ -11,7 +12,8 @@ import { inspectPoBInstall } from './pob-install.js';
  * Active game: the game of the last successful load_build / new_build /
  * reset_build, or of the last accepted call with an explicit `game` to a
  * tool that can change a build (the registrar sets it). A call without
- * `game` runs on the active game, else PoE1.
+ * `game` runs on the active game, else PoE1. It is also saved as `lastGame`,
+ * which only decides whose engine the next server start warms up (init).
  */
 export interface EngineRegistryOptions {
   env?: NodeJS.ProcessEnv;
@@ -29,11 +31,15 @@ export interface FailedLoad {
 export class EngineRegistry {
   private readonly managers: Record<Game, EngineManager>;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly log: (line: string) => void;
+  /** A failed lastGame save was logged (once per server). */
+  private saveFailureLogged = false;
   private active: Game | null = null;
   private lastFailedLoad: FailedLoad | null = null;
 
   constructor(opts: EngineRegistryOptions = {}) {
     this.env = opts.env ?? process.env;
+    this.log = opts.log ?? ((line) => process.stderr.write(`pob-mcp-server: ${line}\n`));
     const ledger = new CrashLedger();
     const make = (game: Game) =>
       new EngineManager({ env: this.env, log: opts.log, ...opts.managers?.[game], game, ledger });
@@ -53,9 +59,14 @@ export class EngineRegistry {
     return this.managers[game];
   }
 
-  /** After connect: only PoE1 resolves and pre-warms; PoE2 boots on its first call. */
+  /**
+   * After connect: resolve and pre-warm one engine, that of the game used last
+   * (PoE1 when none is saved, or when PoE2's paths do not resolve). The other
+   * game's resolves and boots on its first call.
+   */
   init(): void {
-    this.managers.poe1.init();
+    const warmPoE2 = loadLastGame(this.env) === 'poe2' && this.managers.poe2.isConfigured();
+    this.managers[warmPoE2 ? 'poe2' : 'poe1'].init();
   }
 
   /** The game a call runs on: explicit `game` → the active game → PoE1. */
@@ -67,8 +78,22 @@ export class EngineRegistry {
     return this.active;
   }
 
+  /**
+   * Never throws: a lastGame that cannot be saved only costs the next start its
+   * warm engine. The config file is touched only when the game changes, and a
+   * failed save is not tried again before that, so a slow or broken config
+   * folder does not hold up every call.
+   */
   setActive(game: Game): void {
+    if (game === this.active) return;
     this.active = game;
+    try {
+      saveLastGame(game, this.env);
+    } catch (e) {
+      if (this.saveFailureLogged) return;
+      this.saveFailureLogged = true;
+      this.log(`could not save the game used last to ${configFilePath(this.env)}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /** The last load_build / new_build / reset_build when it failed (null once one succeeds). */
