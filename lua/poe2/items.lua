@@ -308,7 +308,8 @@ return function(ctx)
 		local load = ctx.DISPATCH.loadXML.handler
 		ctx.DISPATCH.loadXML.handler = function(cmd)
 			local body = load(cmd)
-			emptied = { }
+			-- (compareBuild leaves the loaded build, and what it emptied, alone.)
+			if not cmd.compare then emptied = { } end
 			return body
 		end
 	end

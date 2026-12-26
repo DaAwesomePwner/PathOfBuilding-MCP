@@ -48,6 +48,8 @@ export type BridgeFactory = (paths: ResolvedPaths, opts: { initialCrashCount: nu
 export const TEMPORARY_ENGINE_TIMEOUT_MS = 60_000;
 
 export interface TemporaryEngineOptions {
+  /** The tool the engine is started for, named when the start is refused. */
+  tool?: string;
   /** Override TEMPORARY_ENGINE_TIMEOUT_MS (tests). */
   timeoutMs?: number;
   /** Test-only fault names for the temporary engine's LuaJIT process (LuaBridgeOptions.testFaults). */
@@ -101,7 +103,7 @@ export class EngineManager {
   private readonly ledger: CrashLedger;
   private readonly retiring = new Set<LuaBridge>();
   private readonly temporaryBridgeFactory: TemporaryBridgeFactory;
-  /** Temporary engines (compare_builds) run one at a time. */
+  /** Temporary engines (sample builds) run one at a time. */
   private readonly temporaryMutex = new AsyncMutex();
   private readonly temporary = new Set<LuaBridge>();
 
@@ -392,7 +394,7 @@ export class EngineManager {
 
   /**
    * Run `fn` against a short-lived, read-only second engine on the live
-   * engine's paths (compare_builds evaluates other builds in it). Temporary
+   * engine's paths (the sample tools read other builds in it). Temporary
    * engines run one at a time. The process is started for the call, never
    * respawned (a crash or timeout fails `fn`'s next command), and always
    * killed when `fn` ends. Its strikes are its own: it never takes part in
@@ -423,7 +425,7 @@ export class EngineManager {
           : this.ledger.initialCount(paths.pobPath, paths.luajitPath);
       if (strikes >= msg.MAX_CRASHES) {
         throw new UserError(
-          `compare_builds is refused: the Path of Building engine has crashed ${strikes} times with this install ` +
+          `${options.tool ?? 'This call'} is refused: the Path of Building engine has crashed ${strikes} times with this install ` +
             '(the crash breaker is open), so no second engine is started for it. ' + msg.circuitOpen(strikes),
         );
       }
