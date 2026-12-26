@@ -249,7 +249,7 @@ export function registerItemDataTools(tools: ToolRegistrar): void {
     {
       description:
         "Item text to pass to swap_item, compare_items, evaluate_changes or apply_changes: of a `unique`, of a plain normal `base`, or of the build's item in `slot` with another `anoint`. The build is not changed. " +
-        'Uniques come with their best rolls unless `roll` says otherwise, usually better than a real item.',
+        'Ranged mods of a unique take the last number of their range unless `roll` says otherwise, usually better than a real item.',
       inputSchema: itemTextSchema,
     },
     (args, session) => getItemText(session, args),

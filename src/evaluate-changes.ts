@@ -417,7 +417,7 @@ export const flasksSchema = z
     }),
   )
   .max(5)
-  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1").');
+  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"). Equipping into a slot needs it on.');
 
 export const weightsSchema = z
   .record(z.string().min(1), z.number().finite())
@@ -464,9 +464,9 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     'evaluate_changes',
     {
       description:
-        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of changes), ranked by one stat or a weighted \`objective\`. The build is not changed. Keep a variant with apply_changes. ` +
-        'For ideas use find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
-        'Rows: `delta` is the change of each stat, `value` the ranked stat; with `mainSkill` read `value`, as `delta` is against the current main skill. `ignoredMods`: item lines that do not count; `emptied`: other slots the items cleared. ' +
+        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of changes), ranked by a stat or weighted \`objective\`. The build is not changed. Keep one with apply_changes. ` +
+        'For ideas: find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
+        'Rows: `delta` is the change of each stat, `value` the ranked stat (read it with `mainSkill`: `delta` is against the current main skill). `ignoredMods`: item lines not counted; `emptied`: other slots cleared. ' +
         `\`fallback\`: a slower full recalculation (\`fallbackReason\`: tree jewels, granted skills, mastery + nodes), at most ${MAX_FALLBACK_VARIANTS} per call.`,
       inputSchema: {
         variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS),
