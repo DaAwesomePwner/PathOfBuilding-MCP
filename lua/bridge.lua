@@ -910,7 +910,10 @@ do
 	local opt = type(jitLib) == "table" and type(jitLib.opt) == "table" and jitLib.opt or { }
 	local start = opt.start
 	if type(start) ~= "function" then
+		-- Launch.lua calls it unguarded.
+		rawset(_G, "jit", setmetatable({ opt = { start = function() end } }, { __index = type(jitLib) == "table" and jitLib or nil }))
 		launchChunk()
+		rawset(_G, "jit", jitLib)
 	else
 		local limits = { maxtrace = 60000, maxmcode = 32768 }
 		opt.start = function(...)

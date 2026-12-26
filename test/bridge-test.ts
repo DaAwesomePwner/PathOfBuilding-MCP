@@ -88,10 +88,10 @@ end
 }
 
 /** An engine started with the hook; `lua` runs Lua text in it. */
-async function hookedEngine(refuse?: string): Promise<{ bridge: LuaBridge; lua: <T>(code: string) => Promise<T> }> {
+async function hookedEngine(refuse?: string, hook?: string): Promise<{ bridge: LuaBridge; lua: <T>(code: string) => Promise<T> }> {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-recalc-'));
   const file = path.join(dir, 'hook.lua');
-  writeFileSync(file, luaHook(refuse));
+  writeFileSync(file, hook ?? luaHook(refuse));
   const before = process.env.LUA_INIT;
   process.env.LUA_INIT = `@${file}`;
   try {
@@ -246,6 +246,15 @@ async function testRecalculations(): Promise<void> {
       await refusing.bridge.loadBuildXML(builds.OccVortex);
     } finally {
       refusing.bridge.killProcess();
+    }
+  }
+  // No jit library, or one without jit.opt and (for the memory trim) jit.flush.
+  for (const missing of ['jit = nil', 'jit.opt, jit.flush = nil']) {
+    const without = await hookedEngine(undefined, missing);
+    try {
+      await without.bridge.loadBuildXML(builds.OccVortex);
+    } finally {
+      without.bridge.killProcess();
     }
   }
   log('PASS: boots without it');
