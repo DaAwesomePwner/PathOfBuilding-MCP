@@ -269,6 +269,7 @@ tools.engine<{ skillIndex?: number }>(
   {
     description:
       'Gems of one socket group with level and quality, plus its DPS stats when it is the main skill group (for the DPS of another group use evaluate_changes `mainSkill`). ' +
+      '`calcs`: how that DPS comes about: gem level and its cap, factors per damage channel (hit, dot) and type, enemy, curses, buffs, PoE2 Affinities. ' +
       'PoE2: a support marked `superseded` does nothing, as a later one of its family replaces it.',
     inputSchema: {
       skillIndex: z

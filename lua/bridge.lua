@@ -208,6 +208,8 @@ function gameCompat.calculatedSkills(group) return group.displaySkillList end
 -- The { gem, effect } entries of buildEdit.activeEffects PoB would make skills
 -- of in a group it does not calculate (PoE2: supports granting a skill).
 function gameCompat.grantedSkills(_group, entries) return entries end
+-- gameCompat.calcs: what the main skill's `calcs` block reads per game,
+-- lua/calcs-summary.lua and lua/poe2/calcs.lua.
 -- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
 -- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
 function gameCompat.gapGearSockets(_weaponSet) return nil end
@@ -3121,6 +3123,8 @@ local function getSkillBreakdown(skillIndex)
 		index = build.mainSocketGroup or 1
 	end
 	local group = list[index]
+	-- Without any group PoB still calculates its default attack.
+	if not group and #list == 0 and skillIndex == nil then group = { gemList = { } } end
 	if not group then
 		userError("No socket group at index " .. tostring(index))
 	end
@@ -3139,9 +3143,6 @@ local function getSkillBreakdown(skillIndex)
 				isActive = not gemInstance.grantedEffect.support
 			end
 			desc.isActive = isActive
-			if isActive and not activeGem then
-				activeGem = desc
-			end
 			table.insert(gems, desc)
 		end
 	end
@@ -3149,8 +3150,20 @@ local function getSkillBreakdown(skillIndex)
 	-- Pump the engine so mainOutput reflects current state
 	pumpAndRead()
 	local isMainGroup = (build.mainSocketGroup == index)
-	local stats = nil
+	-- The gem of the active skill the group's `mainActiveSkill` selects, with
+	-- that skill's name (one gem can grant several).
+	local selected = gameCompat.comparison.selectedSkill(group, isMainGroup)
+	if selected then
+		for i, gemInstance in ipairs(group.gemList or { }) do
+			if gemInstance == selected.gem then
+				activeGem = { skill = selected.effect.name }
+				for k, v in pairs(gems[i]) do activeGem[k] = v end
+			end
+		end
+	end
+	local stats, calcs, note = nil, nil, nil
 	if isMainGroup then
+		calcs = gameCompat.calcsSummary()
 		local out = build.calcsTab and build.calcsTab.mainOutput or { }
 		local statKeysLocal = {
 			"CombinedDPS", "TotalDPS", "TotalDot", "AverageDamage", "WithBleedDPS",
@@ -3163,6 +3176,8 @@ local function getSkillBreakdown(skillIndex)
 		for _, key in ipairs(statKeysLocal) do
 			stats[key] = copyValue(out[key])
 		end
+	else
+		note = "no stats or calcs: Path of Building calculates the main skill group only; make this one the main one with set_main_skill, or measure it with evaluate_changes `mainSkill`"
 	end
 
 	return {
@@ -3176,6 +3191,8 @@ local function getSkillBreakdown(skillIndex)
 		activeGem = activeGem,
 		gems = gems,
 		stats = stats,
+		calcs = calcs,
+		note = note,
 	}
 end
 
@@ -7449,13 +7466,16 @@ do
 	-- and the config input. Changes nothing. (Helpers are locals of the
 	-- handler: the main chunk is at Lua's limit of 200 locals.)
 	-- `comparison` (compare_builds, both sides): rolled mod lines, node stats,
-	-- socket group settings and PoE2's Affinity tags as well
-	-- (lua/compare-snapshot.lua). Samples never set it: their format is fixed.
+	-- socket group settings, PoE2's Affinity tags and the main skill's `calcs`
+	-- as well (lua/compare-snapshot.lua, lua/calcs-summary.lua). Samples never
+	-- set it: their format is fixed.
 	gameCompat.comparison = dofile(bridgeDir .. "/compare-snapshot.lua")({
 		gameCompat = gameCompat,
 		activeEffects = buildEdit.activeEffects,
 		stripColorCodes = stripColorCodes,
 	})
+	-- The main skill's `calcs` block (get_skill_breakdown and `comparison`).
+	gameCompat.calcsSummary = dofile(bridgeDir .. "/calcs-summary.lua")({ gameCompat = gameCompat }).summary
 	DISPATCH.compareSnapshot = {
 		handler = function(cmd)
 			local comparison = cmd.comparison and gameCompat.comparison or nil
@@ -7616,6 +7636,7 @@ do
 				items = items,
 				groups = groups,
 				config = ConfigTables.fullInput(),
+				calcs = comparison and gameCompat.calcsSummary() or nil,
 			}
 			-- `gapContext` (community_gap_report, the loaded build only): the
 			-- weapon set in use and every allocated passive-tree socket with

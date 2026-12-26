@@ -16,7 +16,7 @@
 //      support gem replaced (apply_changes) and a config option set, exported
 //      as a build code and undone. The comparison reports exactly those
 //      changes; B's stats are the numbers the live engine showed while B was
-//      applied, A's the live build's.
+//      applied, A's the live build's. `calcs` has the factors that changed.
 //   2. The live build's export, undo depth and crash journal are unchanged. No
 //      test here may start a temporary engine (the factory throws).
 //   3. `against`: two external builds give the same comparison.
@@ -54,7 +54,8 @@
 //      as often as it counts them, with their prefixes and {disabled}; two
 //      rolls of one unique differ with both values, equal ones are the same.
 //  11. compareSnapshot without `comparison`, and with `gapContext`, has none of
-//      the comparison's fields and keeps the unrolled lines.
+//      the comparison's fields (`calcs` among them) and keeps the unrolled
+//      lines.
 //  12. `includeItemText`: the texts give the same items in swap_item and
 //      evaluate_changes; `applySlot` is the slot evaluate_changes takes.
 //  13. Socket group settings (Full DPS, selected active skill) are changed groups;
@@ -62,12 +63,12 @@
 //  14. Node stats: one side only, nodes whose stats differ between trees, and
 //      masteries with a runegraft.
 //  15. The fixture against a build that shares nothing with it stays under
-//      30,000 characters.
+//      30,000 characters; `calcs` says that the main skills differ.
 import { mkdtempSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
-import { type BuildSnapshot, compareBuilds, COMPARE_STAT_KEYS, diffBuilds, ITEM_TEXT_BUDGET, KEY_STATS, normalizeSnapshot, type RawSnapshot, type SnapshotGroup, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
+import { type BuildSnapshot, compareBuilds, COMPARE_STAT_KEYS, diffBuilds, ITEM_TEXT_BUDGET, KEY_STATS, MAX_CALCS_CHARS, normalizeSnapshot, type RawSnapshot, type SnapshotGroup, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
 import { BuildSession } from '../src/build-session.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { evaluateChanges } from '../src/evaluate-changes.js';
@@ -121,6 +122,7 @@ interface Comparison {
   items: { same: string[]; changed: Array<Record<string, unknown>>; onlyA: unknown[]; onlyB: unknown[] };
   gems: { mainSkill: { a: unknown; b: unknown }; sameGroups: number; changed: Array<Record<string, unknown>>; onlyA: unknown[]; onlyB: unknown[] };
   config: { changed: Record<string, { a: unknown; b: unknown }> };
+  calcs: Record<string, never>;
 }
 
 async function expectError<T extends Error>(p: Promise<unknown>, cls: new (...a: never[]) => T, pattern: RegExp, label: string): Promise<T> {
@@ -207,11 +209,14 @@ function testComparisonFields(): void {
     tree: { points: 1, ascendancyPoints: 0, nodes: [{ id: 1, stats: empty }, { id: 2, stats: ['x'] }, { id: 3 }] },
     items: [{ slot: 'Helmet', mods: empty, runes: empty, affinityTags: empty }, { slot: 'Gloves', mods: ['m'], affinityTags: ['fire'], text: 'T' }],
     groups: [{ enabled: true, gems: empty, includeInFullDPS: true, mainActiveSkill: 'Vortex', set1: true, set2: false, set3: true }],
+    calcs: { skill: { id: 'Vortex', name: 'Vortex' }, enemy: { curses: empty }, buffs: { names: empty }, debuffs: { names: ['Chill'] } },
   } as unknown as RawSnapshot;
   const norm = normalizeSnapshot(raw);
   same(norm.tree.nodes, [{ id: 1, stats: [] }, { id: 2, stats: ['x'] }, { id: 3 }], 'normalized nodes');
   same(norm.items, [{ slot: 'Helmet', mods: [], runes: [], affinityTags: [] }, { slot: 'Gloves', mods: ['m'], affinityTags: ['fire'], text: 'T' }], 'normalized items');
   same(norm.groups, [{ enabled: true, gems: [], includeInFullDPS: true, mainActiveSkill: 'Vortex', set1: true, set2: false, set3: true }], 'normalized groups');
+  same(norm.calcs, { skill: { id: 'Vortex', name: 'Vortex' }, enemy: { curses: [] }, buffs: { names: [] }, debuffs: { names: ['Chill'] } }, 'normalized calcs');
+  assert(!('calcs' in normalizeSnapshot({ ...raw, calcs: undefined })) && !('calcs' in diffBuilds(side({}), side({}))), 'calcs without a block');
 
   const small = (id: number, name: string, stats: string[]): SnapshotNode => ({ id, name, type: 'Normal', stats });
   const tree = diff(
@@ -416,6 +421,12 @@ async function main(): Promise<void> {
     assert(numeric > 5 && (cmp.stats.CombinedDPS.delta ?? 0) !== 0 && (cmp.stats.Life.delta ?? 0) > 0, `stat deltas: ${JSON.stringify(cmp.stats)}`);
     log(`  CombinedDPS ${String(cmp.stats.CombinedDPS.a)} -> ${String(cmp.stats.CombinedDPS.b)} (${cmp.stats.CombinedDPS.pct}%), Life ${String(cmp.stats.Life.a)} -> ${String(cmp.stats.Life.b)}`);
 
+    const why = cmp.calcs as unknown as { a: { skill: { name: string } }; b: { skill: { name: string } }; note?: string; damage: { dot: { dps: { a: number; b: number }; types: { Cold: Record<string, { a: number; b: number }> } } } };
+    const cold = why.damage.dot.types.Cold;
+    assert(why.a.skill.name === 'Vortex' && why.b.skill.name === 'Vortex' && why.note === undefined && cold.result.b !== cold.result.a && (cold.moreMult || cold.incPct || cold.dotMulti) && !('base' in cold) &&
+      Math.abs(why.damage.dot.dps.b / Number(cmp.stats.TotalDot?.b ?? why.damage.dot.dps.b) - 1) < 0.001 && JSON.stringify(why).length <= MAX_CALCS_CHARS, `calcs: ${JSON.stringify(why)}`);
+    log(`  calcs: ${JSON.stringify(why).length} characters, cold damage over time ${JSON.stringify(cold)}`);
+
     assert(JSON.stringify(cmp.tree.onlyA) === '{}', `tree onlyA: ${JSON.stringify(cmp.tree.onlyA)}`);
     assert(cmp.tree.points.b - cmp.tree.points.a === target.nodes.length, `points ${JSON.stringify(cmp.tree.points)} for ${target.nodes.length} nodes`);
     assert(cmp.tree.onlyB.notables?.some((n) => n.id === target.id && n.name === target.name), `the notable is not listed: ${JSON.stringify(cmp.tree.onlyB)}`);
@@ -556,6 +567,7 @@ async function main(): Promise<void> {
     const all: Record<string, string> = { ...variants(fixtureXml, itemSetsXml, masteriesXml), liveBuild: liveExport,
       runegraft: masteriesXml.replaceAll('<Overrides>', '<Overrides><Override nodeId="12382" dn="Runegraft of Bellows"/>') };
     const refusedByBoth: string[] = [];
+    const withCalcs: string[] = [];
     const gemsOf: Record<string, string> = {};
     for (const [name, xml] of Object.entries(all)) {
       const [real, read] = await Promise.allSettled([
@@ -569,6 +581,7 @@ async function main(): Promise<void> {
       } else {
         const diff = differences(real.value, read.value);
         assert(diff.length === 0, `${name}: a real load | compareBuild\n  ${diff.join('\n  ')}`);
+        if ((read.value as { calcs?: { skill?: unknown } }).calcs?.skill) withCalcs.push(name);
         gemsOf[name] = (read.value as { groups: Array<{ gems: Array<{ name: string }> }> }).groups.map((g) => g.gems.map((gem) => gem.name).join()).join(' | ');
       }
       assert((await fingerprint()) === fingerprintBefore, `${name}: the loaded build changed`);
@@ -586,6 +599,7 @@ async function main(): Promise<void> {
       `the second skill set is not the one read: ${gemsOf.secondSkillSet}`);
     // PoB fails on a jewel in the tree whose item is missing.
     assert(refusedByBoth.join() === 'noItems', `refused: ${refusedByBoth.join(', ')}`);
+    assert(withCalcs.length >= 20, `calcs read for ${withCalcs.join()} only`);
     log(`PASS: ${Object.keys(all).length} builds`);
 
     log('Test 6d: memory after 20 comparisons');
@@ -686,7 +700,7 @@ async function main(): Promise<void> {
       '{variant:1}{range:1}+(5-7) to Intelligence', '{variant:2}+99 to Intelligence', '{disabled}+11 to Dexterity', '{crafted}{range:0.5}+(10-20) to Dexterity', '{fractured}+12 to Strength'].join('\n');
     const WANT_MODS = ['{implicit}+25% to Fire Resistance', '+40 to maximum Life', '+24 to Strength', '+7 to Intelligence', '+7 to Intelligence', '{disabled}+11 to Dexterity',
       '{crafted}+15 to Dexterity', '{fractured}+12 to Strength'];
-    const NEW_KEYS = ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'activeSkillCount', 'set1', 'set2', 'set3'];
+    const NEW_KEYS = ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'activeSkillCount', 'set1', 'set2', 'set3', 'calcs'];
     const [compared, plain, gap] = await run(async (s) => {
       await s.swapItemWithDiff('Ring 1', special);
       const snaps = [await s.compareSnapshot<RawSnapshot>(['Life'], { comparison: true }), await s.compareSnapshot<RawSnapshot>(['Life']), await s.compareSnapshot<RawSnapshot>(['Life'], { gapContext: true })];
@@ -805,6 +819,9 @@ async function main(): Promise<void> {
     log(`  ${size} characters: ${Object.entries(different).map(([k, v]) => `${k} ${JSON.stringify(v).length}`).join(', ')}; points ${JSON.stringify(different.tree.points)}`);
     assert(different.tree.points.b >= 90 && different.items.changed.length >= 13 && different.gems.onlyB.length >= 5, 'the build is not much different');
     assert(size < 30_000, `a default comparison has ${size} characters`);
+    const farCalcs = different.calcs as unknown as { note?: string; a: { skill: { name: string }; level: object; damage: object }; b: { skill: { name: string }; level: object; damage: object } };
+    assert(/main skills differ/.test(farCalcs.note ?? '') && farCalcs.a.skill.name === 'Vortex' && farCalcs.b.skill.name === 'Cyclone' && farCalcs.a.level && farCalcs.b.level && farCalcs.a.damage && farCalcs.b.damage &&
+      JSON.stringify(farCalcs).length <= MAX_CALCS_CHARS, `calcs of other main skills: ${JSON.stringify(farCalcs)}`);
     assert((await liveState()) === stateNow, 'the comparisons changed the live build, undo depth or journal');
     log('PASS');
 

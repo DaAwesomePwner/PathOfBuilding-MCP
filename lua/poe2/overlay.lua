@@ -40,6 +40,9 @@
 --     stat sets, spirit), stat sets, the active skill rule, gem assignments
 --     and skill warnings (gemRow, gemDataRow, hasStatSets, isActiveEffect,
 --     updateSocketGroups, refreshGemAssignments, skillWarnings).
+--   lua/poe2/calcs.lua: the `calcs` block of get_skill_breakdown and
+--     compare_builds (gameCompat.calcs: levels, hits, damage over time, the
+--     enemy, stat set and weapon set, Affinities).
 --   lua/poe2/trade.lua: weighted trade searches (tradeCompat: slots and
 --     categories, options, the query shape, special uniques).
 --   lua/poe2/itemdata.lua: search_items / get_item_text / list_item_mods /
@@ -54,6 +57,7 @@ return function(ctx)
 	dofile(ctx.dir .. "/tree.lua")(ctx)
 	dofile(ctx.dir .. "/items.lua")(ctx)
 	dofile(ctx.dir .. "/skills.lua")(ctx)
+	dofile(ctx.dir .. "/calcs.lua")(ctx)
 	dofile(ctx.dir .. "/trade.lua")(ctx)
 	dofile(ctx.dir .. "/itemdata.lua")(ctx)
 
