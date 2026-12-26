@@ -741,9 +741,10 @@ async function cacheTests(luajit: string, root: string): Promise<void> {
   console.log('PASS: processes writing at once');
 }
 
-// Answers like lua/bridge.lua and reports the cache folder it was given.
+// Answers like lua/bridge.lua and reports the cache folder it was given, in one
+// write: stderr is unbuffered, and childFolder reads as soon as anything arrives.
 const STUB_BRIDGE = `
-io.stderr:write("cache=", tostring(os.getenv("${CACHE_ENV}")), "\\n")
+io.stderr:write("cache=" .. tostring(os.getenv("${CACHE_ENV}")) .. "\\n")
 print('{"ok":true,"ready":true}')
 io.stdout:flush()
 io.read("*l")
