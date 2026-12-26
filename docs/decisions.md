@@ -86,6 +86,7 @@ decisions, one line each, current state only.
 - Any passive is looked up with `get_passive_tree` `nodes`; there is no separate lookup tool. Why: the user chose it over a `lookup_node` tool, which keeps the tool definitions within their limit. (2026-12-26, pob-mcp-compare-waves1-5, 2169a26e)
 - `lookup_gem` also describes skills only an item or a passive grants, marked `grantedSkill`; commands that change or try gems never resolve them, and several of one name are refused with their effect ids. Why: a granted skill cannot be socketed, and picking one of several would be a guess. (2026-12-26, pob-mcp-compare-waves1-5, 2169a26e)
 - What only a comparison needs (rolled mods, node stats, group settings, Affinity tags) is read with `compareSnapshot` `comparison`, which saved samples never set. Why: a changed snapshot would make every saved community sample stale. (2026-12-26, pob-mcp-compare-waves1-5, d15f8313)
+- `calcs` (`get_skill_breakdown`, `compare_builds`) takes its numbers from PoB's finished main calculation (`calcsTab.mainEnv`) only, never from `calcsEnv` or breakdown text. Factors are shown only when they multiply to PoB's own result within 0.5%; otherwise the entry has a `note`. Damage channels are never merged into one total factor. Why: the Calcs tab can have another skill, stat set or buff mode selected, PoB keeps results but not factors, and a plausible wrong factor is worse than none. (2026-12-26, pob-mcp-compare-waves1-5, lua/calcs-summary.lua)
 
 ## Community samples
 
