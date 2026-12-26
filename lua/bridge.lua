@@ -6633,6 +6633,8 @@ local DISPATCH = {
 			if root ~= gameCompat.ROOT or not xmlText:find("</" .. gameCompat.ROOT .. ">", 1, true) then
 				userError("Invalid Path of Building XML")
 			end
+			-- compareBuild: the XML is read next to the loaded build, which stays.
+			if cmd.compare then return cmd.compare(xmlText) end
 			-- Remembered config tables belong to the build being replaced (a
 			-- load PoB rejects puts that build back from XML, as new tables).
 			-- XML refused above never reaches PoB: the build, its tables and
@@ -7298,6 +7300,30 @@ local DISPATCH = {
 					lastBlocked = guardStats.lastBlocked or dkjson.null,
 					zlib = zlibInfo.available,
 				}
+			elseif op == "sharedState" then
+				-- What PoB keeps outside the open build, and the memory in use.
+				collectgarbage()
+				collectgarbage()
+				local main, cached, trees = mainObject.main, { }, { }
+				for mode, entries in pairs(GlobalCache.cachedData) do
+					local keys = { }
+					for key in pairs(entries) do keys[#keys + 1] = tostring(key) end
+					cached[mode] = keys
+				end
+				for version in pairs(main.tree) do trees[#trees + 1] = version end
+				table.sort(trees)
+				return {
+					heapMB = collectgarbage("count") / 1024,
+					trees = trees,
+					cached = cached,
+					jewelRadius = tostring(data.jewelRadius) .. " " .. tostring(data.maxJewelRadius),
+					calcs = tostring(build and build.calcsTab and build.calcsTab.calcs.buildOutput),
+					output = tostring(build and build.calcsTab and build.calcsTab.mainOutput),
+					gemCounts = tostring(rawget(_G, "GlobalGemAssignments")),
+					mode = tostring(main.mode) .. " " .. tostring(main.newMode),
+					popups = #main.popups,
+					buildFlag = build and build.buildFlag == true,
+				}
 			end
 			userError("Unknown engineSelfTest op: " .. tostring(op))
 		end,
@@ -7565,6 +7591,58 @@ do
 				result.gearSockets = gameCompat.gapGearSockets(activeSet)
 			end
 			return result
+		end,
+	}
+
+	-- compare_builds' other build: the same snapshot of the build in `xml`,
+	-- which PoB's CompareEntry loads next to the loaded one
+	-- (lua/compare-entry.lua). It goes through loadXML's checks and XML fixes
+	-- (root element, new_build requests, campaign rewards), and `label`
+	-- ("source" / "against") names it in a refusal.
+	local entries = dofile(bridgeDir .. "/compare-entry.lua")({
+		GAME = GAME,
+		mainObject = mainObject,
+		gameCompat = gameCompat,
+		construct = construct,
+		userError = userError,
+		currentPopups = currentPopups,
+		detectPoBFailure = detectPoBFailure,
+		fingerprint = function() return tradeCompat.fingerprint() end,
+		fingerprintDiff = tradeCompat.fingerprintDiff,
+		-- The text of a user error, nil for any other error.
+		userErrorText = function(err)
+			local msg = tostring(err)
+			return msg:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX and msg:sub(#USER_ERROR_PREFIX + 1) or nil
+		end,
+		-- Runs `fn` with `entry` as the global `build`.
+		withBuild = function(entry, fn)
+			local live = build
+			build = entry
+			local ok, res = pcall(fn)
+			build = live
+			if not ok then error(res, 0) end
+			return res
+		end,
+		-- Test faults: compareExits / compareHangs / compareFails while the
+		-- other build is loaded, compareRestoreInexact (the check that the
+		-- loaded build is unchanged finds a difference).
+		testFault = function(name) return TEST_FAULTS[name] == true end,
+		testFaultStall = testFaultStall,
+	})
+	DISPATCH.compareBuild = {
+		handler = function(cmd)
+			local label = tostring(cmd.label)
+			local body
+			local ok, err = pcall(DISPATCH.loadXML.handler, { xml = cmd.xml, compare = function(xmlText)
+				body = entries.read(xmlText, label .. " build", function()
+					return DISPATCH.compareSnapshot.handler({ stats = cmd.stats })
+				end)
+				return { info = { } } -- what loadXML's wrappers add to
+			end })
+			if ok then return body end
+			local refusal = entries.userErrorText(err)
+			if refusal then userError("Path of Building could not load the " .. label .. " build: " .. refusal:match("^([^\n]*)"):gsub("%s+$", "")) end
+			error(err, 0)
 		end,
 	}
 end
@@ -9556,7 +9634,7 @@ do
 		local request = basics.newBuildRequest(cmd.xml)
 		if not request then return plainLoad(cmd) end
 		local blank = basics.blankBuild(request)
-		local body = plainLoad({ xml = blank.xml, name = cmd.name })
+		local body = plainLoad({ xml = blank.xml, name = cmd.name, compare = cmd.compare })
 		body.info.newBuild = blank.build
 		return body
 	end

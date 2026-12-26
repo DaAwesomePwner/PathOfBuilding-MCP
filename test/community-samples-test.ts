@@ -19,10 +19,14 @@
 //      during the refresh are in `builds` (current snapshot) or `dropped`.
 //   5. A temporary engine that crashes or times out fails add_sample_builds
 //      with nothing saved; the live engine keeps working with no strike.
-//      With the live crash breaker open the call is refused naming the tool.
+//      So does one that fails to start. With the live crash breaker open the
+//      call is refused naming the tool; after a PoB update on disk (stale
+//      engine) no temporary engine starts either.
 //   5b. Two concurrent adds to one sample lose no build; two racing past the
 //      50-build cap: one is added, the other is refused ("Nothing was added");
 //      a sample file that would pass 8 MB is refused before any engine start.
+//      Two temporary engines are never alive at once, and engine tools run
+//      while one is up.
 //   6. remove_sample_builds: unknown id refused with nothing changed, ids
 //      removed, deleteSample removes the file.
 //   7. Over MCP: the three tools are reachable and reply compact JSON.
@@ -52,11 +56,11 @@ import {
   prepareAddSampleBuilds,
   registerCommunitySamples,
   removeSampleBuilds,
+  TemporaryEngineError,
 } from '../src/community-samples.js';
 import type { ToolRegistrar } from '../src/tool-registry.js';
 import type { Game } from '../src/game.js';
-import { TemporaryEngineError } from '../src/compare-builds.js';
-import { EngineManager } from '../src/engine-manager.js';
+import { EngineManager, EngineNotReadyError } from '../src/engine-manager.js';
 import { LuaBridge } from '../src/lua-bridge.js';
 import { buildIdFor, SAMPLE_SNAPSHOT_FORMAT, SampleStore, sampleSnapshotFormat } from '../src/sample-store.js';
 import { UserError } from '../src/validation.js';
@@ -118,12 +122,21 @@ async function main(): Promise<void> {
   const itemSetsXml = readFileSync(path.join(path.dirname(fixturePath), 'OccVortexItemSets.xml'), 'utf8').trim();
 
   const temp: TrackedBridge[] = [];
+  // Created inside the temporary-engine mutex, so created and not yet disposed = alive.
+  const count = { alive: 0, max: 0 };
   // Runs once, right after the next temporary engine started (a write by "another call" mid-refresh).
   let onTemporaryStart: (() => Promise<void>) | null = null;
   const engine = new EngineManager({
     temporaryBridgeFactory: (p, o) => {
       const bridge = new TrackedBridge(p, o.timeoutMs, { testFaults: o.testFaults });
       temp.push(bridge);
+      count.alive++;
+      count.max = Math.max(count.max, count.alive);
+      const dispose = bridge.dispose.bind(bridge);
+      bridge.dispose = async () => {
+        await dispose();
+        count.alive--;
+      };
       const start = bridge.start.bind(bridge);
       bridge.start = async () => {
         await start();
@@ -592,6 +605,9 @@ async function main(): Promise<void> {
       /Lua bridge timeout after 8000ms on cmd "compareSnapshot" \(its process was killed\)/, 'timeout'), 'timeout');
     assert(Date.now() - t0 < 30_000, 'timeout took too long');
     await allTempDead('after timeout');
+    temporaryOnly(await expectError(add({ sample: SAMPLE, builds: [{ source: itemSetsXml }] }, { testFaults: 'failOnStart' }), TemporaryEngineError,
+      /could not start/, 'startup failure'), 'startup failure');
+    await allTempDead('after startup failure');
     assert(readFileSync(sampleFile, 'utf8') === fileBefore, 'a failed add changed the sample file');
     assert(!existsSync(path.join(store.dir, 'crash-sample.json')), 'a failed add created a sample');
     assert((await strikes()) === strikesBefore, `live strikes changed: ${await strikes()}`);
@@ -607,7 +623,16 @@ async function main(): Promise<void> {
         b.getCrashCount = real;
       }
     });
-    assert(temp.length === createdBefore, 'the breaker refusal started a temporary engine');
+    const fpHolder = engine as unknown as { startFingerprint: { version: string | null } | null };
+    const realFp = fpHolder.startFingerprint;
+    assert(realFp, 'engine start fingerprint');
+    fpHolder.startFingerprint = { ...realFp, version: '0.0.1-before-update' };
+    try {
+      await expectError(engine.withTemporaryEngine(async () => 1), EngineNotReadyError, /reload_engine/, 'stale install');
+    } finally {
+      fpHolder.startFingerprint = realFp;
+    }
+    assert(temp.length === createdBefore, 'a refused call started a temporary engine');
     log('PASS');
 
     log('Test 5b: concurrent adds, a race past the build cap, the file size estimate');
@@ -618,7 +643,18 @@ async function main(): Promise<void> {
         file: { version: 2 as const, game: 'poe1' as const, name, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', builds },
         result: null,
       }), { create: true });
-    const racing = await Promise.all([add({ sample: 'Race', builds: [{ source: fixtureXml }] }), add({ sample: 'Race', builds: [{ source: codeB }] })]);
+    const done: string[] = [];
+    const reads = Promise.all([
+      run((s) => s.getStats()).then(() => done.push('get_stats')),
+      run((s) => s.probe({ stats: ['Life'], variants: [{ config: { usePowerCharges: true } }] })).then(() => done.push('probe')),
+    ]);
+    const adds = Promise.all([add({ sample: 'Race', builds: [{ source: fixtureXml }] }), add({ sample: 'Race', builds: [{ source: codeB }] })]);
+    const racing = await adds.then((r) => {
+      done.push('adds');
+      return r;
+    });
+    await reads;
+    assert(done.at(-1) === 'adds', `engine tools waited for the temporary engines: ${done.join(', ')}`);
     assert(racing.every((r) => r.added.length === 1 && r.failed.length === 0) && racing.map((r) => r.count).sort().join() === '1,2', `racing adds: ${JSON.stringify(racing)}`);
     const raceIds = ((await list({ sample: 'Race' })) as { builds: BuildRow[] }).builds.map((b) => b.id).sort();
     assert(raceIds.join() === [rowA.id, rowB.id].sort().join(), `racing adds lost a build: ${raceIds}`);
@@ -637,6 +673,7 @@ async function main(): Promise<void> {
     await expectError(add({ sample: 'Big', builds: [{ source: codeB }] }), UserError, /would grow past its 8 MB file limit.*Nothing was added/, 'file size estimate');
     assert(temp.length === beforeBig, 'the size estimate refusal started a temporary engine');
     for (const name of ['Race', 'Cap Race', 'Big']) await removeSampleBuilds(store, { sample: name, deleteSample: true });
+    assert(count.max === 1 && count.alive === 0, `${count.max} temporary engines were alive at once (${count.alive} now)`);
     assert((await liveState()) === stateBefore, 'concurrent adds changed the live build');
     log('PASS');
 

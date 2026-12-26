@@ -1,19 +1,19 @@
 /**
  * compare_builds: the loaded build (or the `against` build) against another
- * build, read from Path of Building's own engine for both sides. The other
- * build is loaded into a short-lived second LuaJIT engine
- * (EngineManager.withTemporaryEngine), so the loaded build, its undo stack
- * and its crash journal are never touched; side A of the loaded build is one
- * read-only bridge read under the session lock.
+ * build, both calculated by the loaded build's engine. PoB loads the other
+ * build next to the loaded one, as its Compare tab does (the bridge's
+ * `compareBuild`, lua/compare-entry.lua), reads it and drops it: the loaded
+ * build, its undo stack and its crash journal stay as they are. Each side is
+ * one read under the session lock.
  */
 import type { WeaponSet } from './poe2-tree.js';
 import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import { resolveBuildSource } from './build-source.js';
-import type { EngineManager, TemporaryEngineOptions } from './engine-manager.js';
+import type { EngineManager } from './engine-manager.js';
 import { Game, GAME_INFO, gameOfBuildXML } from './game.js';
 import { roundStat } from './evaluate-changes.js';
-import type { BuildInfo, LuaBridge } from './lua-bridge.js';
+import type { BuildInfo } from './lua-bridge.js';
 import type { ToolRegistrar } from './tool-registry.js';
 import { UserError, validateBuildSource } from './validation.js';
 
@@ -554,14 +554,6 @@ export function diffBuilds(a: BuildSnapshot, b: BuildSnapshot, game: Game = 'poe
 // The tool
 // ---------------------------------------------------------------------------
 
-/** The temporary engine failed (crash, timeout, startup): the call fails, the live engine is unaffected. */
-export class TemporaryEngineError extends UserError {
-  constructor(message: string) {
-    super(message);
-    this.name = 'TemporaryEngineError';
-  }
-}
-
 export interface CompareBuildsArgs {
   source: string;
   against?: string;
@@ -586,129 +578,6 @@ export function normalizeSnapshot(raw: RawSnapshot): BuildSnapshot {
     groups: arr(raw.groups).map((g) => ({ ...g, gems: arr(g.gems) })),
     config: obj(raw.config),
   };
-}
-
-function firstLine(message: string): string {
-  const line = message.split('\n')[0].trim();
-  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
-}
-
-/**
- * A temporary engine's error line without the live engine's crash wording
- * (strike counts, "the next tool call restarts the engine"): the temporary
- * engine's strikes are its own and it is never restarted.
- */
-function temporaryDetail(message: string): string {
-  const line = firstLine(message);
-  if (/^The Path of Building engine stopped during this call/.test(line)) return 'its process exited';
-  return line
-    .replace(/\(the engine was stopped; strike \d+ of \d+\)/g, '(its process was killed)')
-    .replace(/\s*\(strike \d+ of \d+\)/g, '')
-    .replace(/[;,]?\s*strike \d+ of \d+/g, '')
-    .replace(/\.?\s*Stderr:\s*$/, '');
-}
-
-const UNAFFECTED =
-  'It was discarded and is not restarted; this is not a crash of the main engine and does not count towards its crash limit; the loaded build and the main engine are unaffected.';
-
-/**
- * What went wrong in the temporary engine, as an error of this call. A
- * UserError (not a TemporaryEngineError) means Path of Building refused that
- * one build and the temporary engine is still fine.
- */
-function temporaryFailure(e: unknown, bridge: LuaBridge, step: string, label: string, purpose: string): Error {
-  const message = e instanceof Error ? e.message : String(e);
-  if (!bridge.isRunning()) {
-    return new TemporaryEngineError(
-      `The temporary Path of Building engine started for ${purpose} stopped while ${step} the ${label} build (${temporaryDetail(message)}). ` +
-        `${UNAFFECTED} Retry the call, or check that the build opens in Path of Building.`,
-    );
-  }
-  if (step === 'loading') {
-    const reason = firstLine(message).replace(/\s*\((the engine now has no build loaded|the previously loaded build is still active)[^)]*\)\s*$/, '');
-    return new UserError(`Path of Building could not load the ${label} build: ${reason}`);
-  }
-  if (e instanceof UserError) return new UserError(`The ${label} build: ${message}`);
-  return new TemporaryEngineError(
-    `Reading the ${label} build in the temporary Path of Building engine started for ${purpose} failed: ${temporaryDetail(message)}. ` +
-      'The loaded build and the main engine are unaffected.',
-  );
-}
-
-export interface TemporaryReadOptions {
-  /** Who the engine is for, in error text ("started for <purpose>"). Default: "this comparison". */
-  purpose?: string;
-  /** Name prefix of each loaded build (the bridge's `loadXML` `name`). Default: "compare_builds". */
-  loadName?: string;
-  /** Read each item's PoB "Copy item" text (`compareSnapshot` `itemText`). */
-  itemText?: boolean;
-  /**
-   * Keep going when Path of Building refuses one build (load or read user
-   * error, the engine still alive): its entry holds the error. Otherwise the
-   * first refusal is thrown.
-   */
-  collectRefusals?: boolean;
-}
-
-export type TemporaryRead = { snapshot: BuildSnapshot } | { error: UserError };
-
-/**
- * Load each build into one temporary engine in turn and read it. A crash,
- * timeout or failed start is a TemporaryEngineError (never the live engine's
- * crash wording); a build PoB refuses is a UserError (thrown, or kept per
- * build with `collectRefusals`).
- */
-export async function readInTemporaryEngine(
-  engine: EngineManager,
-  builds: Array<{ label: string; xml: string }>,
-  stats: string[],
-  options: TemporaryEngineOptions,
-  read: TemporaryReadOptions = {},
-): Promise<TemporaryRead[]> {
-  const purpose = read.purpose ?? 'this comparison';
-  const loadName = read.loadName ?? 'compare_builds';
-  try {
-    return await engine.withTemporaryEngine(async (bridge) => {
-      const out: TemporaryRead[] = [];
-      const refused = (e: Error): void => {
-        if (read.collectRefusals && e instanceof UserError && !(e instanceof TemporaryEngineError)) out.push({ error: e });
-        else throw e;
-      };
-      for (const { label, xml } of builds) {
-        try {
-          await bridge.send({ cmd: 'loadXML', xml, name: `${loadName} ${label}` });
-        } catch (e) {
-          refused(temporaryFailure(e, bridge, 'loading', label, purpose));
-          continue;
-        }
-        try {
-          const cmd = read.itemText ? { cmd: 'compareSnapshot', stats, itemText: true } : { cmd: 'compareSnapshot', stats };
-          out.push({ snapshot: normalizeSnapshot(await bridge.send<RawSnapshot>(cmd)) });
-        } catch (e) {
-          refused(temporaryFailure(e, bridge, 'reading', label, purpose));
-        }
-      }
-      return out;
-    }, options);
-  } catch (e) {
-    if (e instanceof UserError) throw e;
-    throw new TemporaryEngineError(
-      `The temporary Path of Building engine for ${purpose} could not start (${temporaryDetail((e as Error).message)}). ${UNAFFECTED}`,
-    );
-  }
-}
-
-/** compare_builds' read: every build or the first error. */
-async function readSnapshots(
-  engine: EngineManager,
-  builds: Array<{ label: string; xml: string }>,
-  stats: string[],
-  options: TemporaryEngineOptions,
-): Promise<BuildSnapshot[]> {
-  return (await readInTemporaryEngine(engine, builds, stats, options)).map((r) => {
-    if ('error' in r) throw r.error;
-    return r.snapshot;
-  });
 }
 
 /** validateBuildSource, its UserError prefixed with the argument name. */
@@ -746,15 +615,11 @@ function checkSameGame(xml: string, arg: string, game: Game): void {
   }
 }
 
-/**
- * Compare side A (the loaded build, or `against`) with side B (`source`).
- * `options` reach the temporary engine (tests: timeout, fault seam).
- */
+/** Compare side A (the loaded build, or `against`) with side B (`source`). */
 export async function compareBuilds(
   engine: EngineManager,
   session: BuildSession,
   args: CompareBuildsArgs,
-  options: TemporaryEngineOptions = {},
 ): Promise<Record<string, unknown>> {
   const sourceB = checkedSource(args.source, 'source');
   const sourceA = args.against !== undefined ? checkedSource(args.against, 'against') : undefined;
@@ -769,14 +634,11 @@ export async function compareBuilds(
   checkSameGame(xmlB, 'source', engine.game);
   if (xmlA !== null) checkSameGame(xmlA, 'against', engine.game);
   const stats = compareStatKeys(engine.game);
-  let a: BuildSnapshot;
-  let b: BuildSnapshot;
-  if (xmlA === null) {
-    a = normalizeSnapshot(await session.compareSnapshot<RawSnapshot>(stats));
-    [b] = await readSnapshots(engine, [{ label: 'source', xml: xmlB }], stats, options);
-  } else {
-    [a, b] = await readSnapshots(engine, [{ label: 'against', xml: xmlA }, { label: 'source', xml: xmlB }], stats, options);
-  }
+  // A build PoB cannot load is a UserError naming the argument (the bridge words it).
+  const readOther = async (xml: string, label: string): Promise<BuildSnapshot> =>
+    normalizeSnapshot(await session.readCompareBuild<RawSnapshot>({ cmd: 'compareBuild', xml, label, stats }));
+  const a = xmlA === null ? normalizeSnapshot(await session.compareSnapshot<RawSnapshot>(stats)) : await readOther(xmlA, 'against');
+  const b = await readOther(xmlB, 'source');
   return {
     a: xmlA === null ? 'loaded build' : 'against',
     b: 'source',
@@ -796,7 +658,7 @@ export function registerCompareBuilds(tools: ToolRegistrar): void {
       description:
         'Compare the loaded build (side a) with another build (`source`, side b), or `against` (a) with `source` (b): stats, passive tree, items, gems and config. The build is not changed. ' +
         'delta = b - a, pct = delta in % of a. Each side is calculated with its own main skill and config (`meta`, `config`): mention differences there before comparing DPS. ' +
-        'Both builds must be of the same game. `more` counts entries cut from long lists. Takes a few seconds.',
+        'Both builds must be of the same game. `more` counts entries cut from long lists.',
       inputSchema: {
         source: sourceSchema,
         against: sourceSchema.optional().describe('Side a, instead of the loaded build.'),
