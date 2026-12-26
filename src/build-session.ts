@@ -4459,7 +4459,7 @@ export interface LookedUpNode {
 
 export interface NodeLookup {
   request: string | number;
-  /** Every match by id; at most 20, allocated ones first (`more`: matches left out). */
+  /** The matches, sorted by id. At most 20: when more match, others are left out before allocated ones (`more`: how many). */
   nodes: LookedUpNode[];
   more?: number;
   /** Why nothing matched. */
@@ -4566,7 +4566,7 @@ export interface GemLookup extends Omit<GemDataInfo, 'tags'> {
   /** Something triggers it; `uniqueTriggered`: PoB marks it as a unique item's own triggered skill. */
   triggered?: true;
   uniqueTriggered?: true;
-  /** The level `stats` are given for, when there is no naturalMaxLevel. */
+  /** The level `stats` and `spiritReservation` are given for, when there is no naturalMaxLevel. */
   statsLevel?: number;
   /** Effect ids of other granted skills of the same name. */
   sameName?: string[];
