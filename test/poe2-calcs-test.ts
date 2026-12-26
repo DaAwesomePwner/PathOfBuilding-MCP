@@ -140,7 +140,7 @@ async function main(): Promise<void> {
     assert((await checkHits(calcs, 'Lightning Arrow')).includes('Lightning'), `types: ${JSON.stringify(calcs.damage)}`);
     assert(calcs.damage!.dot === undefined && calcs.damage!.hit!.hitChance !== undefined && calcs.affinities === undefined && calcs.note === undefined, `channels: ${JSON.stringify(calcs)}`);
     const spark = await make([{ name: 'Spark' }]);
-    await session.setConfigWithUndo({ customMods: 'Gain 25% of Lightning Damage as Extra Chaos Damage\n40% increased Chaos Damage\nDamage Penetrates 10% Lightning Resistance\nYour Damage with Hits is Lucky' });
+    await session.setConfigWithUndo({ customMods: 'Gain 25% of Lightning Damage as Extra Chaos Damage\n40% increased Chaos Damage\nDamage Penetrates 10% Lightning Resistance\nLightning Damage with Hits is Lucky' });
     const gained = (await read()).calcs;
     same(await checkHits(gained, 'Spark'), ['Chaos', 'Lightning'], 'Spark types');
     const own = await output('ChaosHitAverage', 'LightningHitAverage', 'AverageDamage', 'TotalDPS', 'CritChance', 'Speed');
