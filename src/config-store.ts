@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Game, GAMES, isGame } from './game.js';
 import { homeDir } from './path-utils.js';
@@ -156,6 +156,8 @@ export function saveLastGame(game: Game, env: NodeJS.ProcessEnv = process.env): 
   if (insidePoBInstall(path.dirname(file))) throw new Error('the folder lies in a Path of Building folder, where nothing is written');
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ lastGame: game })}\n`, 'utf8');
+  // A leftover, or a link that could lead into such a folder, goes first; 'wx' never writes through one.
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, `${JSON.stringify({ lastGame: game })}\n`, { encoding: 'utf8', flag: 'wx' });
   renameSync(tmp, file);
 }
