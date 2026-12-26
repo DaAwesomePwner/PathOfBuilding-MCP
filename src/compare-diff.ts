@@ -28,7 +28,7 @@ export interface SnapshotNode {
   questReward?: boolean;
   /** PoE2: a passive an item grants (Path of Building allocates it from the item). */
   granted?: boolean;
-  /** The node's stat lines as allocated; absent on masteries and nodes without any. (Comparisons only: `comparison`.) */
+  /** The node's stat lines as allocated; absent on nodes without any and on masteries, except one with a runegraft, which has these instead of its `effect`. (Comparisons only: `comparison`.) */
   stats?: string[];
 }
 
@@ -80,6 +80,8 @@ export interface SnapshotGroup {
   /** Comparisons only: counted in Full DPS, and the active skill selected in the group (absent: it has none enabled). */
   includeInFullDPS?: boolean;
   mainActiveSkill?: string;
+  /** Comparisons only: how many active skills the group has to select from (one gem can grant several). */
+  activeSkillCount?: number;
   /** PoE2, comparisons only: enabled for weapon set 1 / 2 / 3 (`set3`: only on a build that has the third set). */
   set1?: boolean;
   set2?: boolean;
@@ -319,17 +321,24 @@ function nodeChanges(a: BuildSnapshot, byIdB: Map<number, SnapshotNode>): Record
   };
 }
 
+/** A mastery whose chosen effect a runegraft replaces: it has the runegraft's stats. */
+const runegrafted = (n: SnapshotNode): boolean => n.type === 'Mastery' && n.stats !== undefined;
+
+/** The lines a node counts for: its stats, or an ordinary mastery's effect. */
+const countedLines = (n: SnapshotNode): string[] => n.stats ?? (n.type === 'Mastery' && n.effect !== undefined ? [n.effect] : []);
+
 /**
  * Nodes allocated on both sides with other stats (tree version, tattoo,
- * timeless jewel, attribute or other choice): both sides' lines, small nodes
+ * runegraft (a mastery without one has its effect here), timeless jewel, attribute or other choice): both sides' lines, small nodes
  * with the same change as one row. `nameB`: side b calls the node something else.
  */
 function statChanges(a: BuildSnapshot, byIdB: Map<number, SnapshotNode>): Record<string, unknown> {
   const pairs: Array<{ id: number; a: SnapshotNode; b: SnapshotNode }> = [];
   for (const n of a.tree.nodes) {
     const m = byIdB.get(n.id);
-    if (!m || n.type === 'Mastery' || m.type === 'Mastery') continue;
-    if (JSON.stringify(n.stats ?? []) !== JSON.stringify(m.stats ?? [])) pairs.push({ id: n.id, a: n, b: m });
+    // Another effect on an ordinary mastery is a masteryChanges row.
+    if (!m || ((n.type === 'Mastery' || m.type === 'Mastery') && !runegrafted(n) && !runegrafted(m))) continue;
+    if (JSON.stringify(countedLines(n)) !== JSON.stringify(countedLines(m))) pairs.push({ id: n.id, a: n, b: m });
   }
   const small = (p: { a: SnapshotNode; b: SnapshotNode }): boolean => p.a.type === 'Normal' && p.b.type === 'Normal';
   const c = capped([
@@ -342,8 +351,8 @@ function statChanges(a: BuildSnapshot, byIdB: Map<number, SnapshotNode>): Record
       ...(count ? {} : { id: p.id }),
       ...(p.a.name !== undefined ? { name: clip(p.a.name, MAX_NAME_CHARS) } : {}),
       ...(p.b.name !== undefined && p.b.name !== p.a.name ? { nameB: clip(p.b.name, MAX_NAME_CHARS) } : {}),
-      ...statLines('a', p.a.stats ?? []),
-      ...statLines('b', p.b.stats ?? []),
+      ...statLines('a', countedLines(p.a)),
+      ...statLines('b', countedLines(p.b)),
       ...(count ? { count, ids } : {}),
     })),
     ...(c.more ? { statChangesMore: c.more } : {}),
@@ -356,7 +365,7 @@ function diffTree(a: BuildSnapshot, b: BuildSnapshot): Record<string, unknown> {
   const onlyA = a.tree.nodes.filter((n) => !byIdB.has(n.id));
   const onlyB = b.tree.nodes.filter((n) => !byIdA.has(n.id));
   const masteryChanges = a.tree.nodes
-    .filter((n) => n.type === 'Mastery' && byIdB.has(n.id) && (byIdB.get(n.id)!.effect ?? null) !== (n.effect ?? null))
+    .filter((n) => n.type === 'Mastery' && byIdB.has(n.id) && !runegrafted(n) && !runegrafted(byIdB.get(n.id)!) && (byIdB.get(n.id)!.effect ?? null) !== (n.effect ?? null))
     .map((n) => {
       const effectB = byIdB.get(n.id)!.effect;
       return {
@@ -455,7 +464,8 @@ function oneSide(slot: string, item: SnapshotItem): Record<string, unknown> {
 /**
  * Adds the items' whole texts to the rows (`itemText`: { a, b } on a changed
  * slot), in the order given, while they fit ITEM_TEXT_BUDGET. An item that
- * does not fit is left out; returns the slots of those.
+ * does not fit is left out; returns the slots of those and of the `cut` rows
+ * (past the list caps), whose items have no row to carry a text.
  */
 function addItemTexts(
   changed: Array<Record<string, unknown>>,
@@ -463,6 +473,7 @@ function addItemTexts(
   onlyB: Array<Record<string, unknown>>,
   itemsA: Map<string, SnapshotItem>,
   itemsB: Map<string, SnapshotItem>,
+  cut: Array<Record<string, unknown>>,
 ): string[] {
   const omitted = new Set<string>();
   let left = ITEM_TEXT_BUDGET;
@@ -485,6 +496,7 @@ function addItemTexts(
       if (text !== undefined) row.itemText = text;
     }
   }
+  for (const row of cut) omitted.add(row.slot as string);
   return [...omitted];
 }
 
@@ -510,7 +522,8 @@ function diffItems(a: SnapshotItem[], b: SnapshotItem[], itemText: boolean): Rec
   const oa = capped(onlyA, MAX_ITEM_SLOTS);
   const ob = capped(onlyB, MAX_ITEM_SLOTS);
   const more = (c.more ?? 0) + (oa.more ?? 0) + (ob.more ?? 0);
-  const omitted = itemText ? addItemTexts(c.list, oa.list, ob.list, mapA, mapB) : [];
+  const cut = [changed, onlyA, onlyB].flatMap((rows) => rows.slice(MAX_ITEM_SLOTS));
+  const omitted = itemText ? addItemTexts(c.list, oa.list, ob.list, mapA, mapB, cut) : [];
   return {
     same,
     changed: c.list,
@@ -556,7 +569,7 @@ function groupSummary(g: SnapshotGroup): Record<string, unknown> {
     ...gemList('supports', g.gems.filter((x) => x.support).map((x) => x.name)),
     ...(g.enabled ? {} : { enabled: false }),
     ...(g.includeInFullDPS ? { includeInFullDPS: true } : {}),
-    ...(g.mainActiveSkill !== undefined && activeNames(g).length > 1 ? { mainActiveSkill: clip(g.mainActiveSkill, MAX_NAME_CHARS) } : {}),
+    ...(g.mainActiveSkill !== undefined && (g.activeSkillCount ?? 0) > 1 ? { mainActiveSkill: clip(g.mainActiveSkill, MAX_NAME_CHARS) } : {}),
     ...Object.fromEntries(WEAPON_SET_KEYS.filter((k) => g[k] === false).map((k) => [k, false])),
   };
 }

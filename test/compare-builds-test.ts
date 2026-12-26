@@ -57,8 +57,10 @@
 //      the comparison's fields and keeps the unrolled lines.
 //  12. `includeItemText`: the texts give the same items in swap_item and
 //      evaluate_changes; `applySlot` is the slot evaluate_changes takes.
-//  13. Socket group settings (Full DPS, selected active skill) are changed groups.
-//  14. Node stats: one side only, and nodes whose stats differ between trees.
+//  13. Socket group settings (Full DPS, selected active skill) are changed groups;
+//      a one-sided group names its selected skill when it has a choice.
+//  14. Node stats: one side only, nodes whose stats differ between trees, and
+//      masteries with a runegraft.
 //  15. The fixture against a build that shares nothing with it stays under
 //      30,000 characters.
 import { mkdtempSync, readFileSync } from 'fs';
@@ -251,6 +253,17 @@ function testComparisonFields(): void {
   same(items.itemTextOmitted, ['Helmet', 'Gloves'], 'itemTextOmitted');
   same(items.changed[0].itemText, { a: text(ITEM_TEXT_BUDGET - 100, 'a') }, 'changed item text');
   same(items.onlyA, [{ slot: 'Tree jewel 77', applySlot: 'Jewel 77', item: 'Thing (Base)', itemText: text(60, 'j') }], 'one-sided item text');
+  // Rows past the list cap: their slots are named, the caps stay.
+  const slots = [...Array.from({ length: 12 }, (_, i) => `Gear ${i}`), ...Array.from({ length: 5 }, (_, i) => `Flask ${i + 1}`), ...Array.from({ length: 14 }, (_, i) => `Tree jewel ${100 + i}`)];
+  const many = slots.map((slot) => item(slot, { text: 'Rarity: NORMAL\nRuby' }));
+  type Capped = { onlyA: Array<{ slot: string; itemText?: string }>; onlyB: unknown[]; changed: Array<{ slot: string; itemText?: object }>; more: number; itemTextOmitted?: string[] };
+  const cutSide = diff({ items: many }, {}, true).items as unknown as Capped;
+  assert(cutSide.onlyA.length === 30 && cutSide.onlyA.every((r) => r.itemText === 'Rarity: NORMAL\nRuby') && cutSide.more === 1, `capped rows: ${cutSide.onlyA.length}, more ${cutSide.more}`);
+  same(cutSide.itemTextOmitted, ['Tree jewel 113'], 'itemTextOmitted of a cut row');
+  const cutChanged = diff({ items: many }, { items: many.map((i) => ({ ...i, mods: ['n'] })) }, true).items as unknown as Capped;
+  assert(cutChanged.changed.length === 30, 'capped changed rows');
+  same(cutChanged.itemTextOmitted, ['Tree jewel 113'], 'itemTextOmitted of a cut changed row');
+  assert(!('itemTextOmitted' in diff({ items: many }, {}).items), 'itemTextOmitted without item texts');
   same(items.onlyB, [{ slot: 'Gloves', item: 'Thing (Base)' }, { slot: 'Belt', item: 'Thing (Base)', itemText: text(40, 'c') }], 'one-sided item text, b');
   log('PASS');
 }
@@ -540,7 +553,8 @@ async function main(): Promise<void> {
     const fingerprint = (): Promise<string> => live.send({ cmd: 'probe', fingerprint: true }).then((f) => JSON.stringify(f));
     const fingerprintBefore = await fingerprint();
     const liveExport = await run((s) => s.exportXML());
-    const all: Record<string, string> = { ...variants(fixtureXml, itemSetsXml, masteriesXml), liveBuild: liveExport };
+    const all: Record<string, string> = { ...variants(fixtureXml, itemSetsXml, masteriesXml), liveBuild: liveExport,
+      runegraft: masteriesXml.replaceAll('<Overrides>', '<Overrides><Override nodeId="12382" dn="Runegraft of Bellows"/>') };
     const refusedByBoth: string[] = [];
     const gemsOf: Record<string, string> = {};
     for (const [name, xml] of Object.entries(all)) {
@@ -672,7 +686,7 @@ async function main(): Promise<void> {
       '{variant:1}{range:1}+(5-7) to Intelligence', '{variant:2}+99 to Intelligence', '{disabled}+11 to Dexterity', '{crafted}{range:0.5}+(10-20) to Dexterity', '{fractured}+12 to Strength'].join('\n');
     const WANT_MODS = ['{implicit}+25% to Fire Resistance', '+40 to maximum Life', '+24 to Strength', '+7 to Intelligence', '+7 to Intelligence', '{disabled}+11 to Dexterity',
       '{crafted}+15 to Dexterity', '{fractured}+12 to Strength'];
-    const NEW_KEYS = ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'set1', 'set2', 'set3'];
+    const NEW_KEYS = ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'activeSkillCount', 'set1', 'set2', 'set3'];
     const [compared, plain, gap] = await run(async (s) => {
       await s.swapItemWithDiff('Ring 1', special);
       const snaps = [await s.compareSnapshot<RawSnapshot>(['Life'], { comparison: true }), await s.compareSnapshot<RawSnapshot>(['Life']), await s.compareSnapshot<RawSnapshot>(['Life'], { gapContext: true })];
@@ -733,6 +747,12 @@ async function main(): Promise<void> {
       `Full DPS: ${JSON.stringify(fullDps.gems)}`);
     const selected = await compare({ source: setting(1, 'mainActiveSkill', '2') });
     assert(JSON.stringify(selected.gems.changed) === JSON.stringify([{ skills: 'Cold Snap + Storm Brand', mainActiveSkill: { a: 'Storm Brand', b: 'Cold Snap' } }]), `active skill: ${JSON.stringify(selected.gems)}`);
+    // One gem that grants two skills (Vaal Fireball, Fireball): a choice; a gem that grants one is none.
+    const oneGem = (gem: string, more = ''): string => exported.replace('</SkillSet>', `<Skill enabled="true" mainActiveSkill="2"><Gem ${gem} level="20" quality="0" enabled="true"${more}/></Skill></SkillSet>`);
+    const vaal = await compare({ source: oneGem('gemId="Metadata/Items/Gems/SkillGemVaalFireball" nameSpec="Vaal Fireball"', ' enableGlobal1="true" enableGlobal2="true"') });
+    assert(JSON.stringify(vaal.gems.onlyB) === JSON.stringify([{ skills: 'Vaal Fireball', supports: [], mainActiveSkill: 'Fireball' }]), `one gem, two skills: ${JSON.stringify(vaal.gems.onlyB)}`);
+    const single = await compare({ source: oneGem('gemId="Metadata/Items/Gems/SkillGemFireball" nameSpec="Fireball"') });
+    assert(JSON.stringify(single.gems.onlyB) === JSON.stringify([{ skills: 'Fireball', supports: [] }]), `one gem, one skill: ${JSON.stringify(single.gems.onlyB)}`);
     log('PASS');
 
     log('Test 14: node stats');
@@ -743,6 +763,19 @@ async function main(): Promise<void> {
     const otherTree = (await compare({ source: masteriesXml })).tree as unknown as { statChanges: Array<{ id?: number; name: string; a: string[]; b: string[] }>; treeVersionNote?: string };
     const heart = otherTree.statChanges.find((c) => c.name === 'Heart of Ice');
     assert(heart?.id === 8833 && heart.a.includes('25% increased Cold Damage') && heart.b.includes('30% increased Cold Damage') && otherTree.treeVersionNote, `statChanges: ${JSON.stringify(otherTree.statChanges).slice(0, 600)}`);
+    // A runegraft replaces a mastery's chosen effect: its stats are what counts, on one side or both.
+    const graft = (dn: string): string => masteriesXml.replaceAll('<Overrides>', `<Overrides><Override nodeId="12382" dn="${dn}"/>`);
+    const bellows = ['100% increased Warcry Speed if you have not Warcried Recently', 'Limited to 1 Runegraft of Bellows'];
+    const blasphemy = ['30% chance to Curse non-Cursed Enemies with a random Hex on Hit', 'Limited to 1 Runegraft of Blasphemy'];
+    type GraftTree = { statChanges?: unknown[]; masteryChanges?: unknown[]; onlyB: { masteries?: Array<{ id: number; effect?: string; stats?: string[] }> } };
+    const grafts = async (against: string, source: string): Promise<GraftTree> => (await compare({ against, source })).tree as unknown as GraftTree;
+    const both = await grafts(graft('Runegraft of Bellows'), graft('Runegraft of Blasphemy'));
+    assert(isDeepStrictEqual(both.statChanges, [{ id: 12382, name: 'Runegraft of Bellows', nameB: 'Runegraft of Blasphemy', a: bellows, b: blasphemy }]) && !both.masteryChanges, `two runegrafts: ${JSON.stringify(both)}`);
+    const oneGraft = await grafts(masteriesXml, graft('Runegraft of Blasphemy'));
+    assert(isDeepStrictEqual(oneGraft.statChanges, [{ id: 12382, name: 'Life Mastery', nameB: 'Runegraft of Blasphemy', a: ['+50 to maximum Life'], b: blasphemy }]) && !oneGraft.masteryChanges, `one runegraft: ${JSON.stringify(oneGraft)}`);
+    const listedMasteries = (await grafts(fixtureXml, graft('Runegraft of Bellows'))).onlyB.masteries!;
+    const grafted = listedMasteries.find((m) => m.id === 12382)!;
+    assert(isDeepStrictEqual(grafted.stats, bellows) && grafted.effect === undefined && listedMasteries.filter((m) => m !== grafted).every((m) => m.effect && !m.stats), `listed masteries: ${JSON.stringify(listedMasteries)}`);
     log('PASS');
 
     log('Test 15: size against a build that shares nothing');

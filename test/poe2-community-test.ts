@@ -30,7 +30,7 @@
 //   2a. What only a comparison reads: rolled mod lines (two rolls of one
 //      unique), Affinity tags (equal to PoB's AffinityItem<tag> counts over the
 //      items it counts; items that differ only in tags are changed), weapon
-//      sets a group is enabled for, the stats of a switched attribute node, an
+//      sets a group is enabled for, its selected skill as PoB counts it, the stats of a switched attribute node, an
 //      item text swap_item takes; none of it in the other snapshots.
 //   2b. compare_builds reads the other build next to the loaded one, exactly as
 //      a real load in an engine of its own gives it: both fixtures, A, B, C
@@ -442,7 +442,7 @@ async function main(): Promise<void> {
     assert(bySlot(lowRoll.snap, 'Ring 1').mods.includes('+20 to maximum Life') && bySlot(lowRoll.snap, 'Ring 1').mods[0] === '{implicit}Adds 1 to 4 Physical Damage to Attacks', `rolled: ${JSON.stringify(bySlot(lowRoll.snap, 'Ring 1'))}`);
     for (const [label, snap] of [['no option', lowRoll.plain], ['gapContext', lowRoll.gap]] as const) {
       const rows = [...snap.tree.nodes, ...snap.items, ...snap.groups] as object[];
-      const added = rows.flatMap((r) => ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'set1', 'set2', 'set3'].filter((k) => k in r));
+      const added = rows.flatMap((r) => ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'activeSkillCount', 'set1', 'set2', 'set3'].filter((k) => k in r));
       assert(added.length === 0 && bySlot(snap, 'Ring 1').mods.includes('+(20-30) to maximum Life'), `${label}: ${added.join()} ${JSON.stringify(bySlot(snap, 'Ring 1').mods)}`);
     }
     const highRoll = await withItems([['Ring 1', blackheart('life,resource', 1)], ...planted.slice(1)]);
@@ -464,6 +464,23 @@ async function main(): Promise<void> {
     const setOff = await compareTo(exported.replace(mainSkill, mainSkill.replace('set2="true"', 'set2="false"').replace('includeInFullDPS="false"', 'includeInFullDPS="true"')));
     assert(setOff.gems.changed.length === 1 && setOff.gems.sameGroups >= 2 && JSON.stringify(setOff.gems.changed[0]) ===
       '{"skills":"Lightning Arrow","includeInFullDPS":{"a":false,"b":true},"set2":{"a":true,"b":false}}', `group settings: ${JSON.stringify(setOff.gems)}`);
+    // Supports that grant a skill have an attack and a spell version, of which PoB keeps those that fit the group: the
+    // main group, one of the set in use, one of the other set, and one that is off.
+    const releaseText = readFileSync(path.join(testDir, 'fixtures', 'poe2', 'Release.xml'), 'utf8').trim();
+    const granting = '<Gem nameSpec="Mana Flare" skillId="SupportManaFlarePlayer" level="1" quality="0" enabled="true"/><Gem nameSpec="Static Shocks" skillId="SupportStaticShocksPlayer" level="1" quality="0" enabled="true"/></Skill>';
+    const spark = releaseText.replace('</Skill>', granting);
+    const sparkGem = /<Gem [^>]*nameSpec="Spark"[^>]*>/.exec(releaseText)![0];
+    const second = (attrs: string, selected: number): string => releaseText.replace('</SkillSet>', `<Skill ${attrs} set3="false" mainActiveSkill="${selected}">${sparkGem}${granting}</SkillSet>`);
+    for (const [label, a, b] of [
+      ['main group', spark, spark.replace('mainActiveSkill="1"', 'mainActiveSkill="3"')],
+      ...['enabled="true" set1="true" set2="false"', 'enabled="true" set1="false" set2="true"', 'enabled="false" set1="true" set2="true"'].map((attrs) => [attrs, second(attrs, 1), second(attrs, 3)]),
+    ]) {
+      const { gems } = await compareTo(b, { against: a });
+      assert(gems.changed.length === 1 && JSON.stringify(gems.changed[0].mainActiveSkill) === '{"a":"Spark","b":"Static Shocks"}', `selected skill, ${label}: ${JSON.stringify(gems)}`);
+    }
+    // Turning a group off is no other choice of skill.
+    const off = await compareTo(second('enabled="false" set1="true" set2="false"', 3), { against: second('enabled="true" set1="true" set2="false"', 3) });
+    assert(JSON.stringify(off.gems.changed) === '[{"skills":"Spark","enabled":{"a":true,"b":false}}]', `a group turned off: ${JSON.stringify(off.gems.changed)}`);
     assert((await liveState()) === stateA, 'the comparison tests changed the build, undo depth or journal');
     log('PASS');
 
@@ -498,7 +515,7 @@ async function main(): Promise<void> {
         made.choices = await maker.exportXML();
       }
       const builds: Record<string, string> = {
-        ...otherBuilds(fixtureXml, releaseXml), ...made, A: decodeBuildCode(codeA), B: decodeBuildCode(codeB), C: decodeBuildCode(codeC), X: decodeBuildCode(codeX),
+        ...otherBuilds(fixtureXml, releaseXml), ...made, sparkSelected: spark.replace('mainActiveSkill="1"', 'mainActiveSkill="3"'), otherSetGroup: second('enabled="true" set1="false" set2="true"', 3), A: decodeBuildCode(codeA), B: decodeBuildCode(codeB), C: decodeBuildCode(codeC), X: decodeBuildCode(codeX),
       };
       const refused: string[] = [];
       for (const [name, xml] of Object.entries(builds)) {

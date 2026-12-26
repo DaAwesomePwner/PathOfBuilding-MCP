@@ -195,6 +195,13 @@ function gameCompat.snapshotGem(_gem, _row) end
 -- weapon sets a socket group is enabled for.
 function gameCompat.compareItem(_item, _row) end
 function gameCompat.compareGroup(_group, _row) end
+-- The active skills PoB's last calculation made of an enabled socket group (or
+-- the main one), which the group's `mainActiveSkill` counts; nil or empty when
+-- it made none. (PoE2: groups of another weapon set too.)
+function gameCompat.calculatedSkills(group) return group.displaySkillList end
+-- The { gem, effect } entries of buildEdit.activeEffects PoB would make skills
+-- of in a group it does not calculate (PoE2: supports granting a skill).
+function gameCompat.grantedSkills(_group, entries) return entries end
 -- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
 -- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
 function gameCompat.gapGearSockets(_weaponSet) return nil end
