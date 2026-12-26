@@ -683,8 +683,7 @@ export class BuildSession {
 
   /**
    * The bridge's `compareBuild`: another build (XML), read next to the loaded
-   * one in this engine. Needs no loaded build. Unused for now: the bridge
-   * command comes with a later change.
+   * one in this engine (compare_builds). Needs no loaded build.
    */
   async readCompareBuild<T>(command: { cmd: 'compareBuild'; xml: string; label: string; stats: string[] }): Promise<T> {
     return this.withLock(() => this.bridge.send<T>(command));

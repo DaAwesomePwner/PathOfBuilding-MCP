@@ -235,7 +235,8 @@ package.cpath = POB_PATH .. "/?.dll;"
 -- PoB 2.68+ uses compound assignments (`count += 1`) that only PoB's patched
 -- LuaJIT parses. Every PoB file is loaded through this loadfile, which tries the
 -- file as-is first and rewrites compound assignments only when that fails to
--- parse. Nothing is written to the PoB install; the rewrite happens in memory.
+-- parse. Nothing is written to the PoB install; a rewritten file is kept for the
+-- next boot only in the server's own cache folder (POB_MCP_REWRITE_CACHE).
 local pobLoadfile
 do
 	local bridgeDir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."

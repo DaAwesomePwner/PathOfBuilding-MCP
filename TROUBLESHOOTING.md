@@ -254,7 +254,7 @@ An item already in a hidden slot is still listed by `list_equipped_items` (with 
 
 ## State drift / unexpected stat values after multiple operations
 
-**Cause:** Should not happen. The what-if tools (`evaluate_changes`, `compare_items`, `find_best_next_nodes`, `simulate_scenario`, etc.) run through PoB's calculator (`lua/probe.lua`) without changing or recalculating the build. The variants it cannot reproduce exactly (several node changes at once, jewel sockets, skill-granting nodes or items) are applied, recalculated and restored, and the restore is compared with a fingerprint of the build taken before; a mismatch is an internal error naming `reset_build`. If you see drift anyway, a snapshot or fingerprint field is missing.
+**Cause:** Should not happen. The what-if tools (`evaluate_changes`, `compare_items`, `find_best_next_nodes`, `simulate_scenario`, etc.) run through PoB's calculator (`lua/probe.lua`) without changing or recalculating the build. The variants it cannot reproduce exactly (items in tree jewel sockets, skill-granting nodes or items, a mastery together with other nodes, some paths PoB could choose either way) are applied, recalculated and restored, and the restore is compared with a fingerprint of the build taken before; a mismatch is an internal error naming `reset_build`. If you see drift anyway, a snapshot or fingerprint field is missing.
 
 **Diagnostic steps:**
 1. Run `npm run test:integrity` — this exact scenario is the regression suite.
@@ -294,11 +294,11 @@ A tool call was queued or running when the engine was replaced (`reload_engine`,
 
 **Fix:** This is an internal invariant violation. Capture stderr and the call sequence and file an issue.
 
-## "The temporary Path of Building engine stopped while … the source build"
+## `compare_builds`: "Path of Building could not load the source build: …"
 
-`compare_builds` evaluates the other build in a second, short-lived engine started for that call. It crashed, timed out (60 s per step) or could not start, so the call failed. That engine is always discarded and never restarted, and its failures do not count towards the main engine's three-strike limit: the loaded build, its undo history and the main engine are unaffected. Retry the call; if it keeps failing for the same build, check that the build opens in Path of Building itself ("Path of Building could not load the source build: …" means PoB refused it).
+Path of Building refused the other build (`source` or `against`); the text after the colon is its reason. The loaded build is untouched. Check that the build opens in Path of Building itself.
 
-`compare_builds is refused: the Path of Building engine has crashed N times …` means the main engine's crash breaker is open for this install: no second engine is started for it either (see "Lua engine has crashed N times" above). After a Path of Building update on disk, `compare_builds` asks for `reload_engine` first, like every engine tool.
+`compare_builds` reads the other build in the same engine as the loaded one. If that build crashes the engine or takes longer than its time limit, the call fails, it counts as one of the engine's three strikes, and the next call says that the engine was restarted with your loaded build and its changes (the undo history is cleared). "this version of Path of Building has no build comparison to read it with" means the install is too old: update Path of Building.
 
 ## Community samples (`add_sample_builds`, `list_samples`, `remove_sample_builds`, `community_gap_report`)
 
@@ -333,7 +333,7 @@ Path of Building's mod parser could not use the line (the same check its Custom 
 | `find_optimal_links` (6-link, default topN) | 1–3 s |
 | `suggest_upgrades` (all slots incl. flasks and 3 tree jewels; suggested mods for 3) | ~5 s (`modSlots: 10` ~9 s, `modSlots: 0` ~4 s); a level 96 PoE2 build ~10 s |
 | `stat_weights` (default 37 lines) | ~0.1 s |
-| `compare_builds` | ~5 s (a second engine boots and loads the other build; with `against` both builds load in that engine) |
+| `compare_builds` | ~0.3 s per build read (now and then up to 1 s) |
 | `add_sample_builds` | a few seconds (a second engine boots; each new build loads in it) |
 | `community_gap_report` | grows with the number of gaps: calculator what-ifs ~5 ms each, a jewel in a tree socket ~0.3-0.5 s (at most 40 per call); stale sample builds add a second engine's boot and reads (a few seconds) |
 | `simulate_scenario`, `compare_scenarios`, `toggle_buffs` | milliseconds |

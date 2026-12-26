@@ -154,8 +154,9 @@ export class EngineManager {
 
   /**
    * Resolve paths (env → saved config → auto-detect) and boot in the
-   * background. Never throws. The server calls it for PoE1 right after
-   * connect; the PoE2 manager runs it on the first call for PoE2.
+   * background. Never throws. The server calls it right after connect
+   * for the game used last (EngineRegistry.init); the other game's manager
+   * runs it on the first call for that game.
    */
   init(): void {
     if (this.initDone) return;
