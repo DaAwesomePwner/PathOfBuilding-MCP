@@ -40,8 +40,8 @@ with `resolveBuildSource`: downloads happen before any engine work). `label`
 Creates the sample if missing. Each build is decoded, deduplicated (id = first
 12 hex chars of sha256 of the decoded XML; a duplicate is reported, not
 added), then all new builds are loaded one after another in **one temporary
-engine** (`EngineManager.withTemporaryEngine`, exactly the `compare_builds`
-rules: refused while the live breaker is open, install checks before spawn,
+engine** (`EngineManager.withTemporaryEngine`, the rules
+`compare_builds` had until 2026-12-26: refused while the live breaker is open, install checks before spawn,
 never respawned, its failures never strike the live engine) and read with the
 bridge's `compareSnapshot` with `itemText: true`. A build PoB refuses to load
 is listed under `failed` with its reason; the others are still added. A

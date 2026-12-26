@@ -104,10 +104,10 @@ What breaks or differs (file:line refer to PoB-PoE2 0.22.0, `P2/`):
 - **One `EngineManager` per game** in an `EngineRegistry` (`Map<Game,
   EngineManager>`), each with its own gate, temporary-engine mutex and
   readiness state; the `CrashLedger` stays one instance (its keys already
-  differ per install). (Since 2026-12-26 the game used last pre-warms;
-  see docs/decisions.md.) Only the PoE1 manager pre-warms in the background after
-  connect (as today); the PoE2 engine boots on the first call that resolves to
-  `poe2`, so PoE1 behaviour, LuaJIT process counts and the unconfigured flow
+  differ per install). Only the manager of the game used last pre-warms in the
+  background after connect (PoE1 when none is saved; since 2026-12-26, before
+  that always PoE1); the other game's engine boots on the first call that
+  resolves to it, so PoE1 behaviour, LuaJIT process counts and the unconfigured flow
   are unchanged for users and tests who never use PoE2. Elicitation of a
   missing path happens once per game, on the first call for that game. The
   invariant becomes "one persistent engine per game"; temporary engines are

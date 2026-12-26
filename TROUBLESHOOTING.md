@@ -298,7 +298,7 @@ A tool call was queued or running when the engine was replaced (`reload_engine`,
 
 Path of Building refused the other build (`source` or `against`); the text after the colon is its reason. The loaded build is untouched. Check that the build opens in Path of Building itself.
 
-`compare_builds` reads the other build in the same engine as the loaded one. If that build crashes the engine or takes longer than its time limit, the call fails, it counts as one of the engine's three strikes, and the next call says that the engine was restarted with your loaded build and its changes (the undo history is cleared). "this version of Path of Building has no build comparison to read it with" means the install is too old: update Path of Building.
+`compare_builds` reads the other build in the same engine as the loaded one. If that build crashes the engine or takes longer than its time limit, the call fails and it counts as one of the engine's three strikes. After the first and second strike the next call says that the engine was restarted with your loaded build and its changes (the undo history is cleared); the third stops the engine from restarting (see "Lua engine has crashed N times" above). "this version of Path of Building has no build comparison to read it with" means the install is too old: update Path of Building.
 
 ## Community samples (`add_sample_builds`, `list_samples`, `remove_sample_builds`, `community_gap_report`)
 
