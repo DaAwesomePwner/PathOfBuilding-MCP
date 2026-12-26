@@ -2,6 +2,7 @@
  * The diff of two build snapshots (the bridge's compareSnapshot): what
  * compare_builds (src/compare-builds.ts) reports for the two sides. Pure.
  */
+import { diffCalcs, type SkillCalcs } from './compare-calcs.js';
 import { roundStat } from './evaluate-changes.js';
 import type { Game } from './game.js';
 import type { BuildInfo } from './lua-bridge.js';
@@ -97,6 +98,8 @@ export interface BuildSnapshot {
   items: SnapshotItem[];
   groups: SnapshotGroup[];
   config: Record<string, unknown>;
+  /** Comparisons only: what the main skill's calculation used (lua/calcs-summary.lua). */
+  calcs?: SkillCalcs;
 }
 
 /** Always reported, in this order. */
@@ -705,6 +708,7 @@ export function diffBuilds(
   return {
     meta: { a: ma, b: mb, differs: Object.keys(ma).filter((k) => ma[k] !== mb[k]) },
     ...diffStats(a.stats, b.stats, otherStats(game)),
+    ...(a.calcs && b.calcs ? { calcs: diffCalcs(a.calcs, b.calcs) } : {}),
     tree: diffTree(a, b),
     items: diffItems(a.items, b.items, options.itemText === true),
     gems: diffGems(a, b),

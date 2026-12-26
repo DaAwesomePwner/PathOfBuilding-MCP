@@ -9,6 +9,7 @@
 import { z } from 'zod';
 import type { BuildSession } from './build-session.js';
 import { resolveBuildSource } from './build-source.js';
+import { normalizeCalcs } from './compare-calcs.js';
 import { type BuildSnapshot, compareStatKeys, diffBuilds } from './compare-diff.js';
 import type { EngineManager } from './engine-manager.js';
 import { Game, GAME_INFO, gameOfBuildXML } from './game.js';
@@ -16,6 +17,7 @@ import type { BuildInfo } from './lua-bridge.js';
 import type { ToolRegistrar } from './tool-registry.js';
 import { UserError, validateBuildSource } from './validation.js';
 
+export * from './compare-calcs.js';
 export * from './compare-diff.js';
 
 // ---------------------------------------------------------------------------
@@ -51,6 +53,7 @@ export function normalizeSnapshot(raw: RawSnapshot): BuildSnapshot {
     })),
     groups: arr(raw.groups).map((g) => ({ ...g, gems: arr(g.gems) })),
     config: obj(raw.config),
+    ...(raw.calcs ? { calcs: normalizeCalcs(raw.calcs) } : {}),
   };
 }
 
@@ -135,6 +138,7 @@ export function registerCompareBuilds(tools: ToolRegistrar): void {
       description:
         'Compare the loaded build (side a) with another build (`source`, side b), or `against` (a) with `source` (b): stats, passive tree, items, gems and config. The build is not changed. ' +
         'delta = b - a, pct = delta in % of a. Each side is calculated with its own main skill and config (`meta`, `config`): mention differences there before comparing DPS. ' +
+        '`calcs` has why the main skill\'s DPS differs: the factors of each damage channel and type, enemy, curses, buffs. ' +
         'Both builds must be of the same game. `more` counts entries cut from long lists. Where an item row has `applySlot`, pass that as the slot to other tools.',
       inputSchema: {
         source: sourceSchema,

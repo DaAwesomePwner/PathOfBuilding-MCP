@@ -31,7 +31,9 @@
 //      unique), Affinity tags (equal to PoB's AffinityItem<tag> counts over the
 //      items it counts; items that differ only in tags are changed), weapon
 //      sets a group is enabled for, its selected skill as PoB counts it, the stats of a switched attribute node, an
-//      item text swap_item takes; none of it in the other snapshots.
+//      item text swap_item takes, the main skill's `calcs` (an Affinity one
+//      build alone meets, an added damage line); none of it in the other
+//      snapshots.
 //   2b. compare_builds reads the other build next to the loaded one, exactly as
 //      a real load in an engine of its own gives it: both fixtures, A, B, C
 //      and X, a build with a limb, one with choice nodes, a Weapon Mastery
@@ -72,7 +74,7 @@ import { chooseJewelSocket } from '../src/community-gaps-plan.js';
 import { type GapCandidate, sampleShares, type SampleEntry } from '../src/community-gaps-shares.js';
 import { communityGapReport, type CommunityGapArgs, type GapLimits } from '../src/community-gaps.js';
 import { addSampleBuilds, listSamples } from '../src/community-samples.js';
-import { type BuildSnapshot, compareBuilds, compareStatKeys, diffBuilds, normalizeSnapshot, type RawSnapshot, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
+import { type BuildSnapshot, compareBuilds, compareStatKeys, diffBuilds, MAX_CALCS_CHARS, normalizeSnapshot, type RawSnapshot, type SnapshotItem, type SnapshotNode } from '../src/compare-builds.js';
 import { EngineManager } from '../src/engine-manager.js';
 import { evaluateChanges } from '../src/evaluate-changes.js';
 import { LuaBridge } from '../src/lua-bridge.js';
@@ -440,6 +442,7 @@ async function main(): Promise<void> {
       bySlot(lowRoll.snap, 'Body Armour Jewel Socket 2').affinityTags === undefined && bySlot(lowRoll.snap, 'Body Armour').affinityTags === undefined &&
       bySlot(lowRoll.snap, 'Weapon 1 Swap').inactive === true, `rows: ${JSON.stringify(lowRoll.snap.items)}`);
     assert(bySlot(lowRoll.snap, 'Ring 1').mods.includes('+20 to maximum Life') && bySlot(lowRoll.snap, 'Ring 1').mods[0] === '{implicit}Adds 1 to 4 Physical Damage to Attacks', `rolled: ${JSON.stringify(bySlot(lowRoll.snap, 'Ring 1'))}`);
+    assert(lowRoll.snap.calcs?.skill?.name === 'Lightning Arrow' && !('calcs' in lowRoll.plain) && !('calcs' in lowRoll.gap), 'calcs belong to a comparison only');
     for (const [label, snap] of [['no option', lowRoll.plain], ['gapContext', lowRoll.gap]] as const) {
       const rows = [...snap.tree.nodes, ...snap.items, ...snap.groups] as object[];
       const added = rows.flatMap((r) => ['stats', 'affinityTags', 'text', 'includeInFullDPS', 'mainActiveSkill', 'activeSkillCount', 'set1', 'set2', 'set3'].filter((k) => k in r));
@@ -457,6 +460,18 @@ async function main(): Promise<void> {
     assert(JSON.stringify(tagged.items.changed) === JSON.stringify([{ slot: 'Ring 1', item: 'Blackheart (Iron Ring)',
       affinityTags: { a: ['attack', 'cold', 'elemental', 'life', 'physical_damage', 'resource'], b: ['attack', 'cold', 'elemental', 'mana', 'physical_damage'] } }]), `tags only: ${JSON.stringify(tagged.items.changed)}`);
     assert(JSON.stringify((await compareTo(lowRoll.code)).items.onlyB.find((i) => i.slot === 'Ring 2')?.affinityTags) === JSON.stringify(bySlot(lowRoll.snap, 'Ring 2').affinityTags), 'tags of a one-sided item');
+    // Why the damage differs: an Affinity whose threshold only the second build meets, and the same main skill on both sides.
+    const kin = (tags: string): string => ['Rarity: RARE', 'Kin Loop', 'Ruby Ring', 'Item Level: 70', `{tags:${tags}}+40 to maximum Life`, 'Grants Moderate Vitae Affinity', 'Adds 10 to 20 Lightning Damage to Attacks'].join('\n');
+    const [oneLife, twoLife] = [await withItems([['Ring 1', kin('life')]]), await withItems([['Ring 1', kin('life')], planted[1]])];
+    interface Calcs { a: { skill: object }; b: { skill: object }; damage?: { hit?: { types?: Record<string, { base?: { a: number; b: number } }> } }; affinities?: { changed?: Array<{ threshold: number; count: unknown; active: unknown }>; onlyA?: object[]; onlyB?: object[] } }
+    const calcsOf = async (source: string, against?: string): Promise<Calcs> => ((await compareTo(source, { against })) as unknown as { calcs: Calcs }).calcs;
+    const kinCalcs = await calcsOf(twoLife.code, oneLife.code);
+    assert(isDeepStrictEqual(kinCalcs.a.skill, kinCalcs.b.skill) && kinCalcs.damage === undefined && kinCalcs.affinities?.onlyA === undefined && kinCalcs.affinities?.onlyB === undefined &&
+      JSON.stringify(kinCalcs.affinities?.changed?.map((c) => [c.threshold, c.count, c.active])) === '[[1,{"a":1,"b":2},true],[2,{"a":1,"b":2},{"a":false,"b":true}],[3,{"a":1,"b":2},false],[4,{"a":1,"b":2},false]]',
+      `calcs of an Affinity: ${JSON.stringify(kinCalcs)}`);
+    const ringCalcs = await calcsOf(oneLife.code);
+    const lightning = ringCalcs.damage?.hit?.types?.Lightning;
+    assert(lightning?.base && lightning.base.b > lightning.base.a && ringCalcs.affinities?.onlyB?.length === 4 && JSON.stringify(ringCalcs).length <= MAX_CALCS_CHARS, `calcs of a ring: ${JSON.stringify(ringCalcs)}`);
     const attributeStats = (cmp.tree as Cmp['tree']).statChanges?.find((c) => c.ids?.includes(ATTRIBUTE_NODE));
     assert(attributeStats && JSON.stringify([attributeStats.a, attributeStats.b]) === '[["+5 to Dexterity"],["+5 to Intelligence"]]', `attribute node stats: ${JSON.stringify((cmp.tree as Cmp['tree']).statChanges)}`);
     const exported = decodeBuildCode(codeA);
@@ -531,6 +546,7 @@ async function main(): Promise<void> {
         } else {
           const diff = differences(real.value, read.value);
           assert(diff.length === 0, `${name}: a real load | compareBuild\n  ${diff.join('\n  ')}`);
+          assert((read.value as { calcs?: { skill?: object } }).calcs?.skill, `${name}: no calcs`);
           const gems = (read.value as { groups: Array<{ gems: Array<{ name: string }> }> }).groups.flatMap((g) => g.gems.map((gem) => gem.name));
           if (name === 'secondSkillSet') assert(gems.includes('Spark') && !gems.includes('Lightning Arrow'), `the second skill set is not the one read: ${gems.join()}`);
         }

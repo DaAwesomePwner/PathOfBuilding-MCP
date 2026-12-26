@@ -5,7 +5,8 @@
 -- files, see SAMPLE_SNAPSHOT_FORMATS) stay as they are.
 --
 -- Everything is read from the global `build`, which is the other build while
--- compareBuild reads one; nothing is changed. What only PoE2 has comes from
+-- compareBuild reads one; nothing is changed. The `calcs` block both sides also
+-- have is lua/calcs-summary.lua's. What only PoE2 has comes from
 -- gameCompat.compareItem / compareGroup / calculatedSkills / grantedSkills
 -- (lua/poe2/).
 return function(ctx)
@@ -60,18 +61,26 @@ return function(ctx)
 		if #stats > 0 then row.stats = stats end
 	end
 
-	-- The names of the active skills `mainActiveSkill` counts: those PoB
-	-- calculated, else (a group that is off, whose calculated list can be an
-	-- old one) those its gems grant.
-	local function skillNames(group, isMain)
-		local names = { }
+	-- The { gem, effect } entries of the active skills `mainActiveSkill` counts:
+	-- those PoB calculated, else (a group that is off, whose calculated list can
+	-- be an old one) those its gems grant.
+	local function skillEntries(group, isMain)
+		local entries = { }
 		if isMain or group.enabled then
-			for i, skill in ipairs(gameCompat.calculatedSkills(group) or { }) do names[i] = tostring(skill.activeEffect.grantedEffect.name) end
+			for i, skill in ipairs(gameCompat.calculatedSkills(group) or { }) do
+				entries[i] = { gem = skill.activeEffect.srcInstance, effect = skill.activeEffect.grantedEffect }
+			end
 		end
-		if #names == 0 then
-			for i, entry in ipairs(gameCompat.grantedSkills(group, activeEffects(group))) do names[i] = tostring(entry.effect.name) end
-		end
-		return names
+		return #entries > 0 and entries or gameCompat.grantedSkills(group, activeEffects(group))
+	end
+
+	-- The { gem, effect } entry `mainActiveSkill` selects (nil: the group has no
+	-- active skill), all entries, and the selected one's index.
+	function M.selectedSkill(group, isMain)
+		local entries = skillEntries(group, isMain)
+		if #entries == 0 then return nil, entries end
+		local selected = math.min(#entries, math.max(1, tonumber(group.mainActiveSkill) or 1))
+		return entries[selected], entries, selected
 	end
 
 	-- `includeInFullDPS`; `activeSkillCount`, the skills to choose from in the
@@ -79,15 +88,14 @@ return function(ctx)
 	-- one of that name).
 	function M.group(group, row)
 		row.includeInFullDPS = group.includeInFullDPS == true
-		local names = skillNames(group, row.main == true)
-		row.activeSkillCount = #names
-		if #names > 0 then
-			local selected = math.min(#names, math.max(1, tonumber(group.mainActiveSkill) or 1))
-			local nth = 0
+		local entry, entries, selected = M.selectedSkill(group, row.main == true)
+		row.activeSkillCount = #entries
+		if entry then
+			local name, nth = tostring(entry.effect.name), 0
 			for i = 1, selected do
-				if names[i] == names[selected] then nth = nth + 1 end
+				if tostring(entries[i].effect.name) == name then nth = nth + 1 end
 			end
-			row.mainActiveSkill = names[selected] .. (nth > 1 and (" #" .. nth) or "")
+			row.mainActiveSkill = name .. (nth > 1 and (" #" .. nth) or "")
 		end
 		gameCompat.compareGroup(group, row)
 	end
