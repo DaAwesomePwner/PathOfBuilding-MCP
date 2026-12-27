@@ -251,28 +251,31 @@ function kindOf(type) {
 `;
 
 const CLIENT_MODEL = String.raw`
-// Every node with a place on the map, by id: the silhouette first, then what the graph and the proposals say about it.
+// Every node with a place on the map, by id. Only what the tree itself decides is in here (position, kind, ascendancy):
+// names, stats and choices can differ per proposal, so they come from describe().
 var info = new Map();
 var BG = DATA.background || {};
 arr(BG.nodes).forEach(function (n) {
   if (num(n[1]) && num(n[2])) info.set(n[0], { id: n[0], x: n[1], y: n[2], kind: KIND_NAMES[n[3]] ? n[3] : 's', asc: n[3] === 'A' });
 });
-function learn(n) {
-  var had = info.get(n.id);
-  if (!had) {
+function place(n) {
+  var at = info.get(n.id);
+  if (!at) {
     if (!num(n.x) || !num(n.y)) return;
-    info.set(n.id, had = { id: n.id, x: n.x, y: n.y });
+    info.set(n.id, at = { id: n.id, x: n.x, y: n.y, asc: false });
   }
-  had.kind = kindOf(n.type);
-  had.asc = !!n.ascendancyName || String(n.type) === 'AscendClassStart';
-  had.name = clean(n.name) || had.name;
-  had.type = n.type;
-  if (n.ascendancyName) had.ascName = clean(n.ascendancyName);
-  if (arr(n.stats).length) had.stats = n.stats.map(clean);
+  at.kind = kindOf(n.type);
+  at.asc = at.asc || !!n.ascendancyName || String(n.type) === 'AscendClassStart';
 }
-var graphNodes = new Map();
-arr(DATA.proposals).forEach(function (p) { arr(p.proposalNodes).forEach(learn); });
-arr(G.nodes).forEach(function (n) { graphNodes.set(n.id, n); learn(n); });
+function described(n) {
+  return {
+    name: clean(n.name), kind: kindOf(n.type), ascName: clean(n.ascendancyName), stats: arr(n.stats).map(clean),
+    own: [n.name, n.attribute, n.choice, n.effect].join('|'), chosen: !!(n.attribute || n.choice || n.effect != null)
+  };
+}
+var graphNodes = new Map(), graphText = new Map();
+arr(DATA.proposals).forEach(function (p) { arr(p.proposalNodes).forEach(place); });
+arr(G.nodes).forEach(function (n) { graphNodes.set(n.id, n); graphText.set(n.id, described(n)); place(n); });
 
 var focusIds = new Set();
 arr(G.focusResolved).forEach(function (f) { arr(f.ids).forEach(function (id) { focusIds.add(id); }); });
@@ -282,7 +285,7 @@ function sideOf(n, on) {
 }
 // One mark per node that is allocated before or after the proposal, or that the graph lists.
 function buildModel(p) {
-  var marks = new Map(), missing = 0;
+  var marks = new Map(), text = new Map(), missing = 0;
   function mark(id) {
     var m = marks.get(id);
     if (!m) marks.set(id, m = { id: id, before: sideOf(null, false), after: sideOf(null, false), notes: [] });
@@ -292,11 +295,24 @@ function buildModel(p) {
     var m = mark(n.id);
     m.node = n; m.before = sideOf(n, !!n.allocated); m.after = sideOf(n, !!n.allocated);
   });
+  // A graph cut to its size limit still lists every allocated node in its clusters.
+  function allocatedIn(clusters) {
+    arr(clusters).forEach(function (c) {
+      arr(c.nodes).forEach(function (id) {
+        if (marks.has(id)) return;
+        var m = mark(id), side = { weaponSet: c.weaponSet };
+        m.before = sideOf(side, true); m.after = sideOf(side, true);
+        m.before.vague = m.after.vague = !num(c.weaponSet);
+      });
+    });
+  }
+  allocatedIn(G.clusters);
   var added = new Map(), removed = new Map();
   arr(p && p.added).forEach(function (n) { added.set(n.id, n); });
   arr(p && p.removed).forEach(function (n) { removed.set(n.id, n); });
   // Nodes the size limited graph left out are known from the proposal; the change lists decide what is new or gone.
   arr(p && p.proposalNodes).forEach(function (n) {
+    text.set(n.id, described(n));
     if (graphNodes.has(n.id)) return;
     var m = mark(n.id), on = !!n.allocated && !added.has(n.id);
     m.node = n; m.before = sideOf(n, on); m.after = sideOf(n, on);
@@ -326,6 +342,12 @@ function buildModel(p) {
     m.mastery = c; m.after.effect = c.effect; m.before.effect = c.previousEffect; m.change = m.change || c;
     if (!m.state) { m.state = 'changed'; m.before.on = m.after.on = true; }
   });
+  // The proposal's own record of a node says what it is set to afterwards.
+  arr(p && p.proposalNodes).forEach(function (n) {
+    var after = marks.get(n.id).after;
+    if (after.on) ['attribute', 'choice', 'effect'].forEach(function (k) { if (n[k] != null) after[k] = n[k]; });
+  });
+  allocatedIn(p && p.clusters);
   arr(p && p.routes).forEach(function (r) {
     arr(r.path).forEach(function (s) {
       var m = marks.get(s.id);
@@ -333,14 +355,14 @@ function buildModel(p) {
     });
   });
   marks.forEach(function (m) {
-    var at = info.get(m.id);
-    m.name = at && at.name || clean(m.change && m.change.name) || 'Node ' + m.id;
-    m.kind = at ? at.kind : kindOf(m.change && m.change.type);
+    var at = info.get(m.id), t = text.get(m.id) || graphText.get(m.id);
+    m.name = t && t.name || clean(m.change && m.change.name) || 'Node ' + m.id;
+    m.kind = t ? t.kind : at ? at.kind : kindOf(m.change && m.change.type);
     m.state = m.state || (m.before.on ? 'kept' : 'open');
     if (at) { m.x = at.x; m.y = at.y; m.asc = at.asc; }
     else { m.unplaced = true; if (m.state !== 'open') missing++; }
   });
-  return { p: p || null, marks: marks, missing: missing, edges: edgesOf(p) };
+  return { p: p || null, marks: marks, text: text, missing: missing, edges: edgesOf(p) };
 }
 function edgesOf(p) {
   var seen = new Set(), out = [];
@@ -362,6 +384,26 @@ var models = arr(DATA.proposals).length ? DATA.proposals.map(buildModel) : [buil
 var HAS_PROPOSALS = arr(DATA.proposals).length > 0;
 var S = { index: 0, view: HAS_PROPOSALS ? 'diff' : 'before', labels: true, preset: null, pin: null, hl: null };
 function model() { return models[S.index]; }
+// Name, kind and stats of a node in the chosen proposal and view: the proposal's record for Diff and Proposed, the graph's for Current.
+function describe(id) {
+  var m = model().marks.get(id), mine = model().text.get(id), base = graphText.get(id), t = null;
+  if (S.view !== 'before') {
+    t = mine || base;
+    // Stats the proposal leaves out are the graph's, unless the node is set to something else there.
+    if (mine && base && !mine.stats.length && mine.own === base.own) t = Object.assign({}, mine, { stats: base.stats });
+  } else {
+    // What the proposal knows of a node the graph omits holds for the current tree too, but not a choice it makes itself.
+    var chosenHere = m && (m.state === 'added' || m.state === 'changed') &&
+      (mine && mine.chosen || m.mastery || m.after.attribute || m.after.choice || m.after.effect != null);
+    t = base || (chosenHere ? null : mine);
+    if (!t && chosenHere) m = null;
+  }
+  var at = info.get(id);
+  return {
+    name: t && t.name || clean(m && m.change && m.change.name) || 'Node ' + id,
+    kind: t ? t.kind : at ? at.kind : m ? m.kind : 's', ascName: t && t.ascName, stats: t ? t.stats : []
+  };
+}
 // How a mark looks in the chosen view: null when it is not part of that tree.
 function look(m) {
   if (m.unplaced) return null;
@@ -439,6 +481,7 @@ function addLine(layer, d, attrs, px, dash) {
 function draw() {
   var mod = model(), bg = [], paths = new Map();
   strokes = []; shown = [];
+  hideTip();
   for (var k in layers) empty(layers[k]);
   function lay(key, d) { paths.set(key, (paths.get(key) || '') + d); }
   mod.edges.forEach(function (e) {
@@ -464,7 +507,7 @@ function draw() {
     var m = mod.marks.get(n.id), lk = m && look(m);
     if (!lk && m && !HAS_PROPOSALS) lk = { state: 'open', ws: 0, blocked: m.node && m.node.reachable === false };
     if (!lk && focusIds.has(n.id)) lk = { state: 'open', ws: 0 };
-    if (lk) shown.push({ m: m || { id: n.id, x: n.x, y: n.y, kind: n.kind, name: n.name || 'Node ' + n.id, state: 'open' }, look: lk });
+    if (lk) shown.push({ m: m || { id: n.id, x: n.x, y: n.y, kind: n.kind, state: 'open' }, look: lk });
     else dots[n.kind === 's' || n.kind === 'A' || n.kind === 'M' ? 'small' : 'big'] += 'M' + n.x + ' ' + n.y + 'h0';
   });
   addLine(layers.bgNodes, dots.small, {}, 'dot', false);
@@ -518,11 +561,14 @@ function onMap(test) {
   model().marks.forEach(function (m) { if (!m.unplaced && test(m)) out.push(m); });
   return out;
 }
+// Full Tree frames the main tree. Panning and zooming reach every node, ascendancies far off it included.
 var FULL = (function () {
   var all = Array.from(info.values()), main = all.filter(function (n) { return !n.asc; });
   return boxOf(main.length ? main : all) || { x0: -1000, x1: 1000, y0: -1000, y1: 1000 };
 })();
 var SPAN = Math.max(FULL.x1 - FULL.x0, FULL.y1 - FULL.y0, 1000);
+var NAV = boxOf(Array.from(info.values())) || FULL;
+var NAV_SPAN = Math.max(NAV.x1 - NAV.x0, NAV.y1 - NAV.y0, SPAN);
 function live(m) { return m.state !== 'open'; }
 function touched(m) { return m.state !== 'open' && m.state !== 'kept'; }
 // The areas worth a button for this proposal, as [key, label, box].
@@ -547,9 +593,9 @@ function fitOf(b) {
   return { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, u: Math.max(w / Math.max(60, V.w - 2 * pad), h / Math.max(60, V.h - 2 * pad)) };
 }
 function limit(v) {
-  v.u = Math.max(SPAN / 14000, Math.min(v.u, SPAN / Math.min(V.w, V.h) * 1.6));
-  v.x = Math.max(FULL.x0 - SPAN / 3, Math.min(v.x, FULL.x1 + SPAN / 3));
-  v.y = Math.max(FULL.y0 - SPAN / 3, Math.min(v.y, FULL.y1 + SPAN / 3));
+  v.u = Math.max(SPAN / 14000, Math.min(v.u, NAV_SPAN / Math.min(V.w, V.h) * 1.6));
+  v.x = Math.max(NAV.x0 - SPAN / 3, Math.min(v.x, NAV.x1 + SPAN / 3));
+  v.y = Math.max(NAV.y0 - SPAN / 3, Math.min(v.y, NAV.y1 + SPAN / 3));
   return v;
 }
 var frame = 0, still = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -618,6 +664,8 @@ function labelRank(s) {
   if (m.id === S.pin) return 0;
   if (focusIds.has(m.id)) return 1;
   if (k === 'C') return 2;
+  // Known from its cluster only: an id explains nothing.
+  if (describe(m.id).name === 'Node ' + m.id) return 99;
   if (changed && (k === 'K' || k === 'N')) return 3;
   if (st === 'open') return 99;
   if (k === 'K') return 4;
@@ -635,7 +683,7 @@ function placeLabels() {
   ink.font = '600 11px ' + getComputedStyle(svg).fontFamily;
   for (var i = 0; i < wanted.length && taken.length < max; i++) {
     var q = wanted[i], m = q.s.m, st = q.s.look.state;
-    var text = m.kind === 'C' && G.className ? clean(G.className) + ' start' : m.name;
+    var text = m.kind === 'C' && G.className ? clean(G.className) + ' start' : describe(m.id).name;
     if (text.length > 26) text = text.slice(0, 25).trim() + '\u2026';
     text = ({ added: '+ ', removed: '\u2212 ' }[st] || '') + text;
     var w = Math.ceil(ink.measureText(text).width) + 12, h = 18, best = null, r = SIZE[m.kind] * b;
@@ -678,15 +726,23 @@ var REASONS = {
   requested: 'Removed as asked', dependent: 'Loses its connection to the tree',
   weaponSetDisconnected: 'Loses its connection in its weapon set', choiceReplaced: 'Belongs to an option that is no longer chosen'
 };
-function sideText(s) { return !s.on ? 'not allocated' : HAS_SETS ? 'allocated (' + setName(s.ws) + ')' : 'allocated'; }
+var PLANS = { added: 'The proposal allocates it', removed: 'The proposal removes it', moved: 'The proposal moves it to another weapon set', changed: 'The proposal changes it' };
+function sideText(s) { return !s.on ? 'not allocated' : HAS_SETS && !s.vague ? 'allocated (' + setName(s.ws) + ')' : 'allocated'; }
 function arrow(a, b) { return a + ' \u2192 ' + b; }
 function capital(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
 function facts(id) {
-  var n = info.get(id) || {}, m = model().marks.get(id), node = m && m.node || {}, c = m && m.change || {}, lines = [];
-  var kind = n.kind || m && m.kind || 's';
-  var type = KIND_NAMES[kind] + (n.asc && kind !== 'A' ? ', ascendancy' : '') + (n.ascName ? ' (' + n.ascName + ')' : '');
+  var n = info.get(id) || {}, t = describe(id), m = model().marks.get(id), node = m && m.node || {}, c = m && m.change || {}, lines = [];
+  var kind = t.kind;
+  var type = KIND_NAMES[kind] + (n.asc && kind !== 'A' ? ', ascendancy' : '') + (t.ascName ? ' (' + t.ascName + ')' : '');
   if (!m) {
-    lines.push(HAS_PROPOSALS || DATA.background ? 'Not allocated' : '');
+    // A graph cut to its size limit may have left out allocated nodes too.
+    lines.push(G.truncated ? 'Allocation omitted (graph truncated)' : 'Not allocated');
+  } else if (HAS_PROPOSALS && S.view === 'before') {
+    lines.push(capital(sideText(m.before)));
+    if (m.before.on && m.before.attribute) lines.push('Attribute: ' + attrName(m.before.attribute));
+    if (m.before.on && m.before.choice) lines.push('Choice: ' + clean(m.before.choice));
+    if (m.before.on && m.before.effect != null) lines.push('Mastery effect ' + m.before.effect);
+    if (PLANS[m.state]) lines.push(PLANS[m.state]);
   } else {
     var a = sideText(m.before), b = sideText(m.after);
     lines.push(capital(HAS_PROPOSALS && a !== b ? arrow(a, b) : HAS_PROPOSALS && m.before.on ? b + ', kept' : b));
@@ -704,7 +760,7 @@ function facts(id) {
       if (m.mastery.stats) lines.push('Mastery effect: ' + clean(m.mastery.stats));
       else if (m.mastery.effect != null) lines.push('Mastery effect ' + m.mastery.effect);
       if (m.mastery.previousEffect != null) lines.push('Replaces mastery effect ' + m.mastery.previousEffect);
-    } else if (kind === 'M' && m.before.effect != null) lines.push('Mastery effect ' + m.before.effect);
+    } else if (kind === 'M' && (m.after.on ? m.after : m.before).effect != null) lines.push('Mastery effect ' + (m.after.on ? m.after : m.before).effect);
     if (m.state === 'removed' && REASONS[c.reason]) lines.push(REASONS[c.reason]);
     if (m.state !== 'removed' && m.route != null) lines.push(m.route === m.name ? 'Requested node' : 'On the route to ' + m.route);
     else if (c.via != null && c.via !== id) lines.push('Taken for ' + nameOf(c.via));
@@ -713,9 +769,9 @@ function facts(id) {
     else if (m.state !== 'open' && c.pointCost === 'none') lines.push('Costs no point');
   }
   if (focusIds.has(id)) lines.push('In focus');
-  return { name: n.name || m && m.name || 'Node ' + id, type: type, lines: lines.filter(Boolean), stats: n.stats || [] };
+  return { name: t.name, type: type, lines: lines.filter(Boolean), stats: t.stats };
 }
-function nameOf(id) { var n = info.get(id), m = model().marks.get(id); return n && n.name || m && m.name || 'node ' + id; }
+function nameOf(id) { return describe(id).name; }
 function factsInto(box, id) {
   var f = facts(id);
   put(empty(box), [
@@ -815,7 +871,7 @@ function renderNotes() {
     else if (!arr(f.ids).length) info2.push(clean(f.request) + ': no such node');
     else if (f.ambiguous) info2.push(clean(f.request) + ': several nodes have this name');
   });
-  if (G.truncated && !HAS_PROPOSALS) info2.push((G.omittedCount ? plural(G.omittedCount, 'more nearby node') : 'More nearby nodes') + ' left out of the details');
+  if (G.truncated) info2.push((G.omittedCount ? plural(G.omittedCount, 'node') : 'Some nodes') + ' omitted from the detailed graph (size limit), allocated ones possibly among them');
   if (model().missing) info2.push(plural(model().missing, 'node') + ' without a place on the map, listed below only');
   if (p && p.valid !== false && p.unchanged) info2.push('This proposal changes nothing.');
   var bad = p && p.valid === false ? arr(p.refusals).map(clean) : [];
@@ -966,7 +1022,7 @@ function renderViews() {
   var box = empty($('views'));
   box.hidden = !HAS_PROPOSALS;
   if (HAS_PROPOSALS) [['diff', 'Diff'], ['after', 'Proposed'], ['before', 'Current']].forEach(function (v) {
-    var b = button(v[1], function () { S.view = v[0]; renderViews(); draw(); renderLegend(); });
+    var b = button(v[1], function () { S.view = v[0]; renderViews(); draw(); renderLegend(); renderDetail(); });
     pressed(b, S.view === v[0]); box.appendChild(b);
   });
 }
@@ -1060,11 +1116,11 @@ function findNodes(text) {
   function consider(id, name, live) {
     var n = (name || '').toLowerCase(), i = n.indexOf(q);
     var score = String(id) === q ? 0 : n === q ? 1 : i === 0 ? 2 : i > 0 ? 3 : /^\d+$/.test(q) && String(id).indexOf(q) === 0 ? 4 : -1;
-    if (score >= 0) out.push({ id: id, name: name || 'Node ' + id, score: score + (live ? 0 : .5) });
+    if (score >= 0) out.push({ id: id, name: name, score: score + (live ? 0 : .5) });
   }
   var marks = model().marks;
-  info.forEach(function (n) { var m = marks.get(n.id); consider(n.id, n.name, m && m.state !== 'open'); });
-  marks.forEach(function (m) { if (m.unplaced) consider(m.id, m.name, true); });
+  info.forEach(function (n) { var m = marks.get(n.id); consider(n.id, nameOf(n.id), m && m.state !== 'open'); });
+  marks.forEach(function (m) { if (m.unplaced) consider(m.id, nameOf(m.id), true); });
   return out.sort(function (a, b) { return a.score - b.score || a.id - b.id; }).slice(0, 7);
 }
 function pick(m) { found.hidden = true; pin(m.id, true); }
@@ -1078,6 +1134,8 @@ search.addEventListener('input', function () {
   found.hidden = !search.value.trim();
 });
 search.addEventListener('keydown', function (e) {
+  // The proposal or view may have changed since the text was typed.
+  if (e.key === 'Enter') matches = findNodes(search.value);
   if (e.key === 'Enter' && matches.length) { e.preventDefault(); pick(matches[0]); }
   if (e.key === 'Escape') found.hidden = true;
 });
