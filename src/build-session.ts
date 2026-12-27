@@ -32,6 +32,14 @@ import {
 import { toNumber } from './stat-values.js';
 import { DEFAULT_MAX_POINTS, findBestNextNodes, findWorstAllocatedNodes, type RankBy, type TreeSearchResult } from './tree-search.js';
 import {
+  normalizeTreeGraph,
+  normalizeTreeProposal,
+  proposalNodeIds,
+  type PreviewPassiveTreeOptions,
+  type PreviewPassiveTreeResult,
+} from './tree-map.js';
+import type { TreeMapProposalPreview } from './tree-map-types.js';
+import {
   MAX_RESPEC_TARGET,
   planPassivePoints,
   validatePlanOptions,
@@ -2522,14 +2530,57 @@ export class BuildSession {
   }
 
   /**
+   * preview_passive_tree: the bridge's `treeGraph` (reads only), after each
+   * proposal ran through `previewTreeProposal` from the tree as it is, inside
+   * one passive-tree scope: that command leaves the tree changed and not
+   * recalculated. The graph is read from the restored build and shows the
+   * proposals' nodes first.
+   */
+  async previewPassiveTree(opts: PreviewPassiveTreeOptions): Promise<PreviewPassiveTreeResult> {
+    if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
+    const requested = opts.proposals ?? [];
+    return this.withLock(async () => {
+      let proposals: TreeMapProposalPreview[] | undefined;
+      if (requested.length > 0) {
+        proposals = await this.withPlanTreeScopeUnlocked('preview_passive_tree', async (resetTree) => {
+          const previews: TreeMapProposalPreview[] = [];
+          for (const { label, steps } of requested) {
+            if (previews.length > 0) await resetTree();
+            try {
+              previews.push(normalizeTreeProposal(await this.bridge.send<object>({ cmd: 'previewTreeProposal', label, steps })));
+            } catch (error) {
+              // Only what refuses the whole call throws (a set that is not unlocked); a refused step is `valid: false`.
+              if (error instanceof UserError && requested.length > 1) throw new UserError(`Proposal "${label}": ${error.message}`);
+              throw error;
+            }
+          }
+          return previews;
+        });
+      }
+      const graph = await this.bridge.send<object>({
+        cmd: 'treeGraph',
+        focus: opts.focus,
+        hops: opts.hops,
+        maxNodes: opts.maxNodes,
+        includeAscendancy: opts.includeAscendancy,
+        weaponSet: opts.weaponSet,
+        includeBackground: opts.includeBackground === true,
+        ...(proposals ? { extraNodeIds: proposalNodeIds(proposals) } : {}),
+      });
+      return { graph: normalizeTreeGraph(graph), ...(proposals ? { proposals } : {}) };
+    });
+  }
+
+  /**
    * Run `fn` on a temporary passive tree: the tree and the skills are
    * snapshotted once and restored exactly once at the end (`resetTree`
    * restores them mid-way), and the committed state is compared by value
-   * (`probe` with `fingerprint`) before and after; a difference is an
-   * internal error naming reset_build. The skills are part of the scope
-   * because a node that grants a skill (Radiant Crusade) adds or drops a
-   * socket group when it changes: a tree restore alone brings the group back
-   * with default fields and loses a main socket group pointing at it.
+   * (`probe` with `fingerprint`) before and after, also when `fn` fails; a
+   * difference is an internal error naming reset_build. The skills are part
+   * of the scope because a node that grants a skill (Radiant Crusade) adds or
+   * drops a socket group when it changes: a tree restore alone brings the
+   * group back with default fields and loses a main socket group pointing at
+   * it.
    */
   /** Skills last: the tree restore re-adds a granted group, the skills restore gives it its fields back. */
   private async restoreTreeAndSkillsUnlocked(tree: TreeSnapshot, skills: SkillsSnapshot): Promise<void> {
@@ -2544,10 +2595,12 @@ export class BuildSession {
     const skills = await this.snapshotSkillsUnlocked();
     // Skills last: the tree restore re-adds a granted group, the skills restore gives it its fields back.
     const restore = (): Promise<void> => this.restoreTreeAndSkillsUnlocked(tree, skills);
-    const result = await probeThenRestore(() => fn(restore), restore);
-    const diff = fingerprintDiff(before, await committedFingerprint(deps));
-    if (diff !== null) throw new Error(`${tool}: restoring the build afterwards was not exact (${diff}); call reset_build`);
-    return result;
+    // Checked whether `fn` succeeded or not: its own error is only reported as is on an unchanged build.
+    return probeThenRestore(() => fn(restore), async () => {
+      await restore();
+      const diff = fingerprintDiff(before, await committedFingerprint(deps));
+      if (diff !== null) throw new Error(`${tool}: restoring the build afterwards was not exact (${diff}); call reset_build`);
+    });
   }
 
   /**

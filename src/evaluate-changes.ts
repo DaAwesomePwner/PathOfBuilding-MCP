@@ -357,7 +357,7 @@ export async function evaluateChanges(session: BuildSession, input: EvaluateChan
 // Tool registration
 // ---------------------------------------------------------------------------
 
-const nodeRef = z.union([z.number().int(), z.string().min(1)]);
+export const nodeRef = z.union([z.number().int(), z.string().min(1)]);
 const groupIndex = z.number().int().min(1);
 export const gemLevel = z.number().int().min(1).max(40);
 export const gemQuality = z.number().int().min(0).max(40);
@@ -390,16 +390,16 @@ const gemChange = z.discriminatedUnion('op', [
 
 /** A mastery and the effect to choose on it (variants, allocate_nodes). */
 export const masteryChoiceSchema = z.strictObject({
-  node: nodeRef.describe('Id or name; for a second mastery of the same name pass its id.'),
+  node: nodeRef.describe('Id or name (id for a second one of the same name).'),
   effect: z
     .union([z.number().int(), z.string().min(1).max(MAX_LABEL * 3)])
-    .describe('Effect id (from get_passive_tree `masteries`) or its text.'),
+    .describe('Effect id (get_passive_tree `masteries`) or its text.'),
 });
 
 export const masteriesSchema = z
   .array(masteryChoiceSchema)
   .max(MAX_VARIANT_MASTERIES)
-  .describe('[PoE1 only] Masteries to allocate, or to give another effect. Each effect only once.');
+  .describe('[PoE1 only] Masteries to allocate or give another effect; each effect only once.');
 
 export const mainSkillSchema = z
   .strictObject({
@@ -417,7 +417,7 @@ export const flasksSchema = z
     }),
   )
   .max(5)
-  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"). Equipping into a slot needs it on.');
+  .describe('Turn slots ("Flask 1", PoE2 also "Charm 1") on or off; an item put in one needs it on.');
 
 export const weightsSchema = z
   .record(z.string().min(1), z.number().finite())
@@ -425,8 +425,8 @@ export const weightsSchema = z
 
 export const variantSchema = z.strictObject({
   label: z.string().max(MAX_LABEL).optional(),
-  allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or unique names, each with its shortest path; not masteries.'),
-  deallocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or unique names; nodes that depend on them go too.'),
+  allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or unique names, with their shortest paths; no masteries.'),
+  deallocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or unique names; dependent nodes go too.'),
   items: z
     .array(
       z.strictObject({
@@ -438,12 +438,12 @@ export const variantSchema = z.strictObject({
     )
     .max(MAX_VARIANT_ITEMS)
     .optional()
-    .describe('{slot, itemText} equips (text as for swap_item), {slot, unequip: true} empties the slot.'),
+    .describe('{slot, itemText} equips (text as for swap_item), {slot, unequip: true} empties.'),
   gems: z
     .array(gemChange)
     .max(MAX_VARIANT_GEMS)
     .optional()
-    .describe('1-based group and index from list_skill_groups; each change sees the ones before it.'),
+    .describe('`group`, `index` from list_skill_groups; each change sees those before it.'),
   config: z
     .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
     .refine((options) => Object.keys(options).length <= MAX_VARIANT_CONFIG_KEYS, {
@@ -466,7 +466,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
       description:
         `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of changes), ranked by a stat or weighted \`objective\`. The build is not changed. Keep one with apply_changes. ` +
         'For ideas: find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
-        'Rows: `delta` is the change of each stat, `value` the ranked stat (read it with `mainSkill`: `delta` is against the current main skill). `ignoredMods`: item lines not counted; `emptied`: other slots cleared. ' +
+        'Rows: `delta` is the change of each stat, `value` the ranked stat (use it with `mainSkill`: `delta` is against the current main skill). `ignoredMods`: item lines not counted; `emptied`: other slots cleared. ' +
         `\`fallback\`: a slower full recalculation (\`fallbackReason\`: tree jewels, granted skills, mastery + nodes), at most ${MAX_FALLBACK_VARIANTS} per call.`,
       inputSchema: {
         variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS),
@@ -475,14 +475,14 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           .min(1)
           .max(MAX_EVALUATE_STATS)
           .optional()
-          .describe(`Stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}); unknown keys give null.`),
+          .describe('Stat keys to report (default CombinedDPS, TotalEHP, Life, EnergyShield, Mana, the four resistances, e.g. FireResist); unknown keys give null.'),
         rankBy: z.string().min(1).optional().describe('Default CombinedDPS.'),
         order: z.enum(['desc', 'asc']).optional().describe('Default "desc".'),
         objective: z
           .strictObject({
             weights: weightsSchema
               .describe('E.g. {"CombinedDPS":1,"TotalEHP":0.5}; negative penalises.'),
-            mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): change / |current value|, so a stat near 0 dominates and one at 0 is ignored; "absolute": the plain change.'),
+            mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): change / |current value|: near 0 a stat dominates, at 0 it is ignored; "absolute": the plain change.'),
           })
           .optional()
           .describe('Weighted sum of changes (`score`) instead of `rankBy`.'),
@@ -498,7 +498,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           )
           .max(MAX_CONSTRAINTS)
           .optional()
-          .describe('Limits on the stat or its change (Delta). Rows that break one come later, with `violates`.'),
+          .describe('Limits on the stat or its change (Delta). Rows that break one come last, with `violates`.'),
         onlyPassing: z.boolean().optional().describe('Leave out rows that break a constraint.'),
       },
     },

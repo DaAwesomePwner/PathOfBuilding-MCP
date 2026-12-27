@@ -24,6 +24,7 @@ import { registerCompareBuilds } from './compare-builds.js';
 import { masteriesSchema, registerEvaluateChanges } from './evaluate-changes.js';
 import { registerItemDataTools } from './item-data.js';
 import { registerSlotSearch } from './slot-search.js';
+import { registerTreeMap } from './tree-map.js';
 import { registerTreePlanTools } from './tree-plan.js';
 import type { ProbeMasteryChoice } from './probe.js';
 import { createPathPrompt, registerEngineTools } from './engine-tools.js';
@@ -156,6 +157,7 @@ registerEvaluateChanges(tools);
 registerItemDataTools(tools);
 registerSlotSearch(tools);
 registerTreePlanTools(tools);
+registerTreeMap(tools);
 registerCompareBuilds(tools);
 // list_samples (a plain tool) reads each game's engine version from its own engine.
 registerCommunitySamples(tools, (g) => engines.get(g));
@@ -165,7 +167,7 @@ tools.engine<{ source: string }>(
   'load_build',
   {
     description:
-      'Load a build from a Path of Building code, a pobb.in or pastebin URL, or XML. It replaces the loaded build and clears undo history. To start from nothing use new_build. ' +
+      'Load a build from a Path of Building code, a pobb.in or pastebin URL, or XML, replacing the loaded build and its undo history. To start from nothing use new_build. ' +
       'PoE2: read `campaign` in the reply (quest rewards that are off or not chosen, resistance penalty) before advising on resistances.',
     inputSchema: {
       source: z
@@ -195,8 +197,8 @@ tools.engine<{ className?: string; ascendancy?: string; secondaryAscendancy?: st
   'new_build',
   {
     description:
-      'Start a blank build (no passives, items or skills) with the class, ascendancy and level given. It replaces the loaded build and clears undo history; reset_build returns to the blank build. ' +
-      'Then add passives with allocate_nodes, skills with create_socket_group, items with swap_item and settings with set_config.',
+      'Start a blank build (no passives, items or skills), replacing the loaded build and its undo history; reset_build returns to the blank build. ' +
+      'Then fill it with allocate_nodes, create_socket_group, swap_item and set_config.',
     inputSchema: {
       className: z.string().min(1).max(30).optional().describe('E.g. "Witch". Not needed with `ascendancy`.'),
       ascendancy: z.string().min(1).max(60).optional().describe('E.g. "Elementalist" (default: none).'),
@@ -238,7 +240,7 @@ tools.engine<{
   {
     description:
       'Calculated stats of the loaded build by category, without zeros; or, with `stats`, exactly those Path of Building output keys. ' +
-      'DPS is for the main skill (FullDPS: the skills the build counts in it) under the current config of enemy, charges and buffs: use it to compare, not as the damage seen in the game. PoE2: campaign rewards that are switched on are already included.',
+      'DPS is for the main skill (FullDPS: the skills the build counts in it) under the current config (enemy, charges, buffs): use it to compare, not as in-game damage. PoE2: includes campaign rewards that are on.',
     inputSchema: {
       categories: z
         .array(z.enum(CATEGORY_NAMES))
@@ -268,9 +270,9 @@ tools.engine<{ skillIndex?: number }>(
   'get_skill_breakdown',
   {
     description:
-      'Gems of one socket group with level and quality, plus its DPS stats when it is the main skill group (for the DPS of another group use evaluate_changes `mainSkill`). ' +
+      'Gems of one socket group, plus its DPS stats when it is the main skill group (for the DPS of another group use evaluate_changes `mainSkill`). ' +
       '`calcs`: how that DPS comes about: gem level and its cap, factors per damage channel (hit, dot) and type, enemy, curses, buffs, PoE2 Affinities. ' +
-      'PoE2: a support marked `superseded` does nothing, as a later one of its family replaces it.',
+      'PoE2: a `superseded` support does nothing, as a later one of its family replaces it.',
     inputSchema: {
       skillIndex: z
         .number()
@@ -316,7 +318,7 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
   {
     description:
       'List the equipped items by slot: rarity, base, mods with their values (`range`: what the mod can roll), quality, item level, sockets. ' +
-      'Read each `note`: an item can count for nothing where it is (flask or charm slot turned off, weapon set not in use, tree socket not allocated). ' +
+      'Read each `note`: an item can count for nothing where it is (flask or charm slot off, weapon set not in use, tree socket not allocated). ' +
       '`effectiveWeaponSet` is the weapon set that counts; set_weapon_set changes it, but on PoE2 the main skill can override it.',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives every field and the item text.'),
@@ -384,7 +386,7 @@ tools.engine<Record<string, never>>(
   'list_valid_slots',
   {
     description:
-      'List the slot names other tools take, and whether each is occupied, including abyssal and gear jewel sockets of the equipped items and passive-tree jewel sockets ("Jewel <nodeId>"). ' +
+      'List the slot names other tools take and whether each is occupied, abyssal, gear jewel and passive-tree jewel sockets ("Jewel <nodeId>") included. ' +
       'An item counts for nothing in a slot with `active: false` or `allocated: false`. PoE2: Flask 1 takes life flasks, Flask 2 mana flasks.',
     inputSchema: {},
   },
@@ -398,7 +400,7 @@ tools.engine<{ slot: string }>(
   'get_item_in_slot',
   {
     description:
-      'The item in one slot: `item.raw` is the full text to use in other tools, the mod lines are in `item.implicits`, `item.explicits` and `item.enchants`. `empty: true` when there is none.',
+      'The item in one slot, with its mod lines; `item.raw` is the full text to use in other tools. `empty: true` when there is none.',
     inputSchema: {
       slot: z.string().min(1).describe('E.g. "Ring 1", "Body Armour".'),
     },
@@ -421,13 +423,13 @@ tools.engine<{ slot: string; itemText: string }>(
     description:
       'Equip an item and return the stat change. Changes the build; undo_last_change reverts it. To try items first use compare_items. ' +
       'Get the text from get_item_text or build_item, or from the user. `ignoredMods`: item lines Path of Building does not count. ' +
-      'Pass on `note`: the item may count for nothing where it is (slot turned off, tree socket not allocated, weapon set not in use).',
+      'Pass on `note`: the item may count for nothing where it is (slot off, tree socket not allocated, weapon set not in use).',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
       itemText: z
         .string()
         .min(1)
-        .describe('Full item text in Path of Building format, with its "Rarity:" line, name, base and mods. Viscera text copied from the game needs no "Rarity:" line.'),
+        .describe('Full item text in Path of Building format: "Rarity:" line (not for Viscera copied from the game), name, base, mods.'),
     },
   },
   async ({ slot, itemText }, session) => {
@@ -458,7 +460,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      'Compare 2-5 items you have the text of against the item equipped in one slot. The build is not changed. Keep one with swap_item. To rank all uniques use find_best_for_slot; to combine item, gem and passive changes use evaluate_changes. ' +
+      'Compare 2-5 items you have the text of against the one equipped in a slot. The build is not changed. Keep one with swap_item. To rank all uniques use find_best_for_slot; to combine kinds of changes evaluate_changes. ' +
       '`ignoredMods`: item lines Path of Building does not count.',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
@@ -470,7 +472,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
       activate: z
         .boolean()
         .optional()
-        .describe('Needed for a flask or charm slot that is off: compare as if it were on (set_flask_active turns it on).'),
+        .describe('Needed for a flask or charm slot that is off: compare as if it were on.'),
     },
   },
   async ({ slot, items, activate }, session) => {
@@ -487,7 +489,7 @@ tools.engine<Record<string, never>>(
   'undo_last_change',
   {
     description:
-      'Undo the last change made to the build, one step per call, and return the stats. An undone change cannot be redone. load_build, new_build and reset_build cannot be undone.',
+      'Undo the last change to the build, one per call, and return the stats. There is no redo. load_build, new_build and reset_build cannot be undone.',
     inputSchema: {},
   },
   async (_args, session) => {
@@ -532,8 +534,8 @@ tools.engine<{ detail?: 'summary' | 'full'; nodes?: Array<string | number>; mast
   {
     description:
       'Passive tree of the build: point counts, class, keystones and notables with their stats, and every allocated node with its id. ' +
-      'With `nodes`: what those passives do, allocated or not (`nodeLookup`: stats, anoint recipe, options); the lists of allocated nodes, keystones and notables are then left out unless `detail` is "full". ' +
-      'With `masteries`: the effects each of those masteries offers, with the effect ids other tools take (`takenBy`: already chosen on another mastery). PoE2: points per weapon set, and the attribute or option chosen on nodes.',
+      'With `nodes`: only what those passives do, allocated or not (`nodeLookup`: stats, anoint recipe, options), unless `detail` is "full". ' +
+      'With `masteries`: the effects each of those masteries offers, with the effect ids other tools take (`takenBy`: chosen on another mastery). PoE2: points per weapon set, and the attribute or option chosen on nodes.',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives the stats of every node.'),
       nodes: z
@@ -560,7 +562,7 @@ tools.engine<Record<string, never>>(
   'convert_tree_to_latest',
   {
     description:
-      "Move a build saved on an old league's passive tree to the latest tree, so that node advice fits the current league. Changes the build; undo_last_change reverts it. " +
+      "Move a build saved on an old league's passive tree to the latest tree, so node advice fits the current league. Changes the build; undo_last_change reverts it. " +
       'Tell the user what the new tree dropped: nodes, mastery effects, tattoos, attribute choices.',
     inputSchema: {},
   },
@@ -593,18 +595,18 @@ tools.engine<{
   'simulate_passive_change',
   {
     description:
-      'Stat change of allocating and deallocating passive nodes, all as one change. The build is not changed. To keep it pass the same node arguments as `variant` to apply_changes (`game` stays outside `variant`). To compare several alternatives use evaluate_changes; to search for nodes use find_best_next_nodes.',
+      'Stat change of allocating and deallocating passive nodes, all as one change. The build is not changed. To keep it pass the same node arguments as `variant` to apply_changes (`game` outside it). For alternatives use evaluate_changes; to search for nodes find_best_next_nodes.',
     inputSchema: {
       allocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Node ids or unique names, each with its shortest path.'),
+        .describe('Node ids or unique names, with their shortest paths.'),
       deallocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Allocated node ids or names; nodes that depend on them go too.'),
+        .describe('Allocated node ids or names; dependent nodes go too.'),
       weaponSet: weaponSetArg.optional(),
       attribute: attributeArg.optional(),
       attributes: attributesArg(true).optional(),
@@ -690,7 +692,7 @@ tools.engine<{
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Node ids or unique names, each with its shortest path.'),
+        .describe('Node ids or unique names, with their shortest paths.'),
       masteries: masteriesSchema.optional(),
       weaponSet: weaponSetArg.optional(),
       attribute: attributeArg.optional(),
@@ -705,10 +707,10 @@ tools.engine<{ nodes: Array<string | number> }>(
   'deallocate_nodes',
   {
     description:
-      'Remove passive nodes, each with the nodes that depend on it. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
+      'Remove passive nodes, each with its dependent nodes. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
       'If one node is refused, nothing changes.',
     inputSchema: {
-      nodes: nodeRefsSchema.describe('Allocated node ids or names; nodes that depend on them go too.'),
+      nodes: nodeRefsSchema.describe('Allocated node ids or names; dependent nodes go too.'),
     },
   },
   async ({ nodes }, session) => treeEditResponse(await session.deallocateNodes(nodes), 'deallocated', session.game),
@@ -731,8 +733,8 @@ tools.engine<{
   'find_best_next_nodes',
   {
     description:
-      'Rank unallocated passive nodes by what one stat gains from each, path included. The build is not changed. Keep one with allocate_nodes (PoE2: with the same `weaponSet` and `attribute`; if the row has an `attribute`, give it for that node in `attributes`). To spend several points use plan_passive_points: gains of separate nodes do not add up. ' +
-      '`tradeoffs` are losses in other stats. Ascendancy nodes and masteries are left out, and nodes in `skipped` were not measured.',
+      'Rank unallocated passive nodes by what one stat gains from each, path included. The build is not changed. Keep one with allocate_nodes (PoE2: with the same `weaponSet` and `attribute`; the `attribute` of a row goes in `attributes`). To spend several points use plan_passive_points: gains of separate nodes do not add up. ' +
+      '`tradeoffs` are losses in other stats. Ascendancy nodes and masteries are left out; nodes in `skipped` were not measured.',
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Default 10.'),
       optimizeFor: z
@@ -786,8 +788,8 @@ tools.engine<{ count?: number; optimizeFor?: string; rankBy?: 'perPoint' | 'tota
   'find_worst_allocated_nodes',
   {
     description:
-      'Rank allocated passive nodes by how little one stat loses without them, each removed with the nodes that depend on it. The build is not changed. Remove one with deallocate_nodes. ' +
-      'Ascendancy nodes, masteries and sockets with a jewel are left out; nodes in `skipped` were not measured, so one of them can still be the worst.',
+      'Rank allocated passive nodes by how little one stat loses without them, each removed with its dependent nodes. The build is not changed. Remove one with deallocate_nodes. ' +
+      'Ascendancy nodes, masteries and sockets with a jewel are left out; one in `skipped` was not measured and can still be the worst.',
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Default 10.'),
       optimizeFor: z
@@ -815,7 +817,7 @@ tools.engine<{ keystone: string }>(
   'evaluate_keystone',
   {
     description:
-      'Full stat change of adding a keystone with its path or, if it is allocated, of removing it with the nodes that depend on it. The build is not changed.',
+      'Full stat change of adding a keystone with its path or, if it is allocated, of removing it with its dependent nodes. The build is not changed.',
     inputSchema: {
       keystone: z
         .string()
@@ -864,8 +866,8 @@ tools.engine<{ detail?: 'summary' | 'full' }>(
   'list_skill_groups',
   {
     description:
-      'List the socket groups with their slot, gems, levels and quality, and which one is the main skill. Other tools take the group index and gem `index` given here (both 1-based). ' +
-      'PoE2: a group with `source` is granted (by an item or passive, or the Default Attack) and its gems cannot be changed; a support marked `superseded` does nothing, as a later one of its family replaces it. Pass on `warnings`.',
+      'List the socket groups with slot, gems, levels and quality, and which is the main skill. Other tools take the group and gem `index` given here (1-based). ' +
+      'PoE2: a group with `source` is granted (item, passive, Default Attack) and its gems cannot be changed; a `superseded` support does nothing, as a later one of its family replaces it. Pass on `warnings`.',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives every gem field.'),
     },
@@ -892,7 +894,7 @@ tools.engine<{ name: string }>(
   {
     description:
       'What a gem does: description, stat lines at its natural maximum level (quality 0), tags, requirements, active or support. ' +
-      'Also finds skills only an item or a passive grants (`grantedSkill`, `grantedBy`; stats at `statsLevel` where given); those are no gems, so no other tool can socket them. ' +
+      'Also finds skills only an item or a passive grants (`grantedSkill`, `grantedBy`; stats at `statsLevel` where given); no tool can socket those. ' +
       'PoE2: also the support family (only one support of a family works in a group), stat sets and Spirit reservation.',
     inputSchema: {
       name: z.string().min(1).describe('Name or abbreviation ("Mlts" finds Multistrike); for a granted skill its exact name or effect id.'),
@@ -953,8 +955,8 @@ tools.engine<{ skillGroupIndex: number; candidates: string[] }>(
   'compare_supports',
   {
     description:
-      'Find the weakest support in a socket group and rank up to 10 replacements for it by CombinedDPS alone (level 20, quality 20; PoE2: their one level, quality 0). The build is not changed. To search all supports use find_optimal_links. ' +
-      "The DPS is always the main skill's: for another group use set_main_skill first. PoE2: a candidate of a family already in the group is tried in the place of that support (`replaces`), not of the weakest.",
+      'Find the weakest support in a socket group and rank up to 10 replacements by CombinedDPS alone (level 20, quality 20; PoE2: their one level, quality 0). The build is not changed. To search all supports use find_optimal_links. ' +
+      "The DPS is always the main skill's: for another group use set_main_skill first. PoE2: a candidate of a family already in the group is tried in that support's place (`replaces`), not the weakest's.",
     inputSchema: {
       skillGroupIndex: z.number().int().positive().describe('1-based, from list_skill_groups.'),
       candidates: z
@@ -993,9 +995,9 @@ tools.engine<{ activeSkill: string; availableSlots: number; constraints?: string
   'find_optimal_links',
   {
     description:
-      'Search all supports that fit a skill for the combination with the most DPS, in the group that holds the skill, else in the main group. The build is not changed. To rank a few supports use compare_supports. ' +
+      'Search all supports that fit a skill for the combination with the most DPS, in the group of the skill, else the main group. The build is not changed. To rank a few supports use compare_supports. ' +
       "DPS alone decides: pass on `warnings` and `fasterAlternative` (the winner can make the skill much slower) and check `statChanges`. `baselineDPS` is the skill as it is now, or another skill's when `note` says so. " +
-      'Supports count at their natural maximum level (at most 20), quality 20; PoE2: their one level, quality 0. PoE2: `lineageConflict` names lineage supports another group already uses.',
+      'Supports count at their natural maximum level (at most 20), quality 20; PoE2: their one level, quality 0, and `lineageConflict` names lineage supports another group uses.',
     inputSchema: {
       activeSkill: z.string().min(1).describe('E.g. "Vortex".'),
       availableSlots: z
@@ -1053,7 +1055,7 @@ tools.engine<{ options?: Record<string, boolean | number | string>; enableFixedC
         .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
         .optional()
         .describe('Keys and values from get_config, e.g. {"enemyIsBoss":"Pinnacle","usePowerCharges":true}.'),
-      enableFixedCampaignRewards: z.boolean().optional().describe('[PoE2 only] Turn on every fixed campaign reward that is off. Rewards with a choice and the resistance penalty stay as they are unless `options` sets them.'),
+      enableFixedCampaignRewards: z.boolean().optional().describe('[PoE2 only] Turn on every fixed campaign reward that is off. Rewards with a choice and the resistance penalty need `options`.'),
     },
   },
   async ({ options, enableFixedCampaignRewards }, session) => {
@@ -1070,7 +1072,7 @@ tools.plain<{ game?: Game }>(
   'list_scenarios',
   {
     description:
-      'List the combat presets that simulate_scenario and compare_scenarios take, with the config options each sets, per game.',
+      'List the combat presets of simulate_scenario and compare_scenarios, with the config options each sets.',
     inputSchema: {
       game: z.enum(['poe1', 'poe2']).optional().describe('Default: both games.'),
     },
@@ -1089,7 +1091,7 @@ tools.engine<{ scenario: string }>(
   'simulate_scenario',
   {
     description:
-      'Stats of the build under one combat preset (list_scenarios shows what each sets), against its current config. The build is not changed.',
+      'Stats of the build under one combat preset of list_scenarios, against its current config. The build is not changed.',
     inputSchema: {
       scenario: z
         .enum(SCENARIO_NAMES)
@@ -1112,7 +1114,7 @@ tools.engine<{ scenarios: string[] }>(
   'compare_scenarios',
   {
     description:
-      'Stats of the build under 2-6 combat presets side by side, each applied alone to the current config. The build is not changed.',
+      'Stats of the build under 2-6 combat presets, each applied alone to the current config. The build is not changed.',
     inputSchema: {
       scenarios: z
         .array(z.enum(SCENARIO_NAMES))
@@ -1136,8 +1138,8 @@ tools.engine<{ buffs: Record<string, boolean | number | string> }>(
   'toggle_buffs',
   {
     description:
-      'Stat change of turning buffs, charges or enemy conditions on or off. The build is not changed. Keep it with set_config (which takes config keys, not these names). ' +
-      'Names: powerCharges, frenzyCharges, enduranceCharges, onslaught, unholyMight, shocked, chilled (your own), flasks (the "while using a flask" condition; for the flasks themselves see set_flask_active), PoE1 fortify. Config keys work too. ' +
+      'Stat change of turning buffs, charges or enemy conditions on or off. The build is not changed. Keep it with set_config (by config key, not these names). ' +
+      'Names: powerCharges, frenzyCharges, enduranceCharges, onslaught, unholyMight, shocked, chilled (your own), flasks (the "while using a flask" condition; the flasks themselves: set_flask_active), PoE1 fortify. Config keys work too. ' +
       'PoE2 also: charms, enemyShocked, enemyChilled, enemyFrozen, electrocuted, armourBreak, brokenArmour (amount), fireExposure, coldExposure, lightningExposure, enemyDazed, enemyHeavyStunned, enemyIntimidated, enemyCrushed, elusive, tailwind, rage, fullLife, enemyFullLife.',
     inputSchema: {
       buffs: z
@@ -1159,8 +1161,8 @@ tools.engine<{ focus?: 'defense' | 'offense' | 'qol' | 'balance' }>(
   'diagnose_build',
   {
     description:
-      'Check the build against fixed rules (resistances, EHP, crit and hit chance, gem levels, missing utility skills; PoE2 also Spirit, campaign rewards, weapon sets) and list the problems with severity and a suggestion. ' +
-      'An empty list means these rules found nothing, not that the build cannot improve: suggest_upgrades measures that. The build is not changed.',
+      'Check the build against fixed rules (resistances, EHP, crit and hit chance, gem levels, utility skills; PoE2 also Spirit, campaign rewards, weapon sets): problems with severity and suggestion. ' +
+      'An empty list does not mean that the build cannot improve: suggest_upgrades measures that. The build is not changed.',
     inputSchema: {
       focus: z
         .enum(['defense', 'offense', 'qol', 'balance'])
@@ -1179,10 +1181,10 @@ tools.engine<{ slot?: string; modSlots?: number }>(
   {
     description:
       'Rank the item slots of the build by what a realistic better item would add in DPS and EHP. The build is not changed. ' +
-      '`gain` compares the present item with an estimated good rare on the same base (`benchmark`). It is an estimate, not an item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is already as good. ' +
-      '`priority: null` means not ranked, not unimportant (flasks, charms, limbs, grafts, Viscera, empty jewel sockets; `note` says why). `suggestedMods` weights are per 1 point of the mod, so a mod with a small weight but large rolls can be worth more.',
+      '`gain` compares the present item with an estimated good rare on the same base (`benchmark`). It is no item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is as good. ' +
+      '`priority: null` means not ranked, not unimportant (flasks, charms, limbs, grafts, Viscera, empty jewel sockets; `note` says why). `suggestedMods` weights are per 1 point of the mod, so a small weight with large rolls can be worth more.',
     inputSchema: {
-      slot: z.string().optional().describe('Only this slot, as list_valid_slots names it: also gives the item text of the benchmark, and estimates an empty jewel socket.'),
+      slot: z.string().optional().describe('Only this slot, as list_valid_slots names it: also gives the item text of the benchmark and estimates an empty jewel socket.'),
       modSlots: z.number().int().min(0).max(10).optional()
         .describe(`How many of the top slots get suggestedMods (default ${DEFAULT_MOD_SLOTS}; about 1 s each).`),
     },
@@ -1226,7 +1228,7 @@ tools.engine<{ format?: 'summary' | 'xml' | 'code' }>(
   'export_build',
   {
     description:
-      'Export the build as a text summary, as Path of Building XML, or as an import code the user can paste into Path of Building.',
+      'Export the build as a text summary, Path of Building XML, or an import code to paste into Path of Building.',
     inputSchema: {
       format: z.enum(['summary', 'xml', 'code']).optional().describe('Default "summary".'),
     },
@@ -1241,7 +1243,7 @@ tools.engine<{ action: 'take' | 'compare' | 'list'; label?: string; labelA?: str
   'snapshot_and_compare',
   {
     description:
-      'Save the current stats under a label, list the labels, or compare two, to follow the effect of several changes. It saves stats only and cannot bring a build back.',
+      'Save the current stats under a label, list the labels, or compare two, to follow several changes. Stats only: it cannot bring a build back.',
     inputSchema: {
       action: z.enum(['take', 'compare', 'list']),
       label: z.string().optional().describe('For "take".'),
@@ -1279,7 +1281,7 @@ tools.engine<Record<string, never>>(
   'reset_build',
   {
     description:
-      'Return to the build as it was loaded or created, dropping every change since. Undo history is cleared, so this cannot be undone.',
+      'Return to the build as it was loaded or created, dropping every change and the undo history; this cannot be undone.',
     inputSchema: {},
   },
   async (_args, session) => {

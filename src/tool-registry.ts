@@ -22,6 +22,25 @@ export function textResponse(payload: unknown): ToolResponse {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
 }
 
+/**
+ * Leaves the +-2^53 bounds that Zod writes for an integer without bounds of
+ * its own out of the JSON schema: up to 57 characters each, in every client's
+ * model context, that say nothing. Arguments are checked as before.
+ */
+function dropIntegerBounds(type: unknown): void {
+  if (type instanceof z.ZodOptional) dropIntegerBounds(type.unwrap());
+  else if (type instanceof z.ZodArray) dropIntegerBounds(type.element);
+  else if (type instanceof z.ZodUnion) type.options.forEach(dropIntegerBounds);
+  else if (type instanceof z.ZodObject) Object.values(type.shape).forEach(dropIntegerBounds);
+  else if (type instanceof z.ZodNumber) {
+    const unbounded = {
+      ...(type.minValue === Number.MIN_SAFE_INTEGER ? { minimum: undefined } : {}),
+      ...(type.maxValue === Number.MAX_SAFE_INTEGER ? { maximum: undefined } : {}),
+    };
+    if (Object.keys(unbounded).length > 0) z.globalRegistry.add(type, { ...z.globalRegistry.get(type), ...unbounded });
+  }
+}
+
 /** Never changes the build, the engine or the session: what-if, read and lookup tools. */
 const READ_ONLY: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 /** Changes the build in a way undo_last_change reverts. */
@@ -86,6 +105,8 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
   // Steps / respec applied to a temporary tree and restored exactly.
   plan_passive_points: READ_ONLY,
   plan_respec: READ_ONLY,
+  // Proposals applied to a temporary tree and restored exactly; `render: "file"` saves a map in the config dir.
+  preview_passive_tree: READ_ONLY,
   evaluate_keystone: READ_ONLY,
   swap_gem: READ_ONLY,
   compare_supports: READ_ONLY,
@@ -145,6 +166,7 @@ export const TOOL_GAMES: Record<string, ToolGames> = {
   find_worst_allocated_nodes: 'both',
   plan_passive_points: 'both',
   plan_respec: 'both',
+  preview_passive_tree: 'both',
   evaluate_keystone: 'both',
   convert_tree_to_latest: 'both',
   set_character_level: 'both',
@@ -410,6 +432,7 @@ export function createToolRegistrar(server: McpServer, engines: EngineRegistry, 
     const annotations = TOOL_ANNOTATIONS[name];
     // Strict: an argument the tool does not have is refused by the SDK, naming it, before anything runs.
     const full = { ...tagged(name, schema), inputSchema: z.strictObject(schema.inputSchema) };
+    dropIntegerBounds(full.inputSchema);
     server.registerTool(name, annotations ? { ...full, annotations } : full, async (args: unknown) => {
       try {
         return toResponse(await run(args));
