@@ -283,6 +283,11 @@ arr(G.focusResolved).forEach(function (f) { arr(f.ids).forEach(function (id) { f
 function sideOf(n, on) {
   return { on: on, ws: n && n.weaponSet || 0, attribute: n && n.attribute, choice: n && n.choice, effect: n && n.effect };
 }
+// Copies what "from" knows: a field it leaves out never clears one already known.
+function fill(side, from) {
+  for (var k in from) if (from[k] != null) side[k] = from[k];
+  return side;
+}
 // One mark per node that is allocated before or after the proposal, or that the graph lists.
 function buildModel(p) {
   var marks = new Map(), text = new Map(), missing = 0;
@@ -303,10 +308,15 @@ function buildModel(p) {
         var m = mark(id), side = { weaponSet: c.weaponSet };
         m.before = sideOf(side, true); m.after = sideOf(side, true);
         m.before.vague = m.after.vague = !num(c.weaponSet);
+        m.fromCluster = true;
       });
     });
   }
   allocatedIn(G.clusters);
+  // A node known from the proposal alone carries its new value on both sides; without a "from" the old one is unknown.
+  function setBefore(m, key, from, to) {
+    if (from != null || (!graphNodes.has(m.id) && m.before[key] === to)) m.before[key] = from;
+  }
   var added = new Map(), removed = new Map();
   arr(p && p.added).forEach(function (n) { added.set(n.id, n); });
   arr(p && p.removed).forEach(function (n) { removed.set(n.id, n); });
@@ -315,11 +325,18 @@ function buildModel(p) {
     text.set(n.id, described(n));
     if (graphNodes.has(n.id)) return;
     var m = mark(n.id), on = !!n.allocated && !added.has(n.id);
-    m.node = n; m.before = sideOf(n, on); m.after = sideOf(n, on);
+    m.node = n; m.after = sideOf(n, on);
+    // A refunded node's record is what is left of it afterwards: the cluster still knows more about before.
+    if (m.fromCluster && !on && removed.has(n.id)) return;
+    m.before = sideOf(n, on); m.fromCluster = false;
   });
   removed.forEach(function (c) {
     var m = mark(c.id);
-    m.before = Object.assign(sideOf(c, true), m.before.on ? m.before : {});
+    // The graph's record of the node wins over the refund's, the refund's over a cluster's, which knows the weapon set at most.
+    if (m.before.on && m.fromCluster) {
+      m.before = fill(m.before, { attribute: c.attribute, choice: c.choice, effect: c.effect, ws: c.weaponSet });
+      m.before.vague = false;
+    } else m.before = fill(sideOf(c, true), m.before.on ? m.before : null);
     m.after = sideOf(null, false); m.change = c; m.state = 'removed';
   });
   added.forEach(function (c) {
@@ -329,17 +346,19 @@ function buildModel(p) {
   });
   arr(p && p.weaponSetChanged).forEach(function (c) {
     var m = mark(c.id);
-    m.before.on = m.after.on = true; m.before.ws = c.from; m.after.ws = c.to; m.state = 'moved'; m.change = m.change || c;
+    m.before.on = m.after.on = true; m.before.ws = c.from; m.after.ws = c.to; m.before.vague = m.after.vague = false; m.state = 'moved'; m.change = m.change || c;
   });
   arr(p && p.attributeChanged).forEach(function (c) {
     var m = mark(c.id), key = ATTR[c.to] || ATTR[c.from] ? 'attribute' : 'choice';
-    m.before[key] = c.from; m.after[key] = c.to; m.change = m.change || c;
+    setBefore(m, key, c.from, c.to); if (c.to != null) m.after[key] = c.to;
+    m.change = m.change || c;
     if (!m.state) m.state = 'changed';
     m.before.on = m.state !== 'added'; m.after.on = m.state !== 'removed';
   });
   arr(p && p.masteries).forEach(function (c) {
     var m = mark(c.id);
-    m.mastery = c; m.after.effect = c.effect; m.before.effect = c.previousEffect; m.change = m.change || c;
+    m.mastery = c; setBefore(m, 'effect', c.previousEffect, c.effect); if (c.effect != null) m.after.effect = c.effect;
+    m.change = m.change || c;
     if (!m.state) { m.state = 'changed'; m.before.on = m.after.on = true; }
   });
   // The proposal's own record of a node says what it is set to afterwards.
@@ -730,6 +749,12 @@ var PLANS = { added: 'The proposal allocates it', removed: 'The proposal removes
 function sideText(s) { return !s.on ? 'not allocated' : HAS_SETS && !s.vague ? 'allocated (' + setName(s.ws) + ')' : 'allocated'; }
 function arrow(a, b) { return a + ' \u2192 ' + b; }
 function capital(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+// Whether and for how many points an unallocated node can be taken from the current tree.
+function reachText(node) {
+  if (node.legalRefusal) return 'Cannot be allocated now: ' + clean(node.legalRefusal);
+  if (num(node.pathCost)) return 'Reachable for ' + plural(node.pathCost, 'point') + (G.perspectiveWeaponSet ? ' in ' + setName(G.perspectiveWeaponSet) : '');
+  return node.reachable === false ? 'Not reachable from the current tree' : '';
+}
 function facts(id) {
   var n = info.get(id) || {}, t = describe(id), m = model().marks.get(id), node = m && m.node || {}, c = m && m.change || {}, lines = [];
   var kind = t.kind;
@@ -742,15 +767,14 @@ function facts(id) {
     if (m.before.on && m.before.attribute) lines.push('Attribute: ' + attrName(m.before.attribute));
     if (m.before.on && m.before.choice) lines.push('Choice: ' + clean(m.before.choice));
     if (m.before.on && m.before.effect != null) lines.push('Mastery effect ' + m.before.effect);
+    if (!m.before.on) lines.push(reachText(graphNodes.get(id) || {}));
+    if (node.isOnlyWeaponSet) lines.push('Can be allocated in a weapon set only');
+    if (node.isQuestReward) lines.push('Campaign reward, costs no point');
     if (PLANS[m.state]) lines.push(PLANS[m.state]);
   } else {
     var a = sideText(m.before), b = sideText(m.after);
     lines.push(capital(HAS_PROPOSALS && a !== b ? arrow(a, b) : HAS_PROPOSALS && m.before.on ? b + ', kept' : b));
-    if (!m.after.on && !m.before.on) {
-      if (node.legalRefusal) lines.push('Cannot be allocated now: ' + clean(node.legalRefusal));
-      else if (num(node.pathCost)) lines.push('Reachable for ' + plural(node.pathCost, 'point') + (G.perspectiveWeaponSet ? ' in ' + setName(G.perspectiveWeaponSet) : ''));
-      else if (node.reachable === false) lines.push('Not reachable from the current tree');
-    }
+    if (!m.after.on && !m.before.on) lines.push(reachText(node));
     [['attribute', 'Attribute', attrName], ['choice', 'Choice', clean]].forEach(function (f) {
       var was = m.before.on && m.before[f[0]], will = m.after[f[0]] || (m.after.on ? null : was);
       if (was && will && was !== will) lines.push(f[1] + ': ' + arrow(f[2](was), f[2](will)));
