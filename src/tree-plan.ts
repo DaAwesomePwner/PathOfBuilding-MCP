@@ -726,7 +726,7 @@ export function respecResponse(raw: RespecRaw, keys: string[]): Record<string, u
 const nodeRef = z.union([z.number().int(), z.string().min(1)]);
 
 const objectiveSchema = z
-  .object({
+  .strictObject({
     weights: z
       .record(z.string().min(1), z.number().finite())
       .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= 20, { message: '1 to 20 weighted stats' }),
@@ -736,7 +736,7 @@ const objectiveSchema = z
 
 const constraintsSchema = z
   .array(
-    z.object({
+    z.strictObject({
       stat: z.string().min(1),
       min: z.number().finite().optional(),
       max: z.number().finite().optional(),
@@ -762,10 +762,10 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
     'plan_passive_points',
     {
       description:
-        'Plan how to spend several passive points: takes the node with the best gain per point (path included), then searches again from the new tree, until the points are spent or nothing improves. For one step use find_best_next_nodes. ' +
-        'The build is not changed. To keep the plan, pass `applyChanges` to apply_changes. It is a good plan, not proven to be the best one. ' +
+        'Plan how to spend several passive points, one step after the other, each the best gain per point (path included). For one step use find_best_next_nodes. ' +
+        'The build is not changed. To keep the plan, pass `applyChanges` to apply_changes. The plan is good, not proven to be the best. ' +
         'Jewel sockets and ascendancy nodes are left out; `skippedSlow` counts nodes that were not measured. `pointsRemaining.after` below 0: more points than the build has. Pass on `warnings` and `violates`. ' +
-        `Takes about 1 s per step, at most ${PLAN_TIME_BUDGET_MS / 1000} s (\`truncated\`: stopped by time); other calls wait meanwhile.`,
+        `Takes about 1 s per step, at most ${PLAN_TIME_BUDGET_MS / 1000} s (\`truncated\`: stopped by time).`,
       inputSchema: {
         points: z.number().int().min(1).max(MAX_PLAN_POINTS),
         optimizeFor: z.string().min(1).optional().describe('Stat key (default CombinedDPS).'),
@@ -796,7 +796,7 @@ export function registerTreePlanTools(tools: ToolRegistrar): void {
     'plan_respec',
     {
       description:
-        'Plan a respec from the current passive tree to `target`, the full set of nodes to end up with: which nodes to remove and add, the points, and the stat change. The build is not changed. To keep it, pass `applyChanges` to apply_changes. ' +
+        'Plan a respec from the current passive tree to `target`, the full set of nodes to end up with. The build is not changed. To keep it, pass `applyChanges` to apply_changes. ' +
         'Nodes missing from `target` are removed unless they connect kept ones; missing target nodes are added by the shortest paths. ' +
         'New masteries are refused: add them afterwards with allocate_nodes. PoE2: new nodes go on the main tree, new attribute nodes are Strength.',
       inputSchema: {

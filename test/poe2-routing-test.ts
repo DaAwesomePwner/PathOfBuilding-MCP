@@ -551,7 +551,7 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.deepEqual(gameProp?.enum, ['poe1', 'poe2'], 'engine tools get an optional game argument');
   assert.match(
     (gameProp as { description?: string }).description ?? '',
-    /^Default: the active game \(last loaded, created or reset, or given as `game` in an accepted build-changing call\), else PoE1\.$/,
+    /^Default: the active game \(last loaded, or named in a build-changing call\), else PoE1\.$/,
   );
   assert.ok(!(listed.get('test_poe1_edit')!.inputSchema.required ?? []).includes('game'));
   assert.equal((listed.get('list_scenarios')!.inputSchema.properties as Record<string, unknown> | undefined)?.game, undefined, 'plain tools do not');
@@ -681,6 +681,13 @@ async function part1Registrar(luajit: string): Promise<void> {
   assert.deepEqual(JSON.parse(textOf(r)), { status: 'ok' });
   assert.equal(reg.activeGame(), null);
   assert.ok(!existsSync(configFilePath(regEnv)), 'nothing saved while the active game was never set');
+  // An unknown argument is refused before the call is accepted: nothing runs, no switch.
+  const handled = seen.length;
+  r = await call('undo_last_change', { game: 'poe2', steps: 2 });
+  assert.equal((r as ToolResult).isError, true);
+  assert.match(textOf(r), /Unrecognized key: "steps"/);
+  assert.equal(seen.length, handled, 'the handler did not run');
+  assert.equal(reg.activeGame(), null, 'a refused argument does not switch the active game');
   // Build-changing tool with explicit game: active game switches at call entry, even when the call fails.
   r = await call('undo_last_change', { game: 'poe2' });
   assert.equal((r as ToolResult).isError, true);

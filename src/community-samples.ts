@@ -731,12 +731,12 @@ export function registerCommunitySamples(tools: ToolRegistrar, engines: SampleEn
       description:
         'Save community builds in a named sample on disk (created if missing), for community_gap_report. The loaded build is not changed. ' +
         'poe.ninja links are refused: copy the build code with its "Path of Building" button. A sample holds builds of one game: `game`, else the sample\'s, else that of the first build. ' +
-        `Builds that cannot be read are listed in \`failed\`, ones already there in \`duplicates\`; the others are added. At most ${MAX_SAMPLE_BUILDS} builds per sample.`,
+        `Builds that cannot be read are listed in \`failed\`. At most ${MAX_SAMPLE_BUILDS} builds per sample.`,
       inputSchema: {
         sample: sampleName,
         builds: z
           .array(
-            z.object({
+            z.strictObject({
               source: z.string().min(1).describe('As load_build takes it: build code, pobb.in or pastebin URL, or XML.'),
               label: z.string().max(MAX_SAMPLE_LABEL).optional().describe('Short note, e.g. "RF Chieftain #3".'),
             }),

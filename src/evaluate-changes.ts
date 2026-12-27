@@ -75,7 +75,13 @@ export interface EvaluateChangesRow {
   levelChanged?: Array<{ change: number; from: number; to: number }>;
   /** "<slot>: <line>" for item mod lines Path of Building does not count: the row leaves them out. */
   ignoredMods?: string[];
+  /** "<slot> (<item>)" for every other slot the variant's items emptied (an off-hand after a two-hander, an abyssal socket the new item lacks). */
+  emptied?: string[];
+  /** The variant ran as a full recalculation; `fallbackReason` says why (also on a failed row). */
   fallback?: true;
+  fallbackReason?: string;
+  /** Not run (`error` says so too): why it needs a full recalculation, with the call's limit of those used up. */
+  notMeasured?: string;
   error?: string;
   userError?: boolean;
 }
@@ -221,18 +227,25 @@ export function makeScorer(objective: EvaluateObjective, base: Stats): Scorer {
   };
 }
 
+/** A probe result with the slots its items emptied (lua/probe.lua `emptied`). */
+type RowProbeResult = ProbeVariantResult & { emptied?: string[] };
+
 function toRow(
   index: number,
   label: string | undefined,
-  r: ProbeVariantResult,
+  r: RowProbeResult,
   base: Stats,
   keys: string[],
   rankBy: string | undefined,
   extra: { score?: { score: number; unscored: string[] }; violates: string[] },
 ): EvaluateChangesRow {
   const row: EvaluateChangesRow = { index, ...(label !== undefined ? { label } : {}) };
+  const slow = {
+    ...(r.fallback ? { fallback: true as const } : {}),
+    ...(r.fallbackReason !== undefined ? { fallbackReason: r.fallbackReason } : {}),
+  };
   if (r.error !== undefined) {
-    return { ...row, error: r.error, userError: r.userError === true, ...(r.fallback ? { fallback: true as const } : {}) };
+    return { ...row, error: r.error, userError: r.userError === true, ...slow, ...(r.notMeasured !== undefined ? { notMeasured: r.notMeasured } : {}) };
   }
   const delta: Record<string, number | null> = {};
   for (const key of keys) {
@@ -250,7 +263,8 @@ function toRow(
     ...(r.pointsRemoved ? { pointsRemoved: r.pointsRemoved } : {}),
     ...(r.levelChanged && r.levelChanged.length > 0 ? { levelChanged: r.levelChanged } : {}),
     ...(r.ignoredMods ? { ignoredMods: r.ignoredMods } : {}),
-    ...(r.fallback ? { fallback: true as const } : {}),
+    ...(r.emptied && r.emptied.length > 0 ? { emptied: r.emptied } : {}),
+    ...slow,
   };
 }
 
@@ -351,7 +365,7 @@ export const gemQuality = z.number().int().min(0).max(40);
 export const statSetArg = z.union([z.number().int().min(1).max(20), z.string().min(1).max(60)]);
 
 const gemChange = z.discriminatedUnion('op', [
-  z.object({
+  z.strictObject({
     op: z.literal('set'),
     group: groupIndex,
     index: groupIndex,
@@ -360,8 +374,8 @@ const gemChange = z.discriminatedUnion('op', [
     quality: gemQuality.optional(),
     enabled: z.boolean().optional(),
   }),
-  z.object({ op: z.literal('remove'), group: groupIndex, index: groupIndex }),
-  z.object({
+  z.strictObject({ op: z.literal('remove'), group: groupIndex, index: groupIndex }),
+  z.strictObject({
     op: z.literal('add'),
     group: groupIndex,
     name: z.string().min(1),
@@ -371,12 +385,12 @@ const gemChange = z.discriminatedUnion('op', [
     position: groupIndex.optional(),
     statSet: statSetArg.optional().describe('[PoE2 only] Index or label.'),
   }),
-  z.object({ op: z.literal('clear'), group: groupIndex }),
+  z.strictObject({ op: z.literal('clear'), group: groupIndex }),
 ]);
 
 /** A mastery and the effect to choose on it (variants, allocate_nodes). */
-export const masteryChoiceSchema = z.object({
-  node: nodeRef.describe('Id or name: the allocated mastery of that name, else the only one in reach (for a second one pass its id).'),
+export const masteryChoiceSchema = z.strictObject({
+  node: nodeRef.describe('Id or name; for a second mastery of the same name pass its id.'),
   effect: z
     .union([z.number().int(), z.string().min(1).max(MAX_LABEL * 3)])
     .describe('Effect id (from get_passive_tree `masteries`) or its text.'),
@@ -385,37 +399,37 @@ export const masteryChoiceSchema = z.object({
 export const masteriesSchema = z
   .array(masteryChoiceSchema)
   .max(MAX_VARIANT_MASTERIES)
-  .describe('[PoE1 only] Masteries to allocate with an effect, or to give another effect. Each effect only once.');
+  .describe('[PoE1 only] Masteries to allocate, or to give another effect. Each effect only once.');
 
 export const mainSkillSchema = z
-  .object({
+  .strictObject({
     group: groupIndex,
     activeSkill: groupIndex.optional(),
     statSet: statSetArg.optional().describe('[PoE2 only] Index or label.'),
   })
-  .describe('1-based group, and active skill within it, as in set_main_skill (default: unchanged).');
+  .describe('1-based, as in set_main_skill (default: unchanged).');
 
 export const flasksSchema = z
   .array(
-    z.object({
+    z.strictObject({
       slot: z.string().min(1),
       active: z.boolean(),
     }),
   )
   .max(5)
-  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"); an item put in a slot left off is refused. Not the `flasks` buff of toggle_buffs.');
+  .describe('Turn slots on or off ("Flask 1", PoE2 also "Charm 1"). Equipping into a slot needs it on.');
 
 export const weightsSchema = z
   .record(z.string().min(1), z.number().finite())
   .refine((w) => Object.keys(w).length >= 1 && Object.keys(w).length <= MAX_OBJECTIVE_WEIGHTS, { message: `1 to ${MAX_OBJECTIVE_WEIGHTS} weighted stats` });
 
-export const variantSchema = z.object({
+export const variantSchema = z.strictObject({
   label: z.string().max(MAX_LABEL).optional(),
-  allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or names, each with its shortest path; not masteries. A name several nodes share is refused with their ids.'),
-  deallocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or names; nodes that depend on them go too.'),
+  allocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or unique names, each with its shortest path; not masteries.'),
+  deallocate: z.array(nodeRef).max(MAX_VARIANT_NODES).optional().describe('Ids or unique names; nodes that depend on them go too.'),
   items: z
     .array(
-      z.object({
+      z.strictObject({
         slot: z.string().min(1),
         // Checked per variant (validateItemText), so one bad text refuses only its variant.
         itemText: z.string().optional(),
@@ -424,19 +438,19 @@ export const variantSchema = z.object({
     )
     .max(MAX_VARIANT_ITEMS)
     .optional()
-    .describe('{slot, itemText} equips an item (text as for swap_item); {slot, unequip: true} empties the slot.'),
+    .describe('{slot, itemText} equips (text as for swap_item), {slot, unequip: true} empties the slot.'),
   gems: z
     .array(gemChange)
     .max(MAX_VARIANT_GEMS)
     .optional()
-    .describe('Applied in order. group and index are 1-based, from list_skill_groups; each change sees the ones before it.'),
+    .describe('1-based group and index from list_skill_groups; each change sees the ones before it.'),
   config: z
     .record(z.string(), z.union([z.boolean(), z.number(), z.string()]))
     .refine((options) => Object.keys(options).length <= MAX_VARIANT_CONFIG_KEYS, {
       message: `at most ${MAX_VARIANT_CONFIG_KEYS} config keys per variant`,
     })
     .optional()
-    .describe('As set_config `options`, e.g. {"enemyIsBoss":"Pinnacle"}.'),
+    .describe('As set_config `options`.'),
   masteries: masteriesSchema.optional(),
   mainSkill: mainSkillSchema.optional(),
   flasks: flasksSchema.optional(),
@@ -450,10 +464,10 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     'evaluate_changes',
     {
       description:
-        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of tree, item, gem, config and main-skill changes), ranked by one stat or a weighted \`objective\`. The build is not changed; to keep a variant pass it to apply_changes. ` +
-        'To search for ideas use find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
-        'Rows: `delta` is the change of each stat, `value` the ranked stat; a variant with `mainSkill` is still compared with the current main skill: read its `value`. A refused variant comes last with its `error`. `ignoredMods`: item lines that Path of Building does not count. ' +
-        `Variants with tree jewels, granted skills or mastery + nodes are slower (\`fallback\`): at most ${MAX_FALLBACK_VARIANTS} per call.`,
+        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of changes), ranked by a stat or weighted \`objective\`. The build is not changed. Keep one with apply_changes. ` +
+        'For ideas: find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
+        'Rows: `delta` is the change of each stat, `value` the ranked stat (read it with `mainSkill`: `delta` is against the current main skill). `ignoredMods`: item lines not counted; `emptied`: other slots cleared. ' +
+        `\`fallback\`: a slower full recalculation (\`fallbackReason\`: tree jewels, granted skills, mastery + nodes), at most ${MAX_FALLBACK_VARIANTS} per call.`,
       inputSchema: {
         variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS),
         stats: z
@@ -463,9 +477,9 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           .optional()
           .describe(`Stat keys to report (default ${DEFAULT_EVALUATE_STATS.join(', ')}); unknown keys give null.`),
         rankBy: z.string().min(1).optional().describe('Default CombinedDPS.'),
-        order: z.enum(['desc', 'asc']).optional().describe('Default "desc" (largest first).'),
+        order: z.enum(['desc', 'asc']).optional().describe('Default "desc".'),
         objective: z
-          .object({
+          .strictObject({
             weights: weightsSchema
               .describe('E.g. {"CombinedDPS":1,"TotalEHP":0.5}; negative penalises.'),
             mode: z.enum(['relative', 'absolute']).optional().describe('"relative" (default): change / |current value|, so a stat near 0 dominates and one at 0 is ignored; "absolute": the plain change.'),
@@ -474,7 +488,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           .describe('Weighted sum of changes (`score`) instead of `rankBy`.'),
         constraints: z
           .array(
-            z.object({
+            z.strictObject({
               stat: z.string().min(1),
               min: z.number().finite().optional(),
               max: z.number().finite().optional(),

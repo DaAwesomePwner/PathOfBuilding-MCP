@@ -37,6 +37,7 @@
     "test:phase7": "tsx test/phase7-test.ts",
     "test:integrity": "tsx test/state-integrity-test.ts",
     "test:errors": "tsx test/error-handling-test.ts",
+    "test:strict-schema": "tsx test/strict-schema-test.ts",
     "test:startup": "tsx test/startup-test.ts",
     "test:safety": "tsx test/engine-safety-test.ts",
     "test:source-clone": "tsx test/source-clone-test.ts",
@@ -61,6 +62,7 @@
     "test:poe2-presets": "tsx test/poe2-presets-test.ts",
     "test:poe2-upgrades": "tsx test/poe2-upgrades-test.ts",
     "test:poe2-community": "tsx test/poe2-community-test.ts",
+    "test:poe2-calcs": "tsx test/poe2-calcs-test.ts",
     "test:item-restore": "tsx test/item-restore-test.ts",
     "test:wickerman": "tsx test/wickerman-test.ts",
     "test:skills-restore": "tsx test/skills-restore-test.ts",
@@ -74,12 +76,14 @@
     "test:stats": "tsx test/stats-diagnostics-test.ts",
     "test:stat-weights": "tsx test/stat-weights-test.ts",
     "test:compare": "tsx test/compare-builds-test.ts",
+    "test:calcs": "tsx test/calcs-summary-test.ts",
     "test:community-samples": "tsx test/community-samples-test.ts",
     "test:community-gaps": "tsx test/community-gaps-test.ts",
     "test:tree-plan": "tsx test/tree-plan-test.ts",
     "test:item-data": "tsx test/item-data-test.ts",
     "test:slot-search": "tsx test/slot-search-test.ts",
-    "test:poe2-slot-search": "tsx test/poe2-slot-search-test.ts"
+    "test:poe2-slot-search": "tsx test/poe2-slot-search-test.ts",
+    "test:lookups": "tsx test/lookups-test.ts"
   },
   "repository": {
     "type": "git",

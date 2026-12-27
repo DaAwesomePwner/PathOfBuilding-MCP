@@ -24,6 +24,9 @@
 --     community samples): rune sockets as "S" (PoB-PoE2's "Sockets:" text) and
 --     the runes socketed in them; gapGearSockets: the gear jewel sockets and
 --     the jewel bases their parent takes (community_gap_report).
+--   gameCompat.compareItem: a comparison's item rows (compare_builds only):
+--     the item's Affinity tags (gameCompat.affinityTags, new here; also read by
+--     the `calcs` block, lua/poe2/calcs.lua).
 --   gameCompat.commitNote / whatIfRefusal: the charm limit. CalcPerform
 --     counts at most CharmLimit active charms (the belt's "Charm Slots", plus
 --     other CharmLimit mods; at most PoB's number of charm slots), the first
@@ -586,5 +589,31 @@ return function(ctx)
 		local runes = { }
 		for i = 1, count do runes[i] = item.runes and item.runes[i] or "None" end
 		row.runes = runes
+	end
+
+	-- The tags CalcSetup counts the item for ("AffinityItem<tag>"): those of
+	-- its implicit and explicit lines of the selected variants, each once;
+	-- jewels, flasks and charms count for none.
+	function gameCompat.affinityTags(item)
+		if item.type == "Jewel" or item.type == "Flask" or item.type == "Charm" then return { } end
+		local seen, tags = { }, { }
+		for _, modLines in ipairs({ item.implicitModLines or { }, item.explicitModLines or { } }) do
+			for _, modLine in ipairs(modLines) do
+				if item:CheckModLineVariant(modLine) then
+					for _, tag in ipairs(modLine.modTags or { }) do
+						if not seen[tag] then
+							seen[tag] = true
+							tags[#tags + 1] = tag
+						end
+					end
+				end
+			end
+		end
+		table.sort(tags)
+		return tags
+	end
+	function gameCompat.compareItem(item, row)
+		local tags = gameCompat.affinityTags(item)
+		if #tags > 0 then row.affinityTags = tags end
 	end
 end

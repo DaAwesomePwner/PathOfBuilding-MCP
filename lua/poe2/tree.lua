@@ -157,6 +157,24 @@ return function(ctx)
 		return effectId and labelOf(build.spec, node.id, effectId) or nil
 	end
 
+	-- get_passive_tree's `nodes`: what `attributes` can choose on the node. PoB
+	-- lists every option among an unchosen choice node's stats, so those are
+	-- given without them.
+	function gameCompat.nodeOptions(node)
+		local spec = build.spec
+		local treeNode, out = treeNodeOf(spec, node.id), { }
+		if isAttributeNode(treeNode) then
+			for i, option in ipairs(treeNode.options or { }) do out[i] = ATTRIBUTE_KEYS[option.dn or option.name] end
+			return out
+		end
+		if not isChoiceNode(treeNode) then return nil end
+		for i, option in ipairs(choiceOptions(spec, node.id)) do out[i] = { name = option.label, stats = option.stats } end
+		if node.alloc then return out end
+		local stats = { }
+		for i, line in ipairs(treeNode.stats or { }) do stats[i] = tostring(line) end
+		return out, stats
+	end
+
 	-- What an option entry chooses: "str" / "dex" / "int" on an attribute
 	-- node, the option's effect id on a choice node (named by its 1-based
 	-- position, its effect id, its name or label, or text only one option has).

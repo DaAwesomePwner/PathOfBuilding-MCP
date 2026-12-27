@@ -57,6 +57,12 @@ function gameCompat.overrideName(id) return id end
 function gameCompat.noPathReason(_node) return "" end
 -- The option chosen on an allocated choice node, for reports (PoE2).
 function gameCompat.choiceOf(_node) return nil end
+-- The options of an attribute or choice node (PoE2) for get_passive_tree's
+-- `nodes`, and its own stats while no option is chosen; nil for any other node.
+function gameCompat.nodeOptions(_node) return nil end
+-- Whether PoB's gem search leaves out this gem entry, as a skill only an item
+-- or a passive grants (PoE2; PoB 1's gem entries are all gems).
+function gameCompat.isGrantedGem(_gemData) return false end
 -- Whether a choice node (PoE2) has an option granting a skill.
 function gameCompat.choiceGrantsSkill(_node) return false end
 -- Refuses a PoE1-only feature on PoE2 with `message` (a user error); a no-op
@@ -190,6 +196,20 @@ function gameCompat.treeIncCfg(_key) return { source = "Tree" } end
 gameCompat.socketLetter = "?"
 function gameCompat.snapshotItem(_item, _row) end
 function gameCompat.snapshotGem(_gem, _row) end
+-- The same rows of a comparison (compareSnapshot `comparison`,
+-- lua/compare-snapshot.lua) only: PoE2 adds an item's Affinity tags and the
+-- weapon sets a socket group is enabled for.
+function gameCompat.compareItem(_item, _row) end
+function gameCompat.compareGroup(_group, _row) end
+-- The active skills PoB's last calculation made of an enabled socket group (or
+-- the main one), which the group's `mainActiveSkill` counts; nil or empty when
+-- it made none. (PoE2: groups of another weapon set too.)
+function gameCompat.calculatedSkills(group) return group.displaySkillList end
+-- The { gem, effect } entries of buildEdit.activeEffects PoB would make skills
+-- of in a group it does not calculate (PoE2: supports granting a skill).
+function gameCompat.grantedSkills(_group, entries) return entries end
+-- gameCompat.calcs: what the main skill's `calcs` block reads per game,
+-- lua/calcs-summary.lua and lua/poe2/calcs.lua.
 -- compareSnapshot `gapContext`: the gear jewel sockets of the weapon set in
 -- use the parent's item has (PoE2: lua/poe2/items.lua), or nil (PoE1).
 function gameCompat.gapGearSockets(_weaponSet) return nil end
@@ -3103,6 +3123,8 @@ local function getSkillBreakdown(skillIndex)
 		index = build.mainSocketGroup or 1
 	end
 	local group = list[index]
+	-- Without any group PoB still calculates its default attack.
+	if not group and #list == 0 and skillIndex == nil then group = { gemList = { } } end
 	if not group then
 		userError("No socket group at index " .. tostring(index))
 	end
@@ -3121,9 +3143,6 @@ local function getSkillBreakdown(skillIndex)
 				isActive = not gemInstance.grantedEffect.support
 			end
 			desc.isActive = isActive
-			if isActive and not activeGem then
-				activeGem = desc
-			end
 			table.insert(gems, desc)
 		end
 	end
@@ -3131,8 +3150,20 @@ local function getSkillBreakdown(skillIndex)
 	-- Pump the engine so mainOutput reflects current state
 	pumpAndRead()
 	local isMainGroup = (build.mainSocketGroup == index)
-	local stats = nil
+	-- The gem of the active skill the group's `mainActiveSkill` selects, with
+	-- that skill's name (one gem can grant several).
+	local selected = gameCompat.comparison.selectedSkill(group, isMainGroup)
+	if selected then
+		for i, gemInstance in ipairs(group.gemList or { }) do
+			if gemInstance == selected.gem then
+				activeGem = { skill = selected.effect.name }
+				for k, v in pairs(gems[i]) do activeGem[k] = v end
+			end
+		end
+	end
+	local stats, calcs, note = nil, nil, nil
 	if isMainGroup then
+		calcs = gameCompat.calcsSummary()
 		local out = build.calcsTab and build.calcsTab.mainOutput or { }
 		local statKeysLocal = {
 			"CombinedDPS", "TotalDPS", "TotalDot", "AverageDamage", "WithBleedDPS",
@@ -3145,6 +3176,8 @@ local function getSkillBreakdown(skillIndex)
 		for _, key in ipairs(statKeysLocal) do
 			stats[key] = copyValue(out[key])
 		end
+	else
+		note = "no stats or calcs: Path of Building calculates the main skill group only; make this one the main one with set_main_skill, or measure it with evaluate_changes `mainSkill`"
 	end
 
 	return {
@@ -3158,6 +3191,8 @@ local function getSkillBreakdown(skillIndex)
 		activeGem = activeGem,
 		gems = gems,
 		stats = stats,
+		calcs = calcs,
+		note = note,
 	}
 end
 
@@ -7326,6 +7361,15 @@ local DISPATCH = {
 					buildFlag = build and build.buildFlag == true,
 				}
 			end
+			if op == "itemMultipliers" then
+				-- The multipliers PoB's last calculation counted over the equipped
+				-- items whose name starts with `prefix` (PoE2: "AffinityItem").
+				local env, found = build and build.calcsTab and build.calcsTab.mainEnv, { }
+				for name, value in pairs(env and env.itemModDB and env.itemModDB.multipliers or { }) do
+					if name:sub(1, #tostring(cmd.prefix)) == cmd.prefix then found[#found + 1] = { name = name, value = value } end
+				end
+				return { multipliers = found }
+			end
 			userError("Unknown engineSelfTest op: " .. tostring(op))
 		end,
 	},
@@ -7405,13 +7449,36 @@ do
 	-- apply_changes: one probe variant applied for real and kept.
 	DISPATCH.applyChanges = { handler = function(cmd) return probe.applyChanges(cmd) end }
 
+	-- lookup_gem and get_passive_tree's `nodes`: lookupGem, lookupNodes.
+	dofile(bridgeDir .. "/lookups.lua")({
+		gameCompat = gameCompat,
+		DISPATCH = DISPATCH,
+		userError = userError,
+		findGemByName = findGemByName,
+		describeGemData = describeGemData,
+		describeTreeNode = describeTreeNode,
+		nodeBatch = nodeBatch,
+	})
+
 	-- compare_builds: everything the comparison of two builds reads, in one
 	-- read-only call: build info, the `stats` keys (as `probe` reads the
 	-- committed build), allocated passive nodes, items by slot, socket groups
 	-- and the config input. Changes nothing. (Helpers are locals of the
 	-- handler: the main chunk is at Lua's limit of 200 locals.)
+	-- `comparison` (compare_builds, both sides): rolled mod lines, node stats,
+	-- socket group settings, PoE2's Affinity tags and the main skill's `calcs`
+	-- as well (lua/compare-snapshot.lua, lua/calcs-summary.lua). Samples never
+	-- set it: their format is fixed.
+	gameCompat.comparison = dofile(bridgeDir .. "/compare-snapshot.lua")({
+		gameCompat = gameCompat,
+		activeEffects = buildEdit.activeEffects,
+		stripColorCodes = stripColorCodes,
+	})
+	-- The main skill's `calcs` block (get_skill_breakdown and `comparison`).
+	gameCompat.calcsSummary = dofile(bridgeDir .. "/calcs-summary.lua")({ gameCompat = gameCompat }).summary
 	DISPATCH.compareSnapshot = {
 		handler = function(cmd)
+			local comparison = cmd.comparison and gameCompat.comparison or nil
 			local stats = probe.probe({ stats = cmd.stats or statKeys }).base
 			local spec = build.spec
 			local points, ascPoints = gameCompat.pointCounts(spec)
@@ -7434,6 +7501,7 @@ do
 					questReward = node.isQuestReward == true or nil,
 					granted = gameCompat.isGrantedPassive(node) or nil,
 				}
+				if comparison then comparison.node(node, nodes[#nodes]) end
 			end
 			table.sort(nodes, function(a, b) return a.id < b.id end)
 
@@ -7491,9 +7559,10 @@ do
 					swap = flags.swap,
 					inactive = flags.inactive,
 					flaskActive = flags.flaskActive,
-					mods = modLines(item),
+					mods = (comparison and comparison.modLines or modLines)(item),
 				}
 				gameCompat.snapshotItem(item, row)
+				if comparison then gameCompat.compareItem(item, row) end
 				items[#items + 1] = row
 			end
 			local activeSet = slotChecks.activeWeaponSet()
@@ -7557,6 +7626,7 @@ do
 					main = build.mainSocketGroup == i or nil,
 					gems = gems,
 				}
+				if comparison then comparison.group(group, groups[i]) end
 			end
 			local result = {
 				info = getBuildInfo(),
@@ -7566,6 +7636,7 @@ do
 				items = items,
 				groups = groups,
 				config = ConfigTables.fullInput(),
+				calcs = comparison and gameCompat.calcsSummary() or nil,
 			}
 			-- `gapContext` (community_gap_report, the loaded build only): the
 			-- weapon set in use and every allocated passive-tree socket with
@@ -7599,7 +7670,8 @@ do
 	-- which PoB's CompareEntry loads next to the loaded one
 	-- (lua/compare-entry.lua). It goes through loadXML's checks and XML fixes
 	-- (root element, new_build requests, campaign rewards), and `label`
-	-- ("source" / "against") names it in a refusal.
+	-- ("source" / "against") names it in a refusal. `comparison` and
+	-- `itemText` as for compareSnapshot.
 	local entries = dofile(bridgeDir .. "/compare-entry.lua")({
 		GAME = GAME,
 		mainObject = mainObject,
@@ -7637,7 +7709,7 @@ do
 				local body
 				DISPATCH.loadXML.handler({ xml = cmd.xml, compare = function(xmlText)
 					body = entries.read(xmlText, label .. " build", function()
-						return DISPATCH.compareSnapshot.handler({ stats = cmd.stats })
+						return DISPATCH.compareSnapshot.handler({ stats = cmd.stats, comparison = cmd.comparison, itemText = cmd.itemText })
 					end)
 					return { info = { } } -- what loadXML's wrappers add to
 				end })

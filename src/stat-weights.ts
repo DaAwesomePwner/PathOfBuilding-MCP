@@ -311,7 +311,7 @@ export function registerStatWeights(tools: ToolRegistrar): void {
     'stat_weights',
     {
       description:
-        'What single mod lines are worth to this build: each line is added on its own as a custom modifier, and the change of each stat is measured and ranked. Use it to judge which mods to look for; compare whole items with compare_items. ' +
+        'What single mod lines are worth to this build: each line is added on its own as a custom modifier, and the change of each stat is measured and ranked. Compare whole items with compare_items. ' +
         'The build is not changed. `unparsed` lines were not measured, as Path of Building cannot read them: that does not mean they are worth nothing. ' +
         'Every line counts as a global modifier, also a local weapon or armour mod.',
       inputSchema: {
