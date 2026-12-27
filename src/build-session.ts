@@ -32,6 +32,14 @@ import {
 import { toNumber } from './stat-values.js';
 import { DEFAULT_MAX_POINTS, findBestNextNodes, findWorstAllocatedNodes, type RankBy, type TreeSearchResult } from './tree-search.js';
 import {
+  normalizeTreeGraph,
+  normalizeTreeProposal,
+  proposalNodeIds,
+  type PreviewPassiveTreeOptions,
+  type PreviewPassiveTreeResult,
+} from './tree-map.js';
+import type { TreeMapProposalPreview } from './tree-map-types.js';
+import {
   MAX_RESPEC_TARGET,
   planPassivePoints,
   validatePlanOptions,
@@ -2518,6 +2526,48 @@ export class BuildSession {
         }
         return { ...res, before, after: await readBase(), pointsBefore, pointsAfter: await points() };
       });
+    });
+  }
+
+  /**
+   * preview_passive_tree: the bridge's `treeGraph` (reads only), after each
+   * proposal ran through `previewTreeProposal` from the tree as it is, inside
+   * one passive-tree scope: that command leaves the tree changed and not
+   * recalculated. The graph is read from the restored build and shows the
+   * proposals' nodes first.
+   */
+  async previewPassiveTree(opts: PreviewPassiveTreeOptions): Promise<PreviewPassiveTreeResult> {
+    if (!this.buildInfo) throw new UserError('No build loaded — call load_build first');
+    const requested = opts.proposals ?? [];
+    return this.withLock(async () => {
+      let proposals: TreeMapProposalPreview[] | undefined;
+      if (requested.length > 0) {
+        proposals = await this.withPlanTreeScopeUnlocked('preview_passive_tree', async (resetTree) => {
+          const previews: TreeMapProposalPreview[] = [];
+          for (const { label, steps } of requested) {
+            if (previews.length > 0) await resetTree();
+            try {
+              previews.push(normalizeTreeProposal(await this.bridge.send<object>({ cmd: 'previewTreeProposal', label, steps })));
+            } catch (error) {
+              // Only what refuses the whole call throws (a set that is not unlocked); a refused step is `valid: false`.
+              if (error instanceof UserError && requested.length > 1) throw new UserError(`Proposal "${label}": ${error.message}`);
+              throw error;
+            }
+          }
+          return previews;
+        });
+      }
+      const graph = await this.bridge.send<object>({
+        cmd: 'treeGraph',
+        focus: opts.focus,
+        hops: opts.hops,
+        maxNodes: opts.maxNodes,
+        includeAscendancy: opts.includeAscendancy,
+        weaponSet: opts.weaponSet,
+        includeBackground: opts.includeBackground === true,
+        ...(proposals ? { extraNodeIds: proposalNodeIds(proposals) } : {}),
+      });
+      return { graph: normalizeTreeGraph(graph), ...(proposals ? { proposals } : {}) };
     });
   }
 
