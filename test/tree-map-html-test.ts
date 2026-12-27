@@ -123,6 +123,7 @@ class FakeElement {
     for (const h of this.handlers.get(type) ?? []) h({ type, target: this, preventDefault() {}, ...event });
   }
   all(): FakeElement[] { return this.children.flatMap((c) => [c, ...c.all()]); }
+  contains(node: FakeElement | null): boolean { return node != null && (node === this || this.all().includes(node)); }
   /** Only the one selector the page uses. */
   querySelectorAll(selector: string): FakeElement[] {
     assert(selector === '.item.on', `querySelectorAll(${selector}) is not in the stand-in DOM`);
@@ -135,6 +136,7 @@ class FakeElement {
 /** A map opened in a stand-in browser, used through what its reader sees. */
 export interface Page {
   text(id: string): string;
+  element(id: string): FakeElement;
   /** The rendered disclosure, including its summary, checkboxes and ordered calls. */
   panel(title: string): FakeElement;
   /** Labels of the buttons in a part of the page. */
@@ -164,6 +166,9 @@ export function openPage(html: string): Page {
     assert(e, `the page has no element #${id}`);
     return e;
   };
+  // Preserve the search container's static descendants for focus transitions.
+  get('search-box').appendChild(get('search'));
+  get('search-box').appendChild(get('found'));
   const document = {
     hidden: false,
     getElementById: (id: string) => byId.get(id) ?? null,
@@ -179,6 +184,7 @@ export function openPage(html: string): Page {
   const buttonsOf = (id: string) => get(id).all().filter((e) => e.tag === 'button');
   return {
     text: (id) => get(id).textContent,
+    element: get,
     panel(title) {
       const panel = get('panels').children.find((e) => e.tag === 'details' && e.getAttribute('data-title') === title);
       assert(panel, 'missing panel ' + title);
@@ -353,6 +359,17 @@ function test2Documents(): void {
   assert(diff.panel('Apply').open && diff.panel('Apply').firstChild?.focused, 'the shortcut opens Apply and focuses its summary');
   diff.press('panels', 'Small 4');
   has(diff.details(), ['Small 4', '#4'], 'clicking a checklist row pins the node');
+  const box = diff.element('search-box'), input = diff.element('search'), found = diff.element('found');
+  input.value = 'Deep Wisdom';
+  input.dispatch('input');
+  assert(!found.hidden && found.firstChild, 'typing opens the search results');
+  box.dispatch('focusout', { target: input, relatedTarget: found.firstChild });
+  assert(!found.hidden, 'tabbing from the input to a result keeps the list open');
+  box.dispatch('focusout', { target: found.firstChild, relatedTarget: diff.element('zoom').firstChild });
+  assert(found.hidden, 'tabbing from the results to zoom dismisses the list');
+  input.dispatch('input');
+  diff.press('found', 'Deep Wisdom');
+  assert(found.hidden && diff.details().includes('#3'), 'clicking a result dismisses the list and pins the node');
   has(diff.show(4), ['Not allocated \u2192 allocated', 'Requested node', '5% increased Damage'], 'added node');
   const alternatives = openPage(maps[3][1]);
   alternatives.press('proposals', 'Two');

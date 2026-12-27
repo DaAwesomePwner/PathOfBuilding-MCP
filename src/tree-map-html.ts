@@ -83,7 +83,8 @@ const STYLE = `
   }
 }
 .wrap {
-  --fg: var(--foreground, var(--fb-fg)); --mut: color-mix(in srgb, var(--muted-foreground, var(--fb-muted)) 70%, var(--fg));
+  --fg: var(--foreground, var(--fb-fg)); --mut: var(--muted-foreground, var(--fb-muted));
+  --mut-ui: color-mix(in srgb, var(--mut) 70%, var(--fg));
   --surface: var(--card, var(--fb-card)); --pop: var(--popover, var(--fb-popover));
   --sec: var(--secondary, var(--fb-secondary)); --line: var(--border, var(--fb-border));
   --pri: var(--primary, var(--fb-primary)); --red: var(--destructive, var(--fb-red));
@@ -102,7 +103,7 @@ const STYLE = `
 body { margin: 0; }
 [hidden] { display: none !important; }
 h1 { font-size: 17px; line-height: 1.3; margin: 0 0 3px; text-wrap: balance; font-weight: 650; overflow-wrap: anywhere; }
-.muted { color: var(--mut); font-size: 12px; }
+.muted { color: var(--mut-ui); font-size: 12px; }
 .mono { font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-variant-numeric: tabular-nums; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 button, input { font: inherit; color: inherit; }
@@ -119,7 +120,7 @@ button, summary { cursor: pointer; }
 #proposals .btn, .single { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
 #proposals .btn { border-color: var(--line); padding: 6px 9px; }
 #proposals .btn[aria-pressed="true"] { border-color: var(--pri); color: var(--fg); }
-#proposals .btn:hover { border-color: var(--mut); }
+#proposals .btn:hover { border-color: var(--mut-ui); }
 .single { grid-column: 1 / -1; justify-content: flex-start; }
 .badge { background: color-mix(in srgb, var(--fg) 7%, transparent); border-radius: 12px; padding: 2px 8px; font-size: 11px; font-weight: 600; text-align: center; text-wrap: balance; flex-shrink: 0; max-width: 52%; }
 [aria-pressed="true"] .badge { color: var(--primary-foreground, white); background: var(--pri); }
@@ -133,7 +134,7 @@ button, summary { cursor: pointer; }
 .over, .loss { color: var(--danger); font-weight: 600; }
 .gain { color: color-mix(in srgb, var(--green) 58%, var(--fg)); }
 #notes { display: grid; gap: 6px; }
-.note { font-size: 12px; color: var(--mut); }
+.note { font-size: 12px; color: var(--mut-ui); }
 .note.bad { background: color-mix(in srgb, var(--red) 10%, transparent); border-left: 3px solid var(--red); padding: 8px 10px; color: var(--fg); }
 .bad strong { color: var(--danger); }
 .note ul { margin: 4px 0 0; padding-left: 18px; }
@@ -153,7 +154,7 @@ button, summary { cursor: pointer; }
 .search { position: relative; width: 235px; max-width: 100%; justify-self: end; }
 #views[hidden] + .search { grid-column: 1 / -1; width: 100%; }
 .search input { width: 100%; height: 32px; padding: 3px 10px; font-size: 12px; background: var(--base); border: 1px solid var(--line); border-radius: 6px; }
-.search input::placeholder { color: var(--mut); }
+.search input::placeholder { color: var(--mut-ui); }
 .found { position: absolute; z-index: 4; top: 35px; right: 0; width: 100%; background: var(--pop); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.28); max-height: 300px; overflow: auto; }
 .map-area { position: relative; overflow: hidden; }
 #tree { display: block; width: 100%; height: 500px; touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
@@ -181,14 +182,14 @@ button, summary { cursor: pointer; }
 .panel { min-width: 0; border-top: 1px solid var(--line); }
 .panel[data-title="Clusters"]:first-child, .panel[data-title="Routes"], .panel[data-title="Apply"] { grid-column: 1 / -1; }
 .panel summary { padding: 10px 2px; font-weight: 650; font-size: 14px; }
-summary::marker { color: var(--mut); font-size: 11px; }
+summary::marker { color: var(--mut-ui); font-size: 11px; }
 summary .muted { font-weight: 400; margin-left: 7px; }
 .scroll { max-height: 380px; overflow: auto; padding-bottom: 8px; }
-.scroll h2 { font-size: 12px; margin: 9px 0 3px; font-weight: 600; color: var(--mut); }
+.scroll h2 { font-size: 12px; margin: 9px 0 3px; font-weight: 600; color: var(--mut-ui); }
 .scroll ol { list-style: none; margin: 0; padding: 0; }
 .scroll li { display: flex; align-items: center; gap: 4px; }
 .scroll li input { width: 15px; height: 15px; margin: 0 4px; accent-color: var(--pri); flex: none; cursor: pointer; }
-.scroll li.done .item { color: var(--mut); text-decoration: line-through; }
+.scroll li.done .item { color: var(--mut-ui); text-decoration: line-through; }
 .scroll li + li, .scroll > * + .item, .apply + .apply { border-top: 1px solid var(--line); border-radius: 0; }
 .hint { margin: 0 0 4px; }
 .hint button { border: 0; padding: 0; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
@@ -196,13 +197,13 @@ summary .muted { font-weight: 400; margin-left: 7px; }
 .entry b, .top b { font-weight: 600; }
 .entry .muted, .item > .muted { display: block; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.set { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; color: var(--mut); white-space: nowrap; }
+.set { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; color: var(--mut-ui); white-space: nowrap; }
 .move { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 3px; }
 .move .set { background: var(--quiet); border-radius: 10px; padding: 2px 7px; color: var(--fg); }
 .cost { font-size: 12px; font-weight: 600; white-space: nowrap; text-align: right; }
 .index { min-width: 22px; font-size: 11px; line-height: 22px; border-radius: 6px; text-align: center; background: var(--quiet); }
 .apply { display: grid; grid-template-columns: auto 155px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 8px 6px; font-size: 12px; }
-.apply code { white-space: pre-wrap; font-size: 12px; color: var(--mut); }
+.apply code { white-space: pre-wrap; font-size: 12px; color: var(--mut-ui); }
 @media (max-width: 640px) {
   .panels, #proposals { grid-template-columns: minmax(0, 1fr); }
   .map-bar { grid-template-columns: auto minmax(0, 1fr); }
@@ -236,7 +237,7 @@ const BODY = `<div id="proposals" role="group" aria-label="Proposals" hidden></d
 <div class="map-box">
 <div class="map-bar">
 <div class="controls" id="views" role="group" aria-label="Tree shown" hidden></div>
-<div class="search"><input id="search" type="search" placeholder="Node name or ID" aria-label="Find a node by name or id" autocomplete="off"><div class="found" id="found" hidden></div></div>
+<div class="search" id="search-box"><input id="search" type="search" placeholder="Node name or ID" aria-label="Find a node by name or id" autocomplete="off"><div class="found" id="found" hidden></div></div>
 <div class="controls" id="presets" role="group" aria-label="Zoom to"></div>
 <div class="controls" id="zoom" role="group" aria-label="Map controls"></div>
 </div>
@@ -1248,7 +1249,7 @@ svg.addEventListener('keydown', function (e) {
   e.preventDefault();
 });
 
-var search = $('search'), found = $('found'), matches = [];
+var searchBox = $('search-box'), search = $('search'), found = $('found'), matches = [];
 function findNodes(text) {
   var q = text.trim().toLowerCase().replace(/^#/, ''), out = [];
   if (!q) return out;
@@ -1267,6 +1268,8 @@ search.addEventListener('input', function () {
   matches = findNodes(search.value);
   put(empty(found), matches.length ? matches.map(function (m) {
     var b = el('button', { type: 'button', 'class': 'item' }, top(m.name, el('span', { 'class': 'mono' }, '#' + m.id)));
+    // Keep the input focused until click, even where mouse clicks do not focus buttons.
+    b.addEventListener('mousedown', function (e) { e.preventDefault(); });
     b.addEventListener('click', function () { pick(m); });
     return b;
   }) : el('div', { 'class': 'item muted' }, 'No node on this map matches.'));
@@ -1278,7 +1281,10 @@ search.addEventListener('keydown', function (e) {
   if (e.key === 'Enter' && matches.length) { e.preventDefault(); pick(matches[0]); }
   if (e.key === 'Escape') found.hidden = true;
 });
-document.addEventListener('pointerdown', function (e) { if (!e.target.closest || !e.target.closest('.search')) found.hidden = true; });
+searchBox.addEventListener('focusout', function (e) {
+  if (!searchBox.contains(e.relatedTarget)) found.hidden = true;
+});
+document.addEventListener('pointerdown', function (e) { if (!searchBox.contains(e.target)) found.hidden = true; });
 `;
 
 const CLIENT_START = String.raw`
