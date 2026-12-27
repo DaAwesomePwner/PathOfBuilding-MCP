@@ -3954,7 +3954,11 @@ end
 -- `readded`: nodes of `allocate` that were allocated before (a removal took
 -- them, a path needed them again); the caller restores the tree and runs the
 -- command again with them in `keep`. `removed` / `added`: the net change.
-function nodeBatch.respec(cmd)
+-- `deferRecalc` (respecCore; previewTreeProposal in lua/tree-map.lua): as for
+-- allocNodesBatch.
+function nodeBatch.respec(cmd) return nodeBatch.respecCore(cmd, false) end
+
+function nodeBatch.respecCore(cmd, deferRecalc)
 	local spec = build.spec
 	local refs = cmd.target
 	if type(refs) ~= "table" then userError("target must be an array of node ids or names") end
@@ -4107,7 +4111,7 @@ function nodeBatch.respec(cmd)
 	table.sort(extra)
 	for _, id in ipairs(extra) do added[#added + 1] = nodeBatch.describe(spec.allocNodes[id]) end
 	build.buildFlag = true
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	return {
 		removed = nodeBatch.lostSince(before), added = added, deallocate = roots, allocate = order,
 		readded = readded, target = targetIds,
@@ -7458,6 +7462,24 @@ do
 		describeGemData = describeGemData,
 		describeTreeNode = describeTreeNode,
 		nodeBatch = nodeBatch,
+	})
+
+	-- The passive tree as a map, and previews of changes to it: treeGraph,
+	-- previewTreeProposal.
+	dofile(bridgeDir .. "/tree-map.lua")({
+		gameCompat = gameCompat,
+		DISPATCH = DISPATCH,
+		userError = userError,
+		USER_ERROR_PREFIX = USER_ERROR_PREFIX,
+		describeTreeNode = describeTreeNode,
+		nodeLabel = nodeLabel,
+		nodeBatch = nodeBatch,
+		weaponSetCount = slotChecks.weaponSetCount,
+		checkNodes = probe.checkNodes,
+		MAX_NODE_LIST = probe.MAX_NODE_LIST,
+		withTreeRollback = withTreeRollback,
+		allocNodesBatch = allocNodesBatch,
+		deallocNodesBatch = deallocNodesBatch,
 	})
 
 	-- compare_builds: everything the comparison of two builds reads, in one
