@@ -2778,7 +2778,8 @@ end
 -- deallocated, dropped from allocExtendedNodes (so only the first restore
 -- after such a node's deallocation has to correct it) and listed in
 -- correctedExtraNodeIds, and anything still different is reported.
-local function restoreTreeState(encoded)
+-- `deferRecalc`: leave the recalculation to the caller (build.buildFlag stays set).
+local function restoreTreeState(encoded, deferRecalc)
 	local spec = build.spec
 	if type(spec) ~= "table" or type(spec.RestoreUndoState) ~= "function" then
 		error("Tree restore failed: build.spec or PassiveSpec:RestoreUndoState is unavailable (PoB changed?)")
@@ -2802,7 +2803,7 @@ local function restoreTreeState(encoded)
 		local diff = treeStateDifferences(spec, state)
 		if #diff.missing == 0 and #diff.pending == 0 and #diff.extra == 0 and #diff.mismatches == 0 then
 			build.buildFlag = true
-			runCallback("OnFrame")
+			if not deferRecalc then runCallback("OnFrame") end
 			return treeStateReport(diff)
 		end
 		-- Something else moved with the jewels: fall through to the full restore.
@@ -2858,7 +2859,7 @@ local function restoreTreeState(encoded)
 		diff = treeStateDifferences(spec, state)
 	end
 	build.buildFlag = true
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	local report = treeStateReport(diff, corrected)
 	if not report.exact then
 		STDERR:write("[pob-mcp] warning: tree restore is not exact: ", encodeJSON(report), "\n")
@@ -3334,8 +3335,15 @@ end
 -- Run a batch mutation; if it fails part-way (something the checks could not
 -- foresee), put the tree back as it was before the batch and re-raise. A
 -- rollback that throws or does not reproduce the tree is an internal error.
-local function withTreeRollback(fn)
+-- `deferRecalc`: roll back without a recalculation (build.buildFlag stays
+-- set). The tree state leaves out the passives items grant (PoB-PoE2), which
+-- a recalculation would allocate again, so they are put back here.
+local function withTreeRollback(fn, deferRecalc)
 	local before = encodeSpecState(captureSpecState(build.spec))
+	local granted = { }
+	for id, node in pairs(deferRecalc and build.spec.allocNodes or { }) do
+		if gameCompat.isGrantedPassive(node) then granted[id] = node end
+	end
 	local ok, err = pcall(function()
 		fn()
 		if TEST_FAULTS.batchFailsAfterChange then userError("test fault: batch failed after changing the tree") end
@@ -3354,7 +3362,8 @@ local function withTreeRollback(fn)
 	end
 	local restored, report = pcall(function()
 		if TEST_FAULTS.treeRollbackThrows then error("test fault: tree rollback threw", 0) end
-		restoreTreeState(target)
+		restoreTreeState(target, deferRecalc)
+		if next(granted) then build.spec:SetGrantedPassiveNodes(granted) end
 		return verifyTreeState(before)
 	end)
 	if not restored then
@@ -3789,8 +3798,8 @@ buildEdit.COMMANDS = { applyChanges = true, createSocketGroup = true, deleteSock
 -- `treeOpts` (gameCompat.treeOptions; PoE2 only, nil otherwise): the weapon
 -- set and attribute choices, checked with the batch and applied around each
 -- PassiveSpec:AllocNode (gameCompat.allocNode / finishAllocations).
--- `deferRecalc` (probeCommit only): leave the recalculation to the caller
--- (build.buildFlag stays set).
+-- `deferRecalc` (probeCommit, previewTreeProposal): leave the recalculation
+-- to the caller (build.buildFlag stays set), a rollback's too.
 local function allocNodesBatch(nodeIds, strict, masteries, treeOpts, deferRecalc)
 	if strict then nodeBatch.record = { } end
 	masteries = masteries or { }
@@ -3873,7 +3882,7 @@ local function allocNodesBatch(nodeIds, strict, masteries, treeOpts, deferRecalc
 				userError("Mastery " .. nodeLabel(spec.nodes[m.id]) .. " could not be given effect " .. tostring(m.effect))
 			end
 		end
-	end)
+	end, deferRecalc)
 	local added = { }
 	for _, id in ipairs(order) do
 		local node = build.spec.allocNodes[id]
@@ -3926,7 +3935,7 @@ local function deallocNodesBatch(nodeIds, strict, deferRecalc)
 				build.spec:DeallocNode(node)
 			end
 		end
-	end)
+	end, deferRecalc)
 	local result = { removed = nodeBatch.lostSince(before) }
 	build.buildFlag = true
 	nodeBatch.recordApplied(strict, result)
@@ -3954,7 +3963,11 @@ end
 -- `readded`: nodes of `allocate` that were allocated before (a removal took
 -- them, a path needed them again); the caller restores the tree and runs the
 -- command again with them in `keep`. `removed` / `added`: the net change.
-function nodeBatch.respec(cmd)
+-- `deferRecalc` (respecCore; previewTreeProposal in lua/tree-map.lua): as for
+-- allocNodesBatch.
+function nodeBatch.respec(cmd) return nodeBatch.respecCore(cmd, false) end
+
+function nodeBatch.respecCore(cmd, deferRecalc)
 	local spec = build.spec
 	local refs = cmd.target
 	if type(refs) ~= "table" then userError("target must be an array of node ids or names") end
@@ -4107,7 +4120,7 @@ function nodeBatch.respec(cmd)
 	table.sort(extra)
 	for _, id in ipairs(extra) do added[#added + 1] = nodeBatch.describe(spec.allocNodes[id]) end
 	build.buildFlag = true
-	runCallback("OnFrame")
+	if not deferRecalc then runCallback("OnFrame") end
 	return {
 		removed = nodeBatch.lostSince(before), added = added, deallocate = roots, allocate = order,
 		readded = readded, target = targetIds,
@@ -7458,6 +7471,24 @@ do
 		describeGemData = describeGemData,
 		describeTreeNode = describeTreeNode,
 		nodeBatch = nodeBatch,
+	})
+
+	-- The passive tree as a map, and previews of changes to it: treeGraph,
+	-- previewTreeProposal.
+	dofile(bridgeDir .. "/tree-map.lua")({
+		gameCompat = gameCompat,
+		DISPATCH = DISPATCH,
+		userError = userError,
+		USER_ERROR_PREFIX = USER_ERROR_PREFIX,
+		describeTreeNode = describeTreeNode,
+		nodeLabel = nodeLabel,
+		nodeBatch = nodeBatch,
+		slotChecks = slotChecks,
+		checkNodes = probe.checkNodes,
+		MAX_NODE_LIST = probe.MAX_NODE_LIST,
+		withTreeRollback = withTreeRollback,
+		allocNodesBatch = allocNodesBatch,
+		deallocNodesBatch = deallocNodesBatch,
 	})
 
 	-- compare_builds: everything the comparison of two builds reads, in one
