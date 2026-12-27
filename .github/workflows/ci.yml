@@ -34,9 +34,10 @@ jobs:
     name: test (${{ matrix.os }}, Node 22, ${{ matrix.shard }}/5)
     if: github.event_name != 'push' || github.ref == 'refs/heads/master'
     runs-on: ${{ matrix.os }}
-    # More than the test runner's own limit for one script (15 minutes) plus the
-    # setup, so a hang is reported with the script's output.
-    timeout-minutes: 20
+    # The setup, a shard's work and then the test runner's own limit for one
+    # script (15 minutes) fit in it, so a hang is reported with its output even
+    # in the script that starts last.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
