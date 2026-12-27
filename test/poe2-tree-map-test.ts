@@ -470,6 +470,18 @@ async function test4Grants(server: Server): Promise<void> {
   deepStrictEqual(reasons(await check('the passive before its socket', { deallocate: [BEFORE_VOICES] })).map(([id]) => id), [GRANTED[0], BEFORE_VOICES, VOICES_SOCKET, GRANTED[1]], 'everything behind it goes');
   deepStrictEqual(reasons(await check('a respec', { target: [BEFORE_VOICES] })), reasons(socket), 'a respec without its socket');
 
+  // A respec that asks for a granted socket, but not for the one Voices is in, cannot be had.
+  const [without, second, kept] = await previewed(server, { proposals: [
+    { label: 'Without', steps: [{ target: [BEFORE_VOICES, GRANTED[0]] }] },
+    { label: 'Second step', steps: [{ allocate: [NIMBLE] }, { target: [BEFORE_VOICES, ...GRANTED], keepAscendancy: false }] },
+    { label: 'Kept', steps: [{ target: [VOICES_SOCKET, GRANTED[0]] }] },
+  ] });
+  checkRefused(without, 1, /^target: 26178 \(Sinister Jewel Socket\) would not stay allocated/, 'a target its own removals take away');
+  checkRefused(second, 2, /^target: 26178 \(Sinister Jewel Socket\), 62152 \(Sinister Jewel Socket\) would not stay allocated/, 'both, in a later step');
+  assert(kept.valid && kept.removed.length === 0 && kept.applySteps.length === 0, `a target with its socket: ${short(kept)}`);
+  assert(await exported(server, 'poe2') === xml, 'the refused respecs changed the build');
+  deepStrictEqual(await allocated(server, 'poe2'), tree, 'the refused respecs changed the tree');
+
   // A granted socket alone cannot be refunded: PoB grants it again at once.
   for (const id of GRANTED) {
     const alone = await check(`granted socket ${id}`, { deallocate: [id] });

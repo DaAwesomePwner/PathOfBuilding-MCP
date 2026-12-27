@@ -758,6 +758,19 @@ return function(ctx)
 		check(now, before)
 	end
 
+	-- The nodes a respec must end up with (`ids`): respecCore checked them before
+	-- settleGrants, which takes a granted one along with what grants it.
+	local function checkStillAllocated(ids)
+		local lost = { }
+		for _, id in ipairs(ids) do
+			if not build.spec.allocNodes[id] then lost[#lost + 1] = nodeLabel(build.spec.nodes[id] or { id = id }) end
+		end
+		if #lost > 0 then
+			userError("target: " .. table.concat(lost, ", ") .. " would not stay allocated: it depends on a passive an equipped item grants, and the target removes the socket that item is in. "
+				.. "Add that socket to the target, or leave out what it grants")
+		end
+	end
+
 	local function isUserErr(err) return type(err) == "string" and err:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX end
 
 	-- User errors for a proposal of the wrong shape or for the other game,
@@ -1052,7 +1065,12 @@ return function(ctx)
 			if refused[id] then listed, separate = false, true end
 		end
 		addCalls(state.calls, { deallocate = result.deallocate, allocate = result.allocate }, result.allocate, true, separate or #result.allocate > M.APPLY_CAP)
-		return log.routes, result.allocate, listed
+		local required = { }
+		for _, id in ipairs(result.target) do required[id] = true end
+		for id, node in pairs(step.keepAscendancy ~= false and build.spec.allocNodes or { }) do
+			if node.ascendancyName and not gameCompat.isGrantedPassive(node) then required[id] = true end
+		end
+		return log.routes, result.allocate, listed, sortedKeys(required)
 	end
 
 	-- ------------------------------------------------------------------
@@ -1239,8 +1257,9 @@ return function(ctx)
 			for i, step in ipairs(steps) do
 				local fine, routes, joined, listed = pcall(function()
 					local earlier = #state.calls
-					local routes, joined, listed = (step.target ~= nil and respecStep or changeStep)(step, state)
+					local routes, joined, listed, required = (step.target ~= nil and respecStep or changeStep)(step, state)
 					if state.changed then settleGrants(#state.calls - earlier) end
+					checkStillAllocated(required or { })
 					return routes, joined, listed
 				end)
 				if not fine then
