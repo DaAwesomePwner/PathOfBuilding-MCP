@@ -18,24 +18,24 @@ export const attributeSchema = z.enum(['str', 'dex', 'int']);
 /** What `attributes` / set_attribute_nodes choose on a node (the bridge checks it against the node). */
 const nodeOptionSchema = z
   .union([z.string().min(1).max(300), z.number().int()])
-  .describe('"str", "dex" or "int"; for a node with options the option\'s name, stat text or 1-based position.');
+  .describe('"str", "dex", "int", or an option\'s name, stat text or 1-based position.');
 
 /** `weaponSet` on the tools that allocate nodes. */
 export const weaponSetArg = weaponSetSchema.describe(
-  '[PoE2 only] Allocate in this weapon set (3 only when unlocked): the nodes count only while it is in use. ' +
-    'Default: the main tree, required for keystones, jewel sockets and ascendancy nodes (but Weapon Masteries need a set).',
+  '[PoE2 only] Weapon set to allocate in (3 only when unlocked); the nodes count only while it is in use. ' +
+    'Default: the main tree, required for keystones, jewel sockets and ascendancy nodes. Weapon Masteries need a set.',
 );
 
 /** `attribute` on the tools that allocate nodes. */
-export const attributeArg = attributeSchema.describe('[PoE2 only] For every "+5 to any Attribute" node this allocates, path included (default "str").');
+export const attributeArg = attributeSchema.describe('[PoE2 only] For "+5 to any Attribute" nodes this allocates, path included (default "str").');
 
 /** `attributes` on the tools that allocate nodes; `switchAllocated` for probe / apply_changes variants. */
 export function attributesArg(switchAllocated: boolean) {
   return z
-    .array(z.object({ node: z.number().int(), attribute: nodeOptionSchema }))
+    .array(z.strictObject({ node: z.number().int(), attribute: nodeOptionSchema }))
     .max(MAX_ATTRIBUTE_CHOICES)
     .describe(
-      '[PoE2 only] By node id: the attribute, or the option of a node that offers several (default: the first). ' +
+      '[PoE2 only] Attribute or option per node (option default: the first). ' +
         (switchAllocated ? 'Allocated nodes are switched.' : 'Switch allocated nodes with set_attribute_nodes.'),
     );
 }
@@ -55,11 +55,11 @@ export function registerPoE2TreeTools(tools: ToolRegistrar, summarize: Summarize
     'set_attribute_nodes',
     {
       description:
-        'Switch allocated "+5 to any Attribute" nodes to Strength, Dexterity or Intelligence, or allocated nodes with options (some ascendancy notables, campaign rewards) to another option. Returns the previous choices and the stat change. ' +
+        'Switch allocated "+5 to any Attribute" nodes to Strength, Dexterity or Intelligence, or allocated nodes with options (some ascendancy notables, campaign rewards) to another option. Returns the stat change. ' +
         'Changes the build; undo_last_change reverts it. get_passive_tree shows the current choices; evaluate_changes `attributes` tries a switch without keeping it.',
       inputSchema: {
         nodes: z
-          .array(z.object({ node: z.number().int().describe('Id from get_passive_tree.'), attribute: nodeOptionSchema }))
+          .array(z.strictObject({ node: z.number().int().describe('Id from get_passive_tree.'), attribute: nodeOptionSchema }))
           .min(1)
           .max(MAX_ATTRIBUTE_CHOICES),
       },

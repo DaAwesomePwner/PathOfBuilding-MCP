@@ -29,6 +29,11 @@ function isOutputTooLarge(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE';
 }
 
+/** zlib's error when the compressed data ends before its stream does ("unexpected end of file"). */
+function isCutOff(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'Z_BUF_ERROR';
+}
+
 const oversizeBuildError = (): UserError =>
   new UserError(
     `Build code decodes to more than ${MAX_DECODED_BUILD_BYTES / (1024 * 1024)} MB, which is not a real Path of Building build.`,
@@ -59,6 +64,9 @@ export function decodeBuildCode(code: string): string {
       inflated = inflateSync(buffer, options);
     } catch (zlibErr) {
       if (isOutputTooLarge(zlibErr)) throw oversizeBuildError();
+      if (isCutOff(rawErr) || isCutOff(zlibErr)) {
+        throw new UserError('Incomplete build code — it looks cut off: its compressed data ends too early. Copy the whole code again and pass all of it.');
+      }
       throw new UserError('Invalid build code — it is not compressed Path of Building data. Check that it was copied completely.');
     }
   }

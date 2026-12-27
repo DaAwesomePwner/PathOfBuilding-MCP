@@ -157,6 +157,22 @@ async function main(): Promise<void> {
     assert(compact.summary.totalPoints === tree.summary.totalPoints, 'summary unchanged');
     log('PASS: compact tree');
 
+    log('Test 1c: get_passive_tree nodes');
+    const looked = async (args: Record<string, unknown>) => JSON.parse(extractText(await call(client, 'get_passive_tree', args)));
+    const small = await looked({ nodes: ['Acuity', tree.keystones[0].id, 'No Such Passive'] });
+    assert(Object.keys(small).sort().join() === 'nodeLookup,summary' && small.summary.totalPoints === tree.summary.totalPoints, `keys: ${Object.keys(small)}`);
+    const [acuity, found, nothing] = small.nodeLookup;
+    assert(acuity.nodes[0].stats.length > 0 && acuity.nodes[0].allocated === false && / Oil \+ /.test(acuity.nodes[0].recipe), `Acuity: ${JSON.stringify(acuity)}`);
+    assert(found.nodes[0].name === tree.keystones[0].name && found.nodes[0].allocated === true, `keystone: ${JSON.stringify(found)}`);
+    assert(nothing.nodes.length === 0 && /No Such Passive/.test(nothing.reason), `no match: ${JSON.stringify(nothing)}`);
+    const whole = await looked({ nodes: ['Acuity'], detail: 'full' });
+    assert(whole.allocatedNodes.length === tree.allocatedNodes.length && whole.nodeLookup.length === 1, 'detail "full" keeps the lists');
+    for (const nodes of [[], Array.from({ length: 21 }, (_, i) => i + 1)]) {
+      const refused = await call(client, 'get_passive_tree', { nodes }).then((r) => (r as { isError?: boolean }).isError === true, () => true);
+      assert(refused, `${nodes.length} nodes are refused`);
+    }
+    log('PASS: node lookup');
+
     const firstKeystone = tree.keystones[0];
 
     // Test 2: simulate_passive_change — deallocate one notable, expect stat change + tree restored

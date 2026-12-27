@@ -3,6 +3,7 @@ import type { WeaponSet } from './poe2-tree.js';
 import { encodeBuildCode, resolveBuildSource } from './build-source.js';
 import { appliedButFailed, carriedWithoutChanges, engineRestarted } from './engine-messages.js';
 import { BuildInfo, EngineCommandError, FixedCampaignReward, LuaBridge, Stats } from './lua-bridge.js';
+import { normalizeCalcs, type SkillCalcs } from './compare-calcs.js';
 import type { Game } from './game.js';
 import { findOptimalLinks, type OptimalLinksResult } from './link-search.js';
 import { familyMates, POE2_MAX_LINK_SLOTS, poe2DefaultLevels, supersedeReport } from './poe2-skills.js';
@@ -672,20 +673,21 @@ export class BuildSession {
   /**
    * compare_builds' read of the loaded build (the bridge's read-only
    * `compareSnapshot`): build info, the given stat keys, allocated nodes,
-   * items by slot, socket groups and the config input.
+   * items by slot, socket groups and the config input. `comparison` adds what
+   * only compare_builds reads (rolled mod lines, node stats, ...), `itemText`
+   * each item's text.
    */
-  async compareSnapshot<T>(stats: string[], options: { gapContext?: boolean } = {}): Promise<T> {
+  async compareSnapshot<T>(stats: string[], options: { gapContext?: boolean; comparison?: boolean; itemText?: boolean } = {}): Promise<T> {
     if (!this.buildInfo) throw new UserError('No build loaded — call load_build first, or pass `against` to compare two other builds');
     // `gapContext` (community_gap_report): also the weapon set in use and the allocated passive-tree sockets' kinds.
-    const cmd = options.gapContext ? { cmd: 'compareSnapshot', stats, gapContext: true } : { cmd: 'compareSnapshot', stats };
-    return this.withLock(() => this.bridge.send<T>(cmd));
+    return this.withLock(() => this.bridge.send<T>({ cmd: 'compareSnapshot', stats, ...options }));
   }
 
   /**
    * The bridge's `compareBuild`: another build (XML), read next to the loaded
    * one in this engine (compare_builds). Needs no loaded build.
    */
-  async readCompareBuild<T>(command: { cmd: 'compareBuild'; xml: string; label: string; stats: string[] }): Promise<T> {
+  async readCompareBuild<T>(command: { cmd: 'compareBuild'; xml: string; label: string; stats: string[]; comparison?: boolean; itemText?: boolean }): Promise<T> {
     return this.withLock(() => this.bridge.send<T>(command));
   }
 
@@ -1278,7 +1280,8 @@ export class BuildSession {
         cmd: 'getSkillBreakdown',
         index: skillIndex,
       });
-      return result.breakdown;
+      const { calcs, ...breakdown } = result.breakdown;
+      return { ...breakdown, ...(calcs ? { calcs: normalizeCalcs(calcs) } : {}) };
     });
   }
 
@@ -2249,9 +2252,10 @@ export class BuildSession {
   /**
    * The passive tree; with `masteries` (node ids or mastery names; a name
    * lists every mastery of that name, allocated ones first) also each
-   * mastery's effect options (`masteryOptions`).
+   * mastery's effect options (`masteryOptions`); with `nodes` (ids or exact
+   * names of any passives of the build's tree) what those do (`nodeLookup`).
    */
-  async getPassiveTree(masteries?: Array<string | number>): Promise<PassiveTreeInfo> {
+  async getPassiveTree(masteries?: Array<string | number>, nodes?: Array<string | number>): Promise<PassiveTreeInfo> {
     return this.withLock(async () => {
       const allocatedRes = await this.bridge.send<{ ok: true; nodes: TreeNodeInfo[] }>({
         cmd: 'getAllocatedNodesDetailed',
@@ -2264,6 +2268,11 @@ export class BuildSession {
         const res = await this.bridge.send<{ ok: true; masteries: MasteryOptions[] }>({ cmd: 'masteryOptions', nodes: masteries });
         masteryOptions = (res.masteries ?? []).map((m) => ({ ...m, options: Array.isArray(m.options) ? m.options : undefined }));
       }
+      let nodeLookup: NodeLookup[] | undefined;
+      if (nodes && nodes.length > 0) {
+        const res = await this.bridge.send<{ ok: true; lookup: NodeLookup[] }>({ cmd: 'lookupNodes', nodes });
+        nodeLookup = res.lookup.map((entry) => ({ ...entry, nodes: Array.isArray(entry.nodes) ? entry.nodes : [] }));
+      }
       const allocated = allocatedRes.nodes ?? [];
       return {
         allocatedNodes: allocated,
@@ -2271,6 +2280,7 @@ export class BuildSession {
         notables: allocated.filter((n) => n.isNotable),
         summary: summaryRes.summary,
         ...(masteryOptions ? { masteryOptions } : {}),
+        ...(nodeLookup ? { nodeLookup } : {}),
       };
     });
   }
@@ -2617,7 +2627,16 @@ export class BuildSession {
     });
   }
 
-  /** `describe` adds the gem's `description` and `stats` as PoB's gem tooltip shows them (lookup_gem). */
+  /**
+   * lookup_gem: a gem as `getGemByName` finds it, or a skill only an item or a
+   * passive grants (`grantedSkill`), by name or effect id. For showing only:
+   * commands that change gems never resolve a granted skill.
+   */
+  async lookupGem(name: string): Promise<GemLookup> {
+    return this.withLock(async () => (await this.bridge.send<{ ok: true; gem: GemLookup }>({ cmd: 'lookupGem', name })).gem);
+  }
+
+  /** `describe` adds the gem's `description` and `stats` as PoB's gem tooltip shows them. */
   async getGemByName(name: string, describe = false): Promise<GemDataInfo> {
     return this.withLock(async () => {
       const result = await this.bridge.send<{ ok: true; gem: GemDataInfo }>({
@@ -3788,6 +3807,8 @@ export interface GemDescription {
   enabled?: boolean;
   count?: number;
   isActive?: boolean;
+  /** `activeGem` only: the selected active skill's name (one gem can grant several). */
+  skill?: string;
 }
 
 export interface SkillBreakdown {
@@ -3801,6 +3822,10 @@ export interface SkillBreakdown {
   activeGem: GemDescription | null;
   gems: GemDescription[];
   stats?: Record<string, number | string | boolean | null | undefined> | null;
+  /** The main group only: what Path of Building's calculation of the main skill used. */
+  calcs?: SkillCalcs;
+  /** Another group: why it has no stats and calcs. */
+  note?: string;
 }
 
 export interface ItemModLine {
@@ -4404,6 +4429,41 @@ export interface PassiveTreeInfo {
   summary: PassiveTreeSummary;
   /** With get_passive_tree `masteries`: each mastery's effect options. */
   masteryOptions?: MasteryOptions[];
+  /** With get_passive_tree `nodes`: one entry per request, in their order. */
+  nodeLookup?: NodeLookup[];
+}
+
+/** A passive of the build's tree as the build has it (lua/lookups.lua). */
+export interface LookedUpNode {
+  id: number;
+  name: string;
+  /** The tree's own name, when a tattoo, a timeless jewel or a choice changed it. */
+  treeName?: string;
+  type: string;
+  allocated: boolean;
+  /** false: a passive not on the tree itself (cluster jewel notables, anoint-only ones). */
+  onTree?: false;
+  ascendancyName?: string;
+  stats: string[];
+  /** PoE1: the effect id chosen on an allocated mastery. */
+  effect?: number;
+  /** PoE2, allocated nodes: the weapon set, the attribute or the option chosen. */
+  weaponSet?: number;
+  attribute?: string;
+  choice?: string;
+  /** PoE2: what `attributes` can choose on an attribute node, or a choice node's options; PoE1: a mastery's effects. */
+  options?: string[] | Array<{ name: string; stats: string[] }> | Array<{ effect: number; stats: string }>;
+  /** What anoints it. */
+  recipe?: string;
+}
+
+export interface NodeLookup {
+  request: string | number;
+  /** The matches, sorted by id. At most 20: when more match, others are left out before allocated ones (`more`: how many). */
+  nodes: LookedUpNode[];
+  more?: number;
+  /** Why nothing matched. */
+  reason?: string;
 }
 
 export type { NodeRanking, RankBy, TreeSearchResult } from './tree-search.js';
@@ -4496,6 +4556,20 @@ export interface GemDataInfo {
   stats?: string[];
   statsMore?: number;
   statsError?: string;
+}
+
+/** lookup_gem's reply: a gem, or a granted skill, which has no gem fields when PoB has no gem entry for it. */
+export interface GemLookup extends Omit<GemDataInfo, 'tags'> {
+  tags?: string[];
+  grantedSkill?: true;
+  grantedBy?: 'item' | 'tree';
+  /** Something triggers it; `uniqueTriggered`: PoB marks it as a unique item's own triggered skill. */
+  triggered?: true;
+  uniqueTriggered?: true;
+  /** The level `stats` and `spiritReservation` are given for, when there is no naturalMaxLevel. */
+  statsLevel?: number;
+  /** Effect ids of other granted skills of the same name. */
+  sameName?: string[];
 }
 
 /**

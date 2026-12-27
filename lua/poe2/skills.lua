@@ -26,6 +26,8 @@
 --     (gemType, family, familyIds, tier, gemTier, weaponRequirements,
 --     isLineage, isMeta, maxLevel, statSets, spiritReservation; no
 --     isVaal / isAwakened).
+--   gameCompat.isGrantedGem: gem entries of skills only items and passives
+--     grant (lookup_gem).
 --   gameCompat.gemRow: socket group gem fields (family, familyIds,
 --     isLineage, corrupted, corruptLevel, superseded, statSets + statSet,
 --     spiritReservation).
@@ -34,6 +36,10 @@
 --   gameCompat.skillWarnings: PoB-PoE2's lineage and skill slot warnings.
 --   gameCompat.snapshotGem: compareSnapshot gems (compare_builds, community
 --     samples): the stat set an active gem with several uses, by its label.
+--   gameCompat.compareGroup: a comparison's socket groups (compare_builds
+--     only): whether the group is enabled for each weapon set.
+--   gameCompat.calculatedSkills / grantedSkills: the skills a group's selected
+--     active skill is counted in (compare_builds only).
 --   gameCompat.critsRaiseAilment: whether crits raise ailments (diagnose_build).
 --   gameCompat.BREAKDOWN_STATS: Spirit in get_skill_breakdown.
 return function(ctx)
@@ -58,6 +64,12 @@ return function(ctx)
 	-- ------------------------------------------------------------------
 	-- Gem data
 	-- ------------------------------------------------------------------
+
+	-- What SkillsTab:FindSkillGem leaves out.
+	function gameCompat.isGrantedGem(gemData)
+		local effect = gemData.grantedEffect
+		return (gemData.uniqueTriggered or effect.fromItem or effect.fromTree) and true or false
+	end
 
 	local function familyIds(effect)
 		local out = { }
@@ -146,6 +158,59 @@ return function(ctx)
 		if not (labels and #labels > 1) then return end
 		local index = (type(gem.statSet) == "table" and gem.statSet[effect.id]) or 1
 		row.statSet = labels[index] or tostring(index)
+	end
+
+	-- PoB keeps `displaySkillList` current only for groups of the weapon set the
+	-- main skill uses; those of another set are in the calculation's skill list.
+	function gameCompat.calculatedSkills(group)
+		local env = build.calcsTab and build.calcsTab.mainEnv
+		if not env or group.usingSkillSet == env.weaponSet then return group.displaySkillList end
+		local skills = { }
+		for _, skill in ipairs(env.player.activeSkillList or { }) do
+			if skill.socketGroup == group then skills[#skills + 1] = skill end
+		end
+		return skills
+	end
+
+	-- A support with an attack and a spell version of its skill grants those
+	-- that match the skills it supports, or the first one when it supports
+	-- neither kind (CalcSetup, after it made the group's skills).
+	function gameCompat.grantedSkills(_group, entries)
+		local function contextsOf(gem)
+			local contexts = { }
+			for _, support in ipairs(gem.gemData and gem.gemData.grantedEffectList or { }) do
+				for _, entry in ipairs(support.support and entries or { }) do
+					local effect = entry.effect
+					local types = effect.skillTypes or { }
+					local player = { }
+					player.enemy = { player = player }
+					if not effect.supportContext and calcLib.canGrantedEffectSupportActiveSkill(support, {
+						activeEffect = { grantedEffect = effect, gemData = entry.gem.gemData, srcInstance = entry.gem }, skillTypes = types, actor = player,
+					}) then
+						contexts.attack = contexts.attack or types[SkillType.Attack]
+						contexts.spell = contexts.spell or types[SkillType.Spell]
+					end
+				end
+			end
+			return contexts
+		end
+		local kept, seen = { }, { }
+		for _, entry in ipairs(entries) do
+			local context, keep = entry.effect.supportContext, true
+			if context then
+				local contexts = contextsOf(entry.gem)
+				if contexts.attack or contexts.spell then keep = contexts[context] else keep = not seen[entry.gem] end
+				seen[entry.gem] = true
+			end
+			if keep then kept[#kept + 1] = entry end
+		end
+		return kept
+	end
+
+	-- `set3` only on a build that has a third weapon set.
+	function gameCompat.compareGroup(group, row)
+		row.set1, row.set2 = group.set1 ~= false, group.set2 ~= false
+		if ctx.slotChecks.weaponSetCount() >= 3 then row.set3 = group.set3 ~= false end
 	end
 
 	-- ------------------------------------------------------------------

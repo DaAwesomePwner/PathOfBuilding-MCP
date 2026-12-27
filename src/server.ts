@@ -165,7 +165,7 @@ tools.engine<{ source: string }>(
   'load_build',
   {
     description:
-      'Load a build from a Path of Building code, a pobb.in or pastebin URL, or XML. It replaces the loaded build and clears undo history; its game becomes the active game. To start from nothing use new_build. ' +
+      'Load a build from a Path of Building code, a pobb.in or pastebin URL, or XML. It replaces the loaded build and clears undo history. To start from nothing use new_build. ' +
       'PoE2: read `campaign` in the reply (quest rewards that are off or not chosen, resistance penalty) before advising on resistances.',
     inputSchema: {
       source: z
@@ -269,6 +269,7 @@ tools.engine<{ skillIndex?: number }>(
   {
     description:
       'Gems of one socket group with level and quality, plus its DPS stats when it is the main skill group (for the DPS of another group use evaluate_changes `mainSkill`). ' +
+      '`calcs`: how that DPS comes about: gem level and its cap, factors per damage channel (hit, dot) and type, enemy, curses, buffs, PoE2 Affinities. ' +
       'PoE2: a support marked `superseded` does nothing, as a later one of its family replaces it.',
     inputSchema: {
       skillIndex: z
@@ -397,7 +398,7 @@ tools.engine<{ slot: string }>(
   'get_item_in_slot',
   {
     description:
-      'Full text (`raw`) and mods of the item in one slot; `empty: true` when there is none.',
+      'The item in one slot: `item.raw` is the full text to use in other tools, the mod lines are in `item.implicits`, `item.explicits` and `item.enchants`. `empty: true` when there is none.',
     inputSchema: {
       slot: z.string().min(1).describe('E.g. "Ring 1", "Body Armour".'),
     },
@@ -419,7 +420,7 @@ tools.engine<{ slot: string; itemText: string }>(
   {
     description:
       'Equip an item and return the stat change. Changes the build; undo_last_change reverts it. To try items first use compare_items. ' +
-      'Get the text from get_item_text or build_item, or from the user. `ignoredMods` lists item lines Path of Building does not count, so the numbers leave them out. ' +
+      'Get the text from get_item_text or build_item, or from the user. `ignoredMods`: item lines Path of Building does not count. ' +
       'Pass on `note`: the item may count for nothing where it is (slot turned off, tree socket not allocated, weapon set not in use).',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
@@ -458,7 +459,7 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   {
     description:
       'Compare 2-5 items you have the text of against the item equipped in one slot. The build is not changed. Keep one with swap_item. To rank all uniques use find_best_for_slot; to combine item, gem and passive changes use evaluate_changes. ' +
-      'An item that does not fit gets an `error`; the others are still compared. `ignoredMods` lists item lines Path of Building does not count, so the numbers leave them out.',
+      '`ignoredMods`: item lines Path of Building does not count.',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
       items: z
@@ -499,8 +500,14 @@ tools.engine<Record<string, never>>(
 // Phase 4 tools: passive tree analysis
 // ---------------------------------------------------------------------------
 
-/** get_passive_tree's default: node stats only for keystones, notables and masteries (their chosen effect). */
+/**
+ * get_passive_tree's default: node stats only for keystones, notables and
+ * masteries (their chosen effect); with `nodes` only what was looked up.
+ */
 function compactTree(tree: PassiveTreeInfo): unknown {
+  if (tree.nodeLookup) {
+    return { summary: tree.summary, nodeLookup: tree.nodeLookup, ...(tree.masteryOptions ? { masteryOptions: tree.masteryOptions } : {}) };
+  }
   const named = (n: { id: number; name: string; stats?: string[] }) => ({ id: n.id, name: n.name, stats: n.stats ?? [] });
   return {
     summary: tree.summary,
@@ -520,14 +527,21 @@ function compactTree(tree: PassiveTreeInfo): unknown {
   };
 }
 
-tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }>(
+tools.engine<{ detail?: 'summary' | 'full'; nodes?: Array<string | number>; masteries?: Array<string | number> }>(
   'get_passive_tree',
   {
     description:
       'Passive tree of the build: point counts, class, keystones and notables with their stats, and every allocated node with its id. ' +
+      'With `nodes`: what those passives do, allocated or not (`nodeLookup`: stats, anoint recipe, options); the lists of allocated nodes, keystones and notables are then left out unless `detail` is "full". ' +
       'With `masteries`: the effects each of those masteries offers, with the effect ids other tools take (`takenBy`: already chosen on another mastery). PoE2: points per weapon set, and the attribute or option chosen on nodes.',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives the stats of every node.'),
+      nodes: z
+        .array(z.union([z.number().int(), z.string().min(1)]))
+        .min(1)
+        .max(20)
+        .optional()
+        .describe("Ids or exact names of any passives on the build's tree version."),
       masteries: z
         .array(z.union([z.number().int(), z.string().min(1)]))
         .min(1)
@@ -536,8 +550,8 @@ tools.engine<{ detail?: 'summary' | 'full'; masteries?: Array<string | number> }
         .describe('[PoE1 only] Ids or names, e.g. "Life Mastery".'),
     },
   },
-  async ({ detail, masteries }, session) => {
-    const tree = await session.getPassiveTree(masteries);
+  async ({ detail, nodes, masteries }, session) => {
+    const tree = await session.getPassiveTree(masteries, nodes);
     return detail === 'full' ? tree : compactTree(tree);
   },
 );
@@ -585,7 +599,7 @@ tools.engine<{
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Node ids or names, each with its shortest path. A name several nodes share is refused with their ids.'),
+        .describe('Node ids or unique names, each with its shortest path.'),
       deallocate: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
@@ -669,14 +683,14 @@ tools.engine<{
   'allocate_nodes',
   {
     description:
-      'Allocate passive nodes, each with its shortest path, or masteries. Returns the nodes added, the points and the stat change. Changes the build; undo_last_change reverts it. ' +
+      'Allocate passive nodes, each with its shortest path, or masteries. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
       'If one node is refused, nothing changes. Masteries go in `masteries`, not in `nodes`. `points.remaining` below 0: more points spent than the build has.',
     inputSchema: {
       nodes: z
         .array(z.union([z.string().min(1), z.number().int()]))
         .max(50)
         .optional()
-        .describe('Node ids or names, each with its shortest path. A name several nodes share is refused with their ids.'),
+        .describe('Node ids or unique names, each with its shortest path.'),
       masteries: masteriesSchema.optional(),
       weaponSet: weaponSetArg.optional(),
       attribute: attributeArg.optional(),
@@ -691,7 +705,7 @@ tools.engine<{ nodes: Array<string | number> }>(
   'deallocate_nodes',
   {
     description:
-      'Remove passive nodes, each with the nodes that depend on it. Returns the nodes removed, the points refunded and the stat change. Changes the build; undo_last_change reverts it. ' +
+      'Remove passive nodes, each with the nodes that depend on it. Returns the stat change. Changes the build; undo_last_change reverts it. ' +
       'If one node is refused, nothing changes.',
     inputSchema: {
       nodes: nodeRefsSchema.describe('Allocated node ids or names; nodes that depend on them go too.'),
@@ -773,7 +787,7 @@ tools.engine<{ count?: number; optimizeFor?: string; rankBy?: 'perPoint' | 'tota
   {
     description:
       'Rank allocated passive nodes by how little one stat loses without them, each removed with the nodes that depend on it. The build is not changed. Remove one with deallocate_nodes. ' +
-      'Only that one stat is judged. Ascendancy nodes, masteries and sockets with a jewel are left out; nodes in `skipped` were not measured, so one of them can still be the worst.',
+      'Ascendancy nodes, masteries and sockets with a jewel are left out; nodes in `skipped` were not measured, so one of them can still be the worst.',
     inputSchema: {
       count: z.number().int().positive().max(50).optional().describe('Default 10.'),
       optimizeFor: z
@@ -878,13 +892,14 @@ tools.engine<{ name: string }>(
   {
     description:
       'What a gem does: description, stat lines at its natural maximum level (quality 0), tags, requirements, active or support. ' +
+      'Also finds skills only an item or a passive grants (`grantedSkill`, `grantedBy`; stats at `statsLevel` where given); those are no gems, so no other tool can socket them. ' +
       'PoE2: also the support family (only one support of a family works in a group), stat sets and Spirit reservation.',
     inputSchema: {
-      name: z.string().min(1).describe('Name or abbreviation ("Mlts" finds Multistrike).'),
+      name: z.string().min(1).describe('Name or abbreviation ("Mlts" finds Multistrike); for a granted skill its exact name or effect id.'),
     },
   },
   async ({ name }, session) => {
-    return session.getGemByName(name, true);
+    return session.lookupGem(name);
   },
 );
 
@@ -1163,8 +1178,8 @@ tools.engine<{ slot?: string; modSlots?: number }>(
   'suggest_upgrades',
   {
     description:
-      'Rank the item slots of the build by what a realistic better item would add in DPS and EHP, to decide what to upgrade first. The build is not changed. ' +
-      '`gain` compares the present item with an estimated good rare on the same base (`benchmark`: its mods, what each is worth, warnings). It is an estimate, not an item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is already as good. ' +
+      'Rank the item slots of the build by what a realistic better item would add in DPS and EHP. The build is not changed. ' +
+      '`gain` compares the present item with an estimated good rare on the same base (`benchmark`). It is an estimate, not an item on sale: search with generate_trade_search or find_best_for_slot. A score of 0 or less: the present item is already as good. ' +
       '`priority: null` means not ranked, not unimportant (flasks, charms, limbs, grafts, Viscera, empty jewel sockets; `note` says why). `suggestedMods` weights are per 1 point of the mod, so a mod with a small weight but large rolls can be worth more.',
     inputSchema: {
       slot: z.string().optional().describe('Only this slot, as list_valid_slots names it: also gives the item text of the benchmark, and estimates an empty jewel socket.'),
