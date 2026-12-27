@@ -141,24 +141,25 @@ export function proposalNodeIds(previews: TreeMapProposalPreview[]): number[] {
 // Arguments
 // ---------------------------------------------------------------------------
 
+// What cannot be combined, or belongs to the other game, is refused when it is
+// given at all, an empty list too; only whether a step changes anything counts entries.
 const CHANGE_FIELDS = ['allocate', 'deallocate', 'masteries', 'attributes'] as const;
 /** The top-level fields of a single proposal; `weaponSet` alone only picks the graph's perspective. */
 const SHORTHAND_FIELDS = [...CHANGE_FIELDS, 'attribute', 'target', 'keepAscendancy'] as const;
 
 /** Refuse what the game does not have, and what a step cannot combine; `at` names the step in errors. */
 function checkStep(step: TreeMapStep, at: string): TreeMapStep {
-  const filled = CHANGE_FIELDS.filter((key) => (step[key]?.length ?? 0) > 0);
   if (step.target === undefined) {
     if (step.keepAscendancy !== undefined) throw new UserError(`${at}keepAscendancy only applies to \`target\``);
-    if (filled.length === 0) throw new UserError(`${at}nothing to change: give allocate, deallocate, masteries, attributes or target`);
+    if (!CHANGE_FIELDS.some((key) => (step[key]?.length ?? 0) > 0)) throw new UserError(`${at}nothing to change: give allocate, deallocate, masteries, attributes or target`);
   } else {
-    const extra = [...filled, ...(['weaponSet', 'attribute'] as const).filter((key) => step[key] !== undefined)];
+    const extra = [...CHANGE_FIELDS, 'weaponSet' as const, 'attribute' as const].filter((key) => step[key] !== undefined);
     if (extra.length > 0) {
       throw new UserError(`${at}\`target\` is the whole tree to end up with and cannot be combined with ${extra.join(', ')}; use a separate step in \`proposals\``);
     }
     if (step.target.length === 0) throw new UserError(`${at}target needs at least one node`);
   }
-  // Empty lists change nothing (and the bridge refuses some of them on the other game).
+  // Empty lists change nothing.
   return Object.fromEntries(
     Object.entries(step).filter(([, value]) => value !== undefined && !(Array.isArray(value) && value.length === 0)),
   ) as TreeMapStep;
@@ -166,11 +167,10 @@ function checkStep(step: TreeMapStep, at: string): TreeMapStep {
 
 function checkGame(step: TreeMapStep, game: Game, at: string): void {
   if (game === 'poe2') {
-    if ((step.masteries?.length ?? 0) > 0) throw new UserError(`${at}masteries are PoE1 only: the Path of Exile 2 passive tree has no masteries`);
+    if (step.masteries !== undefined) throw new UserError(`${at}masteries are PoE1 only: the Path of Exile 2 passive tree has no masteries`);
     return;
   }
-  const given = (['weaponSet', 'attribute'] as const).filter((key) => step[key] !== undefined) as string[];
-  if ((step.attributes?.length ?? 0) > 0) given.push('attributes');
+  const given = (['weaponSet', 'attribute', 'attributes'] as const).filter((key) => step[key] !== undefined);
   if (given.length > 0) {
     throw new UserError(`${at}${given.join(', ')}: PoE2 only, as the Path of Exile 1 passive tree has no weapon-set passives or attribute nodes; leave ${given.length > 1 ? 'them' : 'it'} out`);
   }
@@ -229,7 +229,7 @@ export async function previewPassiveTree(session: BuildSession, args: PreviewPas
   const render = args.render ?? 'none';
   const requested = proposalsOf(args, game);
   const single = args.proposals === undefined && requested.length > 0;
-  const { graph, proposals } = await session.previewPassiveTree({
+  const { graph, proposals: previews } = await session.previewPassiveTree({
     focus: args.focus,
     hops: args.hops,
     maxNodes: args.maxNodes,
@@ -239,6 +239,9 @@ export async function previewPassiveTree(session: BuildSession, args: PreviewPas
     proposals: requested,
     includeBackground: render !== 'none',
   });
+
+  // A preview does not make its game the active one, so every call names it (beside `variant`, not in it).
+  const proposals = previews?.map((p) => ({ ...p, applySteps: p.applySteps.map((step) => ({ ...step, args: { ...step.args, game } })) }));
 
   // What only the drawing needs stays out of the model's context.
   const { background: _background, ...graphReply } = graph;
