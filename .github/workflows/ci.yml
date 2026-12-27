@@ -31,14 +31,21 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }}, Node 22)
+    name: test (${{ matrix.os }}, Node 22, ${{ matrix.shard }}/5)
     if: github.event_name != 'push' || github.ref == 'refs/heads/master'
     runs-on: ${{ matrix.os }}
+    # The setup, a shard's work and then the test runner's own limit for one
+    # script (15 minutes) fit in it, so a hang is reported with its output even
+    # in the script that starts last.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        # Parts of the suite, each on its own runner; together they run every
+        # test:* script once. scripts/run-tests.mjs works out the parts. The
+        # number of parts is also in the job name and the test step.
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,8 +66,18 @@ jobs:
           sudo apt-get install -y luajit
           echo "LUAJIT_PATH=$(command -v luajit)" >> "$GITHUB_ENV"
 
-      - name: Build LuaJIT (MSVC)
+      # Only this small build is cached: cloning both PoB repositories takes less
+      # time than unpacking them from a cache would.
+      - name: Restore LuaJIT (MSVC)
+        id: luajit
         if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/luajit
+          key: luajit-msvc-${{ runner.os }}-${{ runner.arch }}-${{ env.LUAJIT_SHA }}
+
+      - name: Build LuaJIT (MSVC)
+        if: runner.os == 'Windows' && steps.luajit.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -78,8 +95,16 @@ jobs:
           $bin = Join-Path $env:RUNNER_TEMP 'luajit'
           New-Item -ItemType Directory -Force $bin | Out-Null
           Copy-Item (Join-Path $src 'src\luajit.exe'), (Join-Path $src 'src\lua51.dll') $bin
-          & (Join-Path $bin 'luajit.exe') -v
-          "LUAJIT_PATH=$(Join-Path $bin 'luajit.exe')" >> $env:GITHUB_ENV
+
+      - name: Use the built LuaJIT
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'luajit\luajit.exe'
+          & $exe -v
+          if ($LASTEXITCODE -ne 0) { throw "luajit.exe failed ($LASTEXITCODE)" }
+          "LUAJIT_PATH=$exe" >> $env:GITHUB_ENV
 
       - name: Use the newest Path of Building releases
         if: github.event_name == 'schedule'
@@ -101,30 +126,30 @@ jobs:
 
       # POB_SOURCE_PATH is the git clone (source layout). POB_PATH is a copy
       # flattened the way the Windows installer lays files out (src/ and
-      # runtime/ merged into the root), so both layouts are exercised.
-      - name: Clone Path of Building ${{ env.POB_TAG }}
+      # runtime/ merged into the root), so both layouts are exercised. The same
+      # for Path of Building Community (PoE2): POB2_SOURCE_PATH and POB2_PATH.
+      - name: Clone Path of Building ${{ env.POB_TAG }} and Path of Building (PoE2) ${{ env.POB2_TAG }}
         shell: bash
         run: |
-          git -c advice.detachedHead=false clone --depth 1 --branch "$POB_TAG" \
-            https://github.com/PathOfBuildingCommunity/PathOfBuilding "$RUNNER_TEMP/pob-src"
-          git -C "$RUNNER_TEMP/pob-src" log -1 --format='PoB %H %cs'
-          mkdir "$RUNNER_TEMP/pob"
-          cp -R "$RUNNER_TEMP/pob-src/src/." "$RUNNER_TEMP/pob-src/runtime/." "$RUNNER_TEMP/pob/"
-          cp "$RUNNER_TEMP/pob-src"/{manifest.xml,changelog.txt,help.txt,LICENSE.md} "$RUNNER_TEMP/pob/"
+          set -euo pipefail
+          fetch() { # repository, tag, folder
+            local src="$RUNNER_TEMP/$3-src" flat="$RUNNER_TEMP/$3"
+            git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$2" \
+              "https://github.com/PathOfBuildingCommunity/$1" "$src"
+            git -C "$src" log -1 --format="$1 $2 %H %cs"
+            mkdir "$flat"
+            cp -R "$src/src/." "$src/runtime/." "$flat/"
+            cp "$src"/{manifest.xml,changelog.txt,help.txt,LICENSE.md} "$flat/"
+          }
+          # Side by side; waiting for each one by its id makes a failure of either fail the step.
+          fetch PathOfBuilding "$POB_TAG" pob &
+          first=$!
+          fetch PathOfBuilding-PoE2 "$POB2_TAG" pob2 &
+          second=$!
+          wait "$first"
+          wait "$second"
 
-      # The same for Path of Building Community (PoE2): POB2_SOURCE_PATH is the
-      # clone, POB2_PATH the copy flattened into the installed layout.
-      - name: Clone Path of Building (PoE2) ${{ env.POB2_TAG }}
-        shell: bash
-        run: |
-          git -c advice.detachedHead=false clone --depth 1 --branch "$POB2_TAG" \
-            https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2 "$RUNNER_TEMP/pob2-src"
-          git -C "$RUNNER_TEMP/pob2-src" log -1 --format='PoB-PoE2 %H %cs'
-          mkdir "$RUNNER_TEMP/pob2"
-          cp -R "$RUNNER_TEMP/pob2-src/src/." "$RUNNER_TEMP/pob2-src/runtime/." "$RUNNER_TEMP/pob2/"
-          cp "$RUNNER_TEMP/pob2-src"/{manifest.xml,changelog.txt,help.txt,LICENSE.md} "$RUNNER_TEMP/pob2/"
-
-      - name: Test (npm run test:all)
+      - name: Test (npm run test:all, part ${{ matrix.shard }}/5)
         shell: bash
         env:
           REQUIRE_POB: '1'
@@ -133,7 +158,7 @@ jobs:
           POB2_PATH: ${{ runner.temp }}/pob2
           POB2_SOURCE_PATH: ${{ runner.temp }}/pob2-src
           POB_MCP_CONFIG_DIR: ${{ runner.temp }}/pob-mcp-config
-        run: npm run test:all
+        run: npm run test:all -- --shard ${{ matrix.shard }}/5
 
   node20:
     name: build and offline tests (Node 20)

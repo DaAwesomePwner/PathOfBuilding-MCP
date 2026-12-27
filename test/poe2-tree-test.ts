@@ -285,9 +285,8 @@ async function test3ProbeParity(bridge: LuaBridge): Promise<void> {
  * run on the probe's copy of the tree (lua/tree-copy.lua): over the whole main
  * output they equal the variant applied for real + full recalc.
  */
-export async function test3bTreeCopy(): Promise<void> {
+async function test3bTreeCopy(bridge: LuaBridge): Promise<void> {
   log('Test 3b: variants on the copy of the tree, over the whole main output');
-  const bridge = await wholeOutputBridge(env.paths, 'poe2');
   try {
     const session = await primedSession(bridge);
     // A minion skill in place of a group's gems: the output gets a Minion table.
@@ -723,10 +722,9 @@ function testAttributeCopy(): void {
   ` });
 }
 
-async function main(): Promise<void> {
-  testAttributeCopy();
-  // A bridge per test: the crash replay checks kill the engine, and three strikes open a bridge's breaker.
-  for (const test of [test1WeaponSets, test2Attributes, test3ProbeParity, test3cSearchCap, test4ClassesAndCosts, test5Searches, test6PoE1Only, test6bWeaponKeystone, testThirdSet]) {
+/** Runs a test on an engine of its own: the crash replay checks kill the engine, and three strikes open a bridge's breaker. */
+function onOwnBridge(test: (bridge: LuaBridge) => Promise<void>): () => Promise<void> {
+  return async () => {
     const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2' });
     await bridge.start();
     try {
@@ -734,9 +732,27 @@ async function main(): Promise<void> {
     } finally {
       await bridge.shutdown();
     }
-  }
-  await test3bTreeCopy();
-  await test7Mcp();
+  };
+}
+
+async function main(): Promise<void> {
+  testAttributeCopy();
+  // wholeOutputBridge sets LUA_INIT in this process while its engine starts,
+  // so that engine is up before any other one starts.
+  const wholeOutput = await wholeOutputBridge(env.paths, 'poe2');
+  // Every test has its own engine, so they run in three lanes of similar length
+  // (SLOTS in scripts/run-tests.mjs); log lines of different lanes interleave.
+  const lanes: Array<Array<() => Promise<void>>> = [
+    [() => test3bTreeCopy(wholeOutput), ...[test2Attributes, test6bWeaponKeystone].map(onOwnBridge)],
+    [test5Searches, test1WeaponSets, test6PoE1Only].map(onOwnBridge),
+    [...[test3cSearchCap, test3ProbeParity, testThirdSet, test4ClassesAndCosts].map(onOwnBridge), test7Mcp],
+  ];
+  const outcomes = await Promise.allSettled(lanes.map(async (lane) => {
+    for (const test of lane) await test();
+  }));
+  const failures = outcomes.filter((o): o is PromiseRejectedResult => o.status === 'rejected');
+  for (const f of failures.slice(1)) console.error('FAILED (another lane):', f.reason instanceof Error ? f.reason.stack ?? f.reason.message : f.reason);
+  if (failures.length > 0) throw failures[0].reason;
   log('All PoE2 tree tests passed');
 }
 
