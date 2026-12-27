@@ -530,10 +530,19 @@ async function test5Map(server: Server): Promise<void> {
   const page = openPage(html);
   const tabs = page.buttons('proposals');
   assert(tabs.length === 3 && tabs.every((t, i) => t.startsWith(labels[i])), `tabs: ${tabs}`);
-  assert(['Weapon Set 1', '0\u21922/24', 'Weapon Set 2', '0\u21923/24'].every((t) => page.text('budgets').includes(t)), `budgets: ${page.text('budgets')}`);
+  assert(['Weapon Set 1', '0 \u2192 2 / 24', 'Weapon Set 2', '0 \u2192 3 / 24'].every((t) => page.text('budgets').includes(t)), `budgets: ${page.text('budgets')}`);
   assert(['Shared Trunk', 'Weapon Set 1', 'Weapon Set 2', 'Moved set2'].every((t) => page.text('legend').includes(t)), `legend: ${page.text('legend')}`);
   assert(page.show(NIMBLE).includes('Allocated (Shared Trunk) \u2192 allocated (Weapon Set 2)'), `a moved node: ${page.details()}`);
-  assert(page.text('panels').includes('Move to another weapon set (2)') && page.text('panels').includes('"game":"poe2"'), 'the checklist and the calls');
+  const changes = page.panel('Changes').textContent;
+  assert(changes.includes('Weapon set moves (2)') && page.panel('Apply').textContent.includes('"game":"poe2"'), 'the checklist and the calls');
+  assert(changes.includes('Shared Trunk → Weapon Set 2') && changes.includes('Added (4)') && !changes.includes('Allocate in this order'), changes);
+  assert(page.text('notes').includes('Weapon sets share points') && page.text('notes').includes('net change (+2)'), 'the shared budget is explained');
+  const clusters = page.panel('Clusters').textContent;
+  assert(clusters.includes('Added · Weapon Set 2+1 pt') && !clusters.includes('+1 · 1 pt'), clusters);
+  const calls = page.panel('Apply').all().filter((e) => e.getAttribute('class') === 'apply').map((e) => e.textContent);
+  assert(calls.length === 4 && calls[0].includes('deallocate_nodes'), 'the first call refunds a node before the adds and moves');
+  deepStrictEqual(calls, reply.proposals[0].applySteps.map((s: { tool: string; args: object }, i: number) =>
+    (i + 1) + '. ' + s.tool + ' ' + JSON.stringify(s.args)), 'complete calls in execution order');
   // One attribute node, another attribute in each alternative, none now.
   page.show(ATTRIBUTE);
   for (const [i, mine, other] of [[0, 'Dexterity', 'Intelligence'], [1, 'Intelligence', 'Dexterity']] as const) {

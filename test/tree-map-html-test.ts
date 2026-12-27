@@ -86,6 +86,8 @@ class FakeElement {
   value = '';
   checked = false;
   open = false;
+  focused = false;
+  focus(): void { this.focused = true; }
   offsetWidth = 100;
   offsetHeight = 40;
   namespaceURI = 'svg';
@@ -121,6 +123,7 @@ class FakeElement {
     for (const h of this.handlers.get(type) ?? []) h({ type, target: this, preventDefault() {}, ...event });
   }
   all(): FakeElement[] { return this.children.flatMap((c) => [c, ...c.all()]); }
+  contains(node: FakeElement | null): boolean { return node != null && (node === this || this.all().includes(node)); }
   /** Only the one selector the page uses. */
   querySelectorAll(selector: string): FakeElement[] {
     assert(selector === '.item.on', `querySelectorAll(${selector}) is not in the stand-in DOM`);
@@ -133,6 +136,9 @@ class FakeElement {
 /** A map opened in a stand-in browser, used through what its reader sees. */
 export interface Page {
   text(id: string): string;
+  element(id: string): FakeElement;
+  /** The rendered disclosure, including its summary, checkboxes and ordered calls. */
+  panel(title: string): FakeElement;
   /** Labels of the buttons in a part of the page. */
   buttons(id: string): string[];
   /** Presses the button of `id` whose text starts with `label`. */
@@ -160,6 +166,9 @@ export function openPage(html: string): Page {
     assert(e, `the page has no element #${id}`);
     return e;
   };
+  // Preserve the search container's static descendants for focus transitions.
+  get('search-box').appendChild(get('search'));
+  get('search-box').appendChild(get('found'));
   const document = {
     hidden: false,
     getElementById: (id: string) => byId.get(id) ?? null,
@@ -175,6 +184,12 @@ export function openPage(html: string): Page {
   const buttonsOf = (id: string) => get(id).all().filter((e) => e.tag === 'button');
   return {
     text: (id) => get(id).textContent,
+    element: get,
+    panel(title) {
+      const panel = get('panels').children.find((e) => e.tag === 'details' && e.getAttribute('data-title') === title);
+      assert(panel, 'missing panel ' + title);
+      return panel;
+    },
     buttons: (id) => buttonsOf(id).map((b) => b.textContent),
     press(id, label) {
       const b = buttonsOf(id).find((x) => x.textContent.startsWith(label));
@@ -331,13 +346,38 @@ function test2Documents(): void {
   const diff = openPage(maps[2][1]);
   has(diff.text('proposals'), ['One', '+1 point'], 'single proposal');
   has(diff.text('legend'), ['Added1'], 'legend of the diff');
-  has(diff.text('panels'), ['Allocate in this order (1)', 'Small 4', 'allocate_nodes {"nodes":[4],"game":"poe1"}'], 'panels');
+  has(diff.text('panels'), ['Added (1)', 'Small 4', 'allocate_nodes {"nodes":[4],"game":"poe1"}'], 'panels');
+  has(diff.panel('Changes').textContent, ['Net changes by type. See Apply for the exact call order.', '+1 pt'], 'net checklist');
+  has(diff.panel('Routes').textContent, ['Deep Wisdom › Small 4', '+1 pt'], 'route path and cost');
+  const check = diff.panel('Changes').all().find((e) => e.getAttribute('type') === 'checkbox');
+  assert(check?.getAttribute('aria-label') === 'Done: Small 4 #4', 'the check identifies its node');
+  check.checked = true;
+  check.dispatch('change');
+  assert(check.parentNode?.getAttribute('class') === 'done', 'checking a change marks its row');
+  assert(!diff.panel('Apply').open, 'calls start collapsed');
+  diff.press('panels', 'Apply');
+  assert(diff.panel('Apply').open && diff.panel('Apply').firstChild?.focused, 'the shortcut opens Apply and focuses its summary');
+  diff.press('panels', 'Small 4');
+  has(diff.details(), ['Small 4', '#4'], 'clicking a checklist row pins the node');
+  const box = diff.element('search-box'), input = diff.element('search'), found = diff.element('found');
+  input.value = 'Deep Wisdom';
+  input.dispatch('input');
+  assert(!found.hidden && found.firstChild, 'typing opens the search results');
+  box.dispatch('focusout', { target: input, relatedTarget: found.firstChild });
+  assert(!found.hidden, 'tabbing from the input to a result keeps the list open');
+  box.dispatch('focusout', { target: found.firstChild, relatedTarget: diff.element('zoom').firstChild });
+  assert(found.hidden, 'tabbing from the results to zoom dismisses the list');
+  input.dispatch('input');
+  diff.press('found', 'Deep Wisdom');
+  assert(found.hidden && diff.details().includes('#3'), 'clicking a result dismisses the list and pins the node');
   has(diff.show(4), ['Not allocated \u2192 allocated', 'Requested node', '5% increased Damage'], 'added node');
   const alternatives = openPage(maps[3][1]);
   alternatives.press('proposals', 'Two');
   has(alternatives.text('notes'), ['Refused at step 2', 'No path'], 'refused alternative');
+  lacks(alternatives.text('panels'), ['Apply', 'allocate_nodes'], 'no calls for a refused proposal');
   const sets = openPage(maps[6][1]);
-  has(sets.text('budgets'), ['Weapon Set 1', 'Weapon Set 2', '0\u21921/24'], 'weapon-set budgets');
+  has(sets.text('budgets'), ['Weapon Set 1', 'Weapon Set 2', '0 \u2192 1 / 24', '23 left'], 'weapon-set budgets');
+  has(sets.panel('Changes').textContent, ['Weapon Set 1 → Weapon Set 2'], 'set transition');
   has(sets.show(3), ['Allocated (Weapon Set 1) \u2192 allocated (Weapon Set 2)'], 'moved node');
 
   // Hostile text: shown as text, never markup, in the title, names, stats, labels, refusals and jewel names.
@@ -346,12 +386,16 @@ function test2Documents(): void {
     g.nodes[2] = { ...g.nodes[2], name: evil, stats: [evil] };
     g.clusters[0] = { ...g.clusters[0], label: evil, notables: [evil] };
     g.nodes[3] = { ...g.nodes[3], legalRefusal: evil };
-    const html = map('poe1', g, [addNode4(evil), proposal(evil, { valid: false, refusals: [evil] })], evil);
+    const hostile = addNode4(evil);
+    hostile.applySteps[0].args.nodes = [4, evil + ', 5'];
+    const html = map('poe1', g, [hostile, proposal(evil, { valid: false, refusals: [evil] })], evil);
     assertSelfContained(html, `hostile ${JSON.stringify(evil)}`);
     assert((html.match(/<script\b/g) ?? []).length === 2 && !/<img\b/i.test(html) && !html.includes('<!--'), `hostile ${JSON.stringify(evil)}: markup in the document`);
     const page = openPage(html);
     has(page.show(3), [evil], 'hostile name');
     has(page.text('notes') + page.text('proposals') + page.text('panels'), [evil], 'hostile labels');
+    has(page.text('notes'), [evil], 'unfamiliar caveats stay intact');
+    has(page.panel('Apply').textContent, [JSON.stringify(hostile.applySteps[0].args)], 'line breaks preserve JSON and hostile arguments');
     page.press('views', 'Current');
     has(page.show(4), [`Cannot be allocated now: ${evil}`], 'hostile refusal');
     lacks([...page.tags()].join(' '), ['img', 'script'], 'elements made');

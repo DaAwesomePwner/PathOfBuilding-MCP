@@ -84,47 +84,78 @@ const STYLE = `
 }
 .wrap {
   --fg: var(--foreground, var(--fb-fg)); --mut: var(--muted-foreground, var(--fb-muted));
+  --mut-ui: color-mix(in srgb, var(--mut) 70%, var(--fg));
   --surface: var(--card, var(--fb-card)); --pop: var(--popover, var(--fb-popover));
   --sec: var(--secondary, var(--fb-secondary)); --line: var(--border, var(--fb-border));
   --pri: var(--primary, var(--fb-primary)); --red: var(--destructive, var(--fb-red));
   --warn: var(--warning, var(--fb-warn)); --green: var(--success, var(--fb-green));
   --rad: var(--radius, 8px);
+  --quiet: var(--muted, var(--sec)); --base: var(--background, var(--surface));
+  --tint: color-mix(in srgb, var(--pri) 12%, var(--base));
+  --accent: color-mix(in srgb, var(--pri) 60%, var(--fg));
+  --danger: color-mix(in srgb, var(--red) 65%, var(--fg));
   --trunk: color-mix(in srgb, var(--fg) 62%, var(--surface));
-  display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column; gap: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
   color: var(--fg); font-size: 13px; line-height: 1.4;
   font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
 [hidden] { display: none !important; }
-h1 { font-size: 16px; line-height: 1.3; margin: 0; font-weight: 650; overflow-wrap: anywhere; }
-.muted { color: var(--mut); font-size: 12px; }
+h1 { font-size: 17px; line-height: 1.3; margin: 0 0 3px; text-wrap: balance; font-weight: 650; overflow-wrap: anywhere; }
+.muted { color: var(--mut-ui); font-size: 12px; }
 .mono { font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-variant-numeric: tabular-nums; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.spread { justify-content: space-between; }
 button, input { font: inherit; color: inherit; }
+button, summary { cursor: pointer; }
 .btn {
-  border: 1px solid var(--line); background: var(--sec); border-radius: 6px; padding: 4px 9px;
-  font-size: 12px; font-weight: 500; cursor: pointer; min-height: 28px; max-width: 100%; overflow-wrap: anywhere; text-align: left;
+  border: 1px solid transparent; border-radius: 6px; padding: 4px 8px; background: none;
+  font-size: 12px; font-weight: 500; min-height: 30px; max-width: 100%; overflow-wrap: anywhere;
 }
-.btn:hover { border-color: var(--mut); }
-.btn[aria-pressed="true"] { background: var(--pri); border-color: var(--pri); color: var(--primary-foreground, #fff); }
-.btn small { font-size: 11px; opacity: .85; margin-left: 5px; }
-.btn.sq { min-width: 28px; text-align: center; padding: 4px 6px; }
-:focus-visible { outline: 2px solid var(--pri); outline-offset: 1px; }
-.budgets { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 12px; }
-.budget .cap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 6px; font-size: 12px; }
-.budget .left { font-size: 11px; }
-.meter { position: relative; margin-top: 3px; height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 14%, transparent); overflow: hidden; }
-.meter i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 3px; }
-.over { color: var(--red); font-weight: 600; }
-.note { border-left: 3px solid var(--warn); padding: 2px 0 2px 9px; font-size: 12px; overflow-wrap: anywhere; }
-.note.bad { border-color: var(--red); }
-.note.info { border-color: var(--pri); }
-.note ul { margin: 0; padding: 0; list-style: none; }
-.note summary { padding: 0; font-weight: 600; font-size: 12px; }
+.btn:hover, .item:hover, .item.on { background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.btn[aria-pressed="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
+.btn.sq { min-width: 30px; padding: 2px 5px; font-size: 16px; }
+:focus-visible { outline: 2px solid var(--pri); outline-offset: -2px; }
+#proposals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+#proposals .btn, .single { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
+#proposals .btn { border-color: var(--line); padding: 6px 9px; }
+#proposals .btn[aria-pressed="true"] { border-color: var(--pri); color: var(--fg); }
+#proposals .btn:hover { border-color: var(--mut-ui); }
+.single { grid-column: 1 / -1; justify-content: flex-start; }
+.badge { background: color-mix(in srgb, var(--fg) 7%, transparent); border-radius: 12px; padding: 2px 8px; font-size: 11px; font-weight: 600; text-align: center; text-wrap: balance; flex-shrink: 0; max-width: 52%; }
+[aria-pressed="true"] .badge { color: var(--primary-foreground, white); background: var(--pri); }
+#proposals .bad { color: var(--danger); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.budgets { display: grid; grid-template-columns: repeat(auto-fit, minmax(114px, 1fr)); gap: 10px 18px; }
+.cap { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; flex-wrap: wrap; font-size: 12px; font-weight: 600; }
+.cap .muted { font-size: 11px; font-weight: 400; }
+.usage { margin-top: 2px; font-size: 12px; }
+.meter { margin-top: 4px; height: 4px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 12%, transparent); overflow: hidden; }
+.meter i { display: block; height: 4px; border-radius: 3px; }
+.over, .loss { color: var(--danger); font-weight: 600; }
+.gain { color: color-mix(in srgb, var(--green) 58%, var(--fg)); }
+#notes { display: grid; gap: 6px; }
+.note { font-size: 12px; color: var(--mut-ui); }
+.note.bad { background: color-mix(in srgb, var(--red) 10%, transparent); border-left: 3px solid var(--red); padding: 8px 10px; color: var(--fg); }
+.bad strong { color: var(--danger); }
+.note ul { margin: 4px 0 0; padding-left: 18px; }
+.note li + li { margin-top: 3px; }
+.note summary { font-weight: 500; }
+.note summary:hover { color: var(--fg); }
 .map-box { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: var(--rad); }
-.map-bar { padding: 6px; border-bottom: 1px solid var(--line); }
+.map-bar { display: grid; grid-template-columns: 1fr auto; gap: 6px 8px; padding: 8px; border-bottom: 1px solid var(--line); align-items: center; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+#views { justify-self: start; background: color-mix(in srgb, var(--fg) 6%, transparent); border-radius: 8px; padding: 2px; }
+#views [aria-pressed="true"] { background: var(--base); box-shadow: 0 1px 3px #0002; color: var(--fg); }
+#views .btn { padding-inline: 13px; }
+#zoom { justify-self: end; }
+#zoom .sq { border-color: var(--line); }
+#zoom .btn:last-child { margin-left: 4px; }
+#zoom .btn:last-child[aria-pressed="true"]::before { content: "✓ "; }
+.search { position: relative; width: 235px; max-width: 100%; justify-self: end; }
+#views[hidden] + .search { grid-column: 1 / -1; width: 100%; }
+.search input { width: 100%; height: 32px; padding: 3px 10px; font-size: 12px; background: var(--base); border: 1px solid var(--line); border-radius: 6px; }
+.search input::placeholder { color: var(--mut-ui); }
+.found { position: absolute; z-index: 4; top: 35px; right: 0; width: 100%; background: var(--pop); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.28); max-height: 300px; overflow: auto; }
 .map-area { position: relative; overflow: hidden; }
 #tree { display: block; width: 100%; height: 500px; touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
 #tree.drag { cursor: grabbing; }
@@ -141,45 +172,74 @@ button, input { font: inherit; color: inherit; }
 .detail { border-top: 1px solid var(--line); padding: 7px 8px; min-height: 36px; display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; }
 .detail .facts { min-width: 0; overflow-wrap: anywhere; }
 .acts { flex: none; flex-wrap: nowrap; }
-.search { position: relative; flex: 1 1 180px; }
-.search input { width: 100%; height: 28px; padding: 3px 8px; font-size: 12px; background: var(--sec); border: 1px solid var(--line); border-radius: 6px; }
-.found { position: absolute; z-index: 4; top: 31px; right: 0; width: 260px; background: var(--pop); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.28); overflow: hidden; }
 .item {
-  display: block; width: 100%; border: 0; border-radius: 5px; background: none; padding: 4px 7px; font-size: 12px; text-align: left; cursor: pointer; overflow-wrap: anywhere;
+  display: block; width: 100%; border: 0; border-radius: 5px; background: none; padding: 7px 6px; font-size: 12px; text-align: left; overflow-wrap: anywhere;
 }
-.item:hover, .item.on { background: color-mix(in srgb, var(--fg) 9%, transparent); }
-.item .top { display: flex; justify-content: space-between; gap: 8px; }
-.item .top .mono { white-space: nowrap; }
-.panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 10px; align-items: start; }
-details.panel { border: 1px solid var(--line); border-radius: var(--rad); background: var(--surface); min-width: 0; }
-summary { cursor: pointer; padding: 7px 10px; font-weight: 600; }
-summary .muted { font-weight: 400; margin-left: 4px; }
-.scroll { max-height: 340px; overflow: auto; padding: 0 5px 6px; }
-.scroll h2 { font-size: 12px; margin: 6px 7px 2px; font-weight: 600; color: var(--mut); }
+.top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.top > :last-child { flex: none; }
+.top .row { gap: 12px; }
+.panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; align-items: start; }
+.panel { min-width: 0; border-top: 1px solid var(--line); }
+.panel[data-title="Clusters"]:first-child, .panel[data-title="Routes"], .panel[data-title="Apply"] { grid-column: 1 / -1; }
+.panel summary { padding: 10px 2px; font-weight: 650; font-size: 14px; }
+summary::marker { color: var(--mut-ui); font-size: 11px; }
+summary .muted { font-weight: 400; margin-left: 7px; }
+.scroll { max-height: 380px; overflow: auto; padding-bottom: 8px; }
+.scroll h2 { font-size: 12px; margin: 9px 0 3px; font-weight: 600; color: var(--mut-ui); }
 .scroll ol { list-style: none; margin: 0; padding: 0; }
-.scroll li { display: flex; align-items: flex-start; gap: 4px; }
-.scroll li input { margin: 7px 0 0 7px; accent-color: var(--pri); flex: none; }
-.scroll li.done .item { opacity: .5; text-decoration: line-through; }
-.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
-.apply { margin: 0; padding: 0 7px 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.scroll li { display: flex; align-items: center; gap: 4px; }
+.scroll li input { width: 15px; height: 15px; margin: 0 4px; accent-color: var(--pri); flex: none; cursor: pointer; }
+.scroll li.done .item { color: var(--mut-ui); text-decoration: line-through; }
+.scroll li + li, .scroll > * + .item, .apply + .apply { border-top: 1px solid var(--line); border-radius: 0; }
+.hint { margin: 0 0 4px; }
+.hint button { border: 0; padding: 0; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.entry { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.entry b, .top b { font-weight: 600; }
+.entry .muted, .item > .muted { display: block; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.set { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; color: var(--mut-ui); white-space: nowrap; }
+.move { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 3px; }
+.move .set { background: var(--quiet); border-radius: 10px; padding: 2px 7px; color: var(--fg); }
+.cost { font-size: 12px; font-weight: 600; white-space: nowrap; text-align: right; }
+.index { min-width: 22px; font-size: 11px; line-height: 22px; border-radius: 6px; text-align: center; background: var(--quiet); }
+.apply { display: grid; grid-template-columns: auto 155px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 8px 6px; font-size: 12px; }
+.apply code { white-space: pre-wrap; font-size: 12px; color: var(--mut-ui); }
+@media (max-width: 640px) {
+  .panels, #proposals { grid-template-columns: minmax(0, 1fr); }
+  .map-bar { grid-template-columns: auto minmax(0, 1fr); }
+  #presets, #zoom { grid-column: 1 / -1; }
+  .budgets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .controls { justify-content: center; }
+  #views, #zoom { justify-self: stretch; }
+  .controls .btn { flex: 1 0 auto; }
+  .search { width: 100%; min-width: 0; }
+  .found { width: 260px; }
+  .apply { grid-template-columns: auto minmax(0, 1fr); row-gap: 2px; }
+  .apply code { grid-column: 2; }
+}
 @media (max-width: 520px) {
   #tree { height: 360px; }
-  .budgets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .search { flex: 1 1 100%; }
-  .found { left: 0; width: auto; max-width: none; }
-  .scroll { max-height: 280px; }
+  .scroll { max-height: 340px; }
+  #views .btn, .map-bar .btn { padding-inline: 5px; }
+  .legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 330px) {
+  .map-bar { grid-template-columns: minmax(0, 1fr); }
+  .found { width: 100%; }
+  .legend { display: flex; }
+  .top { flex-wrap: wrap; gap: 2px 6px; }
 }
 `;
 
-const BODY = `<div class="budgets" id="budgets"></div>
-<div class="row" id="proposals" role="group" aria-label="Proposals" hidden></div>
+const BODY = `<div id="proposals" role="group" aria-label="Proposals" hidden></div>
+<div class="budgets" id="budgets"></div>
 <div id="notes"></div>
 <div class="map-box">
-<div class="map-bar row spread">
-<div class="row" id="views" role="group" aria-label="Tree shown" hidden></div>
-<div class="row" id="presets" role="group" aria-label="Zoom to"></div>
-<div class="row" id="zoom" role="group" aria-label="Map controls"></div>
-<div class="search"><input id="search" type="search" placeholder="Find a node by name or id" aria-label="Find a node by name or id" autocomplete="off"><div class="found" id="found" hidden></div></div>
+<div class="map-bar">
+<div class="controls" id="views" role="group" aria-label="Tree shown" hidden></div>
+<div class="search" id="search-box"><input id="search" type="search" placeholder="Node name or ID" aria-label="Find a node by name or id" autocomplete="off"><div class="found" id="found" hidden></div></div>
+<div class="controls" id="presets" role="group" aria-label="Zoom to"></div>
+<div class="controls" id="zoom" role="group" aria-label="Map controls"></div>
 </div>
 <div class="map-area" id="area">
 <svg id="tree" role="group" tabindex="0" aria-label="Passive tree map. Drag to pan, scroll or press plus and minus to zoom, click a node for details."></svg>
@@ -851,45 +911,54 @@ function renderBudgets() {
     var max = r[3] || 0, left = num(r[5]) ? r[5] : max - r[2], over = left < 0;
     var fill = el('i'); fill.style.width = (max ? Math.min(100, 100 * r[2] / max) : r[2] ? 100 : 0) + '%'; fill.style.background = over ? 'var(--red)' : r[4];
     return el('div', { 'class': 'budget' }, [
-      el('div', { 'class': 'cap' }, [el('span', {}, r[0]), el('span', { 'class': 'mono' + (over ? ' over' : '') }, [
-        (r[1] !== r[2] ? r[1] + '\u2192' + r[2] : r[2]) + '/' + max
-      ])]),
-      el('div', { 'class': 'meter' }, fill),
-      el('div', { 'class': 'left ' + (over ? 'over' : 'muted') }, over ? -left + ' over the limit' : left + ' left')
+      el('div', { 'class': 'cap' }, [r[0], el('span', { 'class': over ? 'over' : 'muted' }, over ? -left + ' over' : left + ' left')]),
+      el('div', { 'class': 'usage' }, [
+        r[1] !== r[2] ? el('span', { 'class': 'muted' }, r[1] + ' \u2192 ') : null,
+        el('b', { 'class': over ? 'over' : '' }, String(r[2])), el('span', { 'class': 'muted' }, ' / ' + max)
+      ]),
+      el('div', { 'class': 'meter' }, fill)
     ]);
   }));
 }
 function verdict(p) {
-  if (p.valid === false) return 'refused';
-  if (p.unchanged) return 'no change';
+  if (p.valid === false) return 'Refused';
+  if (p.unchanged) return 'No change';
   var pts = p.points || {}, asc = (pts.ascendancySpent || 0) - (pts.ascendancyRefunded || 0);
-  return signed(pts.net || 0) + (Math.abs(pts.net) === 1 ? ' point' : ' points') + (asc ? ', ' + signed(asc) + ' ascendancy' : '');
+  return signed(pts.net || 0) + (Math.abs(pts.net) === 1 ? ' point' : ' points') + (asc ? ' \u00b7 ' + signed(asc) + ' asc.' : '');
 }
 function renderProposals() {
-  var box = empty($('proposals'));
+  var box = $('proposals');
   box.hidden = !HAS_PROPOSALS;
   if (!HAS_PROPOSALS) return;
-  if (models.length === 1) {
-    put(box, [el('strong', {}, clean(DATA.proposals[0].label)), el('span', { 'class': 'muted' }, verdict(DATA.proposals[0]))]);
-    return;
-  }
   DATA.proposals.forEach(function (p, i) {
-    var b = button([clean(p.label) || 'Proposal ' + (i + 1), el('small', {}, verdict(p))], function () { choose(i); });
+    var label = clean(p.label) || 'Proposal ' + (i + 1);
+    var badge = el('span', { 'class': 'badge' + (p.valid === false ? ' bad' : '') }, verdict(p));
+    if (models.length === 1) {
+      put(box, el('div', { 'class': 'single' }, [el('strong', {}, label), badge]));
+      return;
+    }
+    var b = button([el('span', {}, label), badge], function () { choose(i); });
     pressed(b, i === S.index); box.appendChild(b);
   });
 }
 function noteBox(kind, title, lines) {
   if (!lines.length) return null;
-  if (lines.length === 1) return el('div', { 'class': 'note ' + kind }, [el('strong', {}, title + ': '), lines[0]]);
   var list = el('ul', {}, lines.map(function (t) { return el('li', {}, t); }));
-  if (kind === 'bad') return el('div', { 'class': 'note bad' }, [el('strong', {}, title), list]);
+  if (kind === 'bad') return el('div', { 'class': 'note bad', role: 'alert' }, [el('strong', {}, title), list]);
   var d = el('details', { 'class': 'note ' + kind }, [el('summary', {}, title + ' (' + lines.length + ')'), list]);
-  d.open = lines.length < 4 && V.w > 480;
+  d.open = kind === 'info' || lines.some(function (line) { return line.includes('applySteps'); });
   return d;
+}
+// Translate the two routine cost notes only. Preserve unfamiliar caveats verbatim.
+function costNote(t) {
+  if (t === 'pathCost is the cost of each node on its own from the tree as it is; shared ways are counted in each')
+    return 'Each node’s cost is measured from the current tree. Shared paths count toward each node that needs them.';
+  var net = /^points\.net \((-?\d+)\) is not spent minus refunded: weapon sets share their points, so passives that join, leave or move between them change the total by another amount$/.exec(t);
+  return net ? 'Weapon sets share points. Adding, refunding or moving nodes between sets can make the net change (' + signed(Number(net[1])) + ') differ from the sum of the individual costs.' : t;
 }
 function renderNotes() {
   var p = model().p, warn = [], info2 = [];
-  arr(p && p.caveats).concat(arr(G.caveats)).forEach(function (t) { t = clean(t); if (warn.indexOf(t) < 0) warn.push(t); });
+  arr(p && p.caveats).concat(arr(G.caveats)).forEach(function (t) { t = costNote(clean(t)); if (warn.indexOf(t) < 0) warn.push(t); });
   arr(G.focusResolved).forEach(function (f) {
     if (f.note) info2.push(clean(f.request) + ': ' + clean(f.note));
     else if (!arr(f.ids).length) info2.push(clean(f.request) + ': no such node');
@@ -902,7 +971,7 @@ function renderNotes() {
   if (p && p.valid === false && !bad.length) bad.push('Path of Building refuses this proposal.');
   put(empty($('notes')), [
     noteBox('bad', 'Refused' + (p && p.failedStep ? ' at step ' + p.failedStep : ''), bad),
-    noteBox('warn', 'Note', warn), noteBox('info', 'Map', info2)
+    noteBox('warn', 'Calculation notes', warn), noteBox('info', 'Map details', info2)
   ]);
   $('notes').hidden = !$('notes').firstChild;
 }
@@ -946,26 +1015,49 @@ function item(kids, hl) {
   return b;
 }
 function dot(color) { var d = el('span', { 'class': 'dot' }); d.style.background = color; return d; }
-function top(left, right) { return el('span', { 'class': 'top' }, [el('span', {}, left), el('span', { 'class': 'mono' }, right)]); }
+function top(left, right) { return el('span', { 'class': 'top' }, [el('span', {}, left), right]); }
 function panel(title, extra, kids, open) {
   var d = el('details', { 'class': 'panel' }, [el('summary', {}, [title, el('span', { 'class': 'muted' }, extra)]), el('div', { 'class': 'scroll' }, kids)]);
   d.open = open; d.setAttribute('data-title', title);
   return d;
 }
-function clusterCard(c) {
-  var delta = [c.addedPoints ? '+' + c.addedPoints : '', c.removedPoints ? '\u2212' + c.removedPoints : ''].filter(Boolean).join(' ');
-  var meta = [clean(c.role), HAS_SETS && num(c.weaponSet) ? setName(c.weaponSet) : ''].filter(Boolean).join(' \u00b7 ');
-  var notables = arr(c.notables).map(clean).filter(function (n) { return n !== clean(c.label); });
-  return item([
-    top([dot(setColor(c.weaponSet || 0)), el('b', {}, clean(c.label))], [delta ? delta + ' \u00b7 ' : '', plural(c.points || 0, 'pt')]),
-    meta || notables.length ? el('span', { 'class': 'muted' }, [meta, notables.join(', ')].filter(Boolean).join(' \u00b7 ')) : null
-  ], { nodes: arr(c.nodes) });
+function setLabel(ws) {
+  return el('span', { 'class': 'set' }, [dot(setColor(ws)), setName(ws)]);
 }
-function changeRow(sign, color, m, meta) {
-  var li = el('li'), tick = el('input', { type: 'checkbox', 'aria-label': 'Done: ' + m.name });
+function cost(text, tone) {
+  return el('span', { 'class': 'cost ' + (tone || '') }, text);
+}
+function clusterCard(c) {
+  var role = c.role === 'weaponSet' ? 'Unchanged' : capital(clean(c.role));
+  var notables = arr(c.notables).map(clean).filter(function (n) { return n !== clean(c.label); });
+  var meta = [role, HAS_SETS && num(c.weaponSet) ? setName(c.weaponSet) : '', notables.join(', ')].filter(Boolean);
+  var total = plural(c.points || 0, 'pt');
+  // A whole new cluster already gives its delta in the total. Mixed changes need both.
+  if (c.addedPoints && c.role !== 'added') meta.push('+' + c.addedPoints);
+  if (c.removedPoints) meta.push(signed(-c.removedPoints));
+  return item(el('span', { 'class': 'entry' }, [
+    dot(setColor(c.weaponSet || 0)),
+    el('span', {}, [el('b', {}, clean(c.label)), el('span', { 'class': 'muted' }, meta.join(' \u00b7 '))]),
+    cost(c.role === 'added' && c.addedPoints ? '+' + total : total, c.role === 'added' ? 'gain' : '')
+  ]), { nodes: arr(c.nodes) });
+}
+function changeRow(m, meta, right, move) {
+  var li = el('li'), tick = el('input', { type: 'checkbox', 'aria-label': 'Done: ' + m.name + ' #' + m.id });
   tick.addEventListener('change', function () { li.classList.toggle('done', tick.checked); });
-  var mark = el('b', { 'class': 'mono' }, sign + ' '); mark.style.color = color;
-  return put(li, [tick, item([el('span', {}, [mark, m.name, ' ']), el('span', { 'class': 'muted' }, meta.filter(Boolean).join(' \u00b7 '))], { nodes: [m.id], pin: m.id })]);
+  var detail = meta.filter(function (t) { return t && t !== m.name; }).join(' \u00b7 ');
+  var label = el('b', {}, m.name);
+  return put(li, [tick, item([
+    right ? top(label, right) : label,
+    detail ? el('span', { 'class': 'muted' }, detail) : null,
+    move ? el('span', { 'class': 'move' }, [setLabel(move.from), ' \u2192 ', setLabel(move.to)]) : null
+  ], { nodes: [m.id], pin: m.id })]);
+}
+function nodeCost(c, side, refund) {
+  var charge = c.pointCost === 'none' ? 'Free' : (refund ? '\u2212' : '+') + (c.pointCost === 'ascendancy' ? '1 asc.' : '1 pt');
+  return el('span', { 'class': 'row' }, [
+    HAS_SETS && !c.ascendancyName ? setLabel(side.ws) : null,
+    cost(charge, c.pointCost === 'none' ? '' : refund ? 'loss' : 'gain')
+  ]);
 }
 function checklist(p) {
   var marks = model().marks, out = [], count = 0;
@@ -974,47 +1066,61 @@ function checklist(p) {
     count += list.length;
     out.push(el('h2', {}, title + ' (' + list.length + ')'), el('ol', {}, list.map(row)));
   }
-  function common(m, c, side) {
-    return [m.kind === 's' ? '' : KIND_NAMES[m.kind], HAS_SETS && side.ws ? setName(side.ws) : '',
-      side.attribute ? attrName(side.attribute) : '', side.choice ? clean(side.choice) : '',
-      c.pointCost === 'ascendancy' ? 'ascendancy point' : c.pointCost === 'none' ? 'no point' : ''];
+  function common(m, side) {
+    return [m.kind === 's' ? '' : KIND_NAMES[m.kind],
+      side.attribute ? attrName(side.attribute) : '', side.choice ? clean(side.choice) : ''];
   }
   section('Refund', arr(p.removed), function (c) {
     var m = marks.get(c.id);
-    return changeRow('\u2212', 'var(--red)', m, common(m, c, m.before).concat(c.reason && c.reason !== 'requested' ? REASONS[c.reason] : ''));
+    return changeRow(m, common(m, m.before).concat(c.reason && c.reason !== 'requested' ? REASONS[c.reason] : ''), nodeCost(c, m.before, true));
   });
   var order = new Map();
   arr(p.joinOrder).forEach(function (id, i) { order.set(id, i); });
   var added = arr(p.added).map(function (c, i) { return { c: c, at: order.has(c.id) ? order.get(c.id) : order.size + i }; }).sort(function (a, b) { return a.at - b.at; });
-  section('Allocate in this order', added, function (a) {
+  section('Added', added, function (a) {
     var m = marks.get(a.c.id);
-    return changeRow('+', 'var(--green)', m, common(m, a.c, m.after).concat(m.mastery && m.mastery.stats ? clean(m.mastery.stats) : ''));
+    return changeRow(m, common(m, m.after).concat(m.mastery && m.mastery.stats ? clean(m.mastery.stats) : ''), nodeCost(a.c, m.after, false));
   });
-  section('Move to another weapon set', arr(p.weaponSetChanged), function (c) {
-    return changeRow('\u2192', 'var(--fg)', marks.get(c.id), [arrow(setName(c.from), setName(c.to))]);
+  section('Weapon set moves', arr(p.weaponSetChanged), function (c) {
+    return changeRow(marks.get(c.id), [], null, c);
   });
   var fresh = new Set(arr(p.added).map(function (c) { return c.id; }));
   function old(c) { return !fresh.has(c.id); }
-  section('Change the choice', arr(p.attributeChanged).filter(old), function (c) {
-    return changeRow('~', 'var(--changed)', marks.get(c.id), [c.from ? arrow(attrName(c.from), attrName(c.to)) : attrName(c.to)]);
+  section('Choice changes', arr(p.attributeChanged).filter(old), function (c) {
+    return changeRow(marks.get(c.id), [c.from ? arrow(attrName(c.from), attrName(c.to)) : attrName(c.to)]);
   });
-  section('Change the mastery effect', arr(p.masteries).filter(old), function (c) {
-    return changeRow('~', 'var(--changed)', marks.get(c.id), [c.stats ? clean(c.stats) : c.effect != null ? 'effect ' + c.effect : '']);
+  section('Mastery changes', arr(p.masteries).filter(old), function (c) {
+    return changeRow(marks.get(c.id), [c.stats ? clean(c.stats) : c.effect != null ? 'effect ' + c.effect : '']);
   });
   return { count: count, kids: out };
 }
-function routeCard(r) {
-  var path = arr(r.path);
-  var steps = [];
-  path.forEach(function (s, i) {
-    if (i) steps.push(' \u203a ');
+function stepIndex(i) { return el('span', { 'class': 'index' }, (i + 1) + '. '); }
+function routeCard(r, i) {
+  var path = arr(r.path), steps = [], ids = path.map(function (s) { return s.id; });
+  path.forEach(function (s, j) {
+    if (j) steps.push(' \u203a ');
     steps.push(s.alreadyAllocated ? clean(s.name) : el('b', {}, clean(s.name)));
   });
-  return item([
-    top([dot(setColor(r.weaponSet || 0)), el('b', {}, clean(r.target && r.target.name))], '+' + plural(r.pointsAdded || 0, 'pt')),
-    el('span', { 'class': 'muted' }, steps),
-    r.promotedFromWeaponSet ? el('span', { 'class': 'muted' }, ' \u00b7 moves weapon set nodes to the shared trunk') : null
-  ], { nodes: path.map(function (s) { return s.id; }), path: path.map(function (s) { return s.id; }), pin: r.target && r.target.id });
+  return item(el('span', { 'class': 'entry' }, [
+    stepIndex(i),
+    el('span', {}, [
+      el('span', { 'class': 'row' }, [el('b', {}, clean(r.target && r.target.name)), HAS_SETS ? setLabel(r.weaponSet || 0) : null]),
+      el('span', { 'class': 'muted' }, steps),
+      r.promotedFromWeaponSet ? el('span', { 'class': 'muted' }, 'Moves weapon set nodes to the shared trunk') : null
+    ]),
+    cost('+' + plural(r.pointsAdded || 0, 'pt'))
+  ]), { nodes: ids, path: ids, pin: r.target && r.target.id });
+}
+function applyRow(s, i) {
+  // Let narrow layouts break at commas without changing the JSON a player copies.
+  var args = el('code', { 'class': 'mono' });
+  JSON.stringify(s.args).split(',').forEach(function (part, j) {
+    if (j) put(args, [',', el('wbr')]);
+    put(args, part);
+  });
+  return el('div', { 'class': 'apply' }, [
+    stepIndex(i), el('b', { 'class': 'mono' }, s.tool), ' ', args
+  ]);
 }
 function renderPanels() {
   var box = $('panels'), p = model().p, wide = V.w > 480, was = {};
@@ -1022,17 +1128,22 @@ function renderPanels() {
   function open(title, first) { return title in was ? was[title] : first; }
   var out = [], clusters = arr(p && p.clusters);
   if (!clusters.length) clusters = arr(G.clusters);
+  var calls = p && p.valid !== false ? arr(p.applySteps) : [], apply;
+  if (calls.length) apply = panel('Apply', plural(calls.length, 'tool call') + ' in order', calls.map(applyRow), open('Apply', false));
   if (p) {
     var list = checklist(p);
-    if (list.count) out.push(panel('Changes', plural(list.count, 'step'), list.kids, open('Changes', wide)));
+    if (list.count) {
+      var hint = el('p', { 'class': 'hint muted' }, 'Net changes by type.');
+      if (apply) put(hint, [' See ', button('Apply', function () {
+        apply.open = true; apply.firstChild.focus();
+      }, { 'class': 'jump' }), ' for the exact call order.']);
+      list.kids.unshift(hint);
+      out.push(panel('Changes', String(list.count), list.kids, open('Changes', wide)));
+    }
   }
   if (clusters.length) out.push(panel('Clusters', String(clusters.length), clusters.map(clusterCard), open('Clusters', wide)));
   if (p && arr(p.routes).length) out.push(panel('Routes', String(p.routes.length), p.routes.map(routeCard), open('Routes', wide && p.routes.length < 5)));
-  if (p && p.valid !== false && arr(p.applySteps).length) {
-    out.push(panel('Apply', plural(p.applySteps.length, 'tool call'), p.applySteps.map(function (s, i) {
-      return el('pre', { 'class': 'apply mono' }, (i + 1) + '. ' + s.tool + ' ' + JSON.stringify(s.args));
-    }), open('Apply', false)));
-  }
+  if (apply) out.push(apply);
   put(empty(box), out);
 }
 function renderPresets() {
@@ -1046,7 +1157,11 @@ function renderViews() {
   var box = empty($('views'));
   box.hidden = !HAS_PROPOSALS;
   if (HAS_PROPOSALS) [['diff', 'Diff'], ['after', 'Proposed'], ['before', 'Current']].forEach(function (v) {
-    var b = button(v[1], function () { S.view = v[0]; renderViews(); draw(); renderLegend(); renderDetail(); });
+    var b = button(v[1], function () {
+      S.view = v[0];
+      Array.from(box.children).forEach(function (view) { pressed(view, view === b); });
+      draw(); renderLegend(); renderDetail();
+    });
     pressed(b, S.view === v[0]); box.appendChild(b);
   });
 }
@@ -1054,7 +1169,8 @@ function choose(i) {
   S.index = i; S.hl = null;
   if (S.pin != null && !info.has(S.pin) && !model().marks.has(S.pin)) S.pin = null;
   var key = S.preset;
-  renderProposals(); renderBudgets(); renderNotes(); draw(); renderLegend(); renderPanels(); renderDetail(); renderPresets();
+  Array.from($('proposals').children).forEach(function (b, j) { pressed(b, j === i); });
+  renderBudgets(); renderNotes(); draw(); renderLegend(); renderPanels(); renderDetail(); renderPresets();
   if (key) goPreset(key, true);
 }
 `;
@@ -1133,7 +1249,7 @@ svg.addEventListener('keydown', function (e) {
   e.preventDefault();
 });
 
-var search = $('search'), found = $('found'), matches = [];
+var searchBox = $('search-box'), search = $('search'), found = $('found'), matches = [];
 function findNodes(text) {
   var q = text.trim().toLowerCase().replace(/^#/, ''), out = [];
   if (!q) return out;
@@ -1151,7 +1267,9 @@ function pick(m) { found.hidden = true; pin(m.id, true); }
 search.addEventListener('input', function () {
   matches = findNodes(search.value);
   put(empty(found), matches.length ? matches.map(function (m) {
-    var b = el('button', { type: 'button', 'class': 'item' }, top(m.name, '#' + m.id));
+    var b = el('button', { type: 'button', 'class': 'item' }, top(m.name, el('span', { 'class': 'mono' }, '#' + m.id)));
+    // Keep the input focused until click, even where mouse clicks do not focus buttons.
+    b.addEventListener('mousedown', function (e) { e.preventDefault(); });
     b.addEventListener('click', function () { pick(m); });
     return b;
   }) : el('div', { 'class': 'item muted' }, 'No node on this map matches.'));
@@ -1163,7 +1281,10 @@ search.addEventListener('keydown', function (e) {
   if (e.key === 'Enter' && matches.length) { e.preventDefault(); pick(matches[0]); }
   if (e.key === 'Escape') found.hidden = true;
 });
-document.addEventListener('pointerdown', function (e) { if (!e.target.closest || !e.target.closest('.search')) found.hidden = true; });
+searchBox.addEventListener('focusout', function (e) {
+  if (!searchBox.contains(e.relatedTarget)) found.hidden = true;
+});
+document.addEventListener('pointerdown', function (e) { if (!searchBox.contains(e.target)) found.hidden = true; });
 `;
 
 const CLIENT_START = String.raw`
