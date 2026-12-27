@@ -9,7 +9,7 @@ A long-lived process that lets Claude (or any MCP-compatible client) read and mu
 ```
 ┌─────────────────┐   stdio (MCP)    ┌─────────────────┐   stdio (JSON-lines) ┌──────────────────┐
 │  Claude Desktop │ ◄──────────────► │  pob-mcp (Node) │ ◄──────────────────► │  bridge.lua      │
-│   (or any MCP   │   65 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
+│   (or any MCP   │   66 tools       │  TypeScript     │   one LuaJIT process │  (LuaJIT, runs   │
 │    client)      │                  │  BuildSession   │   per game           │   the real PoB   │
 └─────────────────┘                  └─────────────────┘                      │   engine; PoE2:  │
                                                                                │   + lua/poe2/)   │
@@ -25,7 +25,8 @@ Three layers, three responsibilities:
 | **Engine manager / registry** | `src/engine-manager.ts`, `src/engine-registry.ts` | One manager per game (`src/game.ts`: PoE1, PoE2). Each resolves its game's PoB/LuaJIT paths (env → saved config → auto-detect, see `src/paths.ts`), boots its engine (one in the background after connect: PoE2's when PoE2 was used last and its paths resolve, else PoE1's; the other on its first call), records the PoB version from `manifest.xml`, detects when PoB updates on disk, and handles `configure_pob_path` / `reload_engine`. The registry holds the **active game** that a call without `game` runs on. |
 | **PoE2 overlay** | `lua/poe2/*.lua`, `src/poe2-*.ts` | Loaded only on the PoE2 engine: weapon-set passives, attribute choices, charms, runes, PoE2 skills, item data and trade searches on Path of Building Community (PoE2), and the PoE2 presets, stat categories and diagnostics. |
 | **Probe engine** | `lua/probe.lua`, `src/probe.ts` | Evaluates what-if variants through PoB's own calculator (the one its tooltips use) without changing or recalculating the build; `src/tree-search.ts`, `src/link-search.ts` and `src/evaluate-changes.ts` build the node searches, the link search and `evaluate_changes` on it. |
-| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 65 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
+| **Tree preview and map** | `lua/tree-map.lua`, `src/tree-map*.ts` | `preview_passive_tree`: reads the tree as a graph, runs proposals on a temporary tree that is restored exactly, and draws the offline HTML map. |
+| **MCP server** | `src/server.ts`, `src/tool-registry.ts` | Registers 66 tools via `@modelcontextprotocol/sdk` (each with MCP annotations such as `readOnlyHint`, a `[PoE1+PoE2]` / `[PoE2 only]` tag, and engine tools an optional `game` argument), validates inputs with Zod + a custom `UserError` class, formats responses as compact JSON. This is what Claude actually talks to. |
 
 ### Key design choices
 
@@ -34,11 +35,12 @@ Three layers, three responsibilities:
 - **Version-aware.** If PoB updates itself on disk (new league), tools refuse to run on the stale in-memory engine and point at `reload_engine`.
 - **Serial execution.** A mutex guarantees only one operation runs at a time. PoB is fundamentally a single-threaded singleton with shared global state.
 - **Read-only probes for "what-if" queries.** `evaluate_changes`, `compare_items`, `find_best_next_nodes`, `find_worst_allocated_nodes`, `evaluate_keystone`, `suggest_upgrades`, `stat_weights`, `simulate_passive_change`, the gem tools (`swap_gem`, `compare_supports`, `evaluate_gem_levels`, `find_optimal_links`) and the scenario tools (`simulate_scenario`, `compare_scenarios`, `toggle_buffs`) evaluate each variant through PoB's own calculator (the one its tooltips use, a few ms per variant) without changing or recalculating the build. Several node changes at once, or a whole other tree, run on a copy of the passive tree. The few variants it cannot reproduce exactly (items in tree jewel sockets, skill-granting nodes or items, a mastery together with other nodes, some paths PoB could choose either way) are applied, recalculated and restored *exactly* (verified bit-exact), and each such restore is checked against a fingerprint of the build taken before it.
+- **Read-only tree previews.** `preview_passive_tree` does not calculate stats. It applies each proposal to the tree with the same node batches the committing tools use, so routes and dependent removals are PoB's own, then restores the tree and skills exactly and checks them against a fingerprint. Nothing is pushed to undo or journaled.
 - **Compact replies.** Every tool answers with compact JSON. The big read tools (`get_passive_tree`, `list_equipped_items`, `list_skill_groups`) return a trimmed default; pass `detail: "full"` (or `includeItemText: true` for item text) for everything.
 - **Three-strike crash circuit breaker.** If the LuaJIT process dies unexpectedly, hangs past its timeout or fails to start 3 times, the server refuses further restarts until you restart the whole MCP server, or update Path of Building and then call `reload_engine`. Prevents silent respawn loops eating your session. Before that, a crashed engine is restarted by the next tool call with your build as of the last committed change; that call tells you so (and that undo history was cleared) instead of running.
 - **Heuristic-based error classification.** User-input errors (bad slot name, unknown gem, etc.) are surfaced verbatim. Anything else becomes "Internal error: … try `reset_build`".
 
-## The 65 tools
+## The 66 tools
 
 Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[PoE2 only]`). The notes below describe Path of Exile 1; see [A Path of Exile 2 session](#a-path-of-exile-2-session) and the README's [Path of Exile 2](./README.md#path-of-exile-2) section for what differs.
 
@@ -71,12 +73,13 @@ Every tool works on both games (`[PoE1+PoE2]`) except `set_attribute_nodes` (`[P
 - `list_item_mods` — `{ base, affix?, query?, itemLevel? (86), influences?, includeCrafted?, limit? }`: the prefixes and suffixes that can roll on the base according to PoB's spawn weights: id, tier (1 = best), level, mod group, weight and text with ranges; `includeCrafted` adds crafting bench mods, named by their text (pass it to `build_item` `crafted`). Essences, eldritch implicits, fossils and veiled mods are not covered.
 - `build_item` — `{ base, rarity? ("rare"), name?, itemLevel?, quality?, mods: [ids or texts], crafted?, implicits?, influences?, corrupted?, roll? }`: builds the item with PoB's crafting code after checking each mod can roll on the base at that item level, the prefix / suffix limits (crafted mods count) and one mod per group. A mod can be its id (`"IncreasedLife7"`), its text (`"+(100-114) to maximum Life"`, at `roll`) or a rolled line (`"+110 to maximum Life"`, the tier and roll that give exactly that). For a cluster jewel, give its enchant as implicits (`["Adds 8 Passive Skills", "Added Small Passive Skills grant: 12% increased Fire Damage"]`) and its notables can be added. Read-only.
 
-### Passive tree (13)
+### Passive tree (14)
 - `get_passive_tree` — point counts and class info, keystones and notables with their stats, and every allocated node (id, name, type; masteries with their chosen effect id and text); `detail: "full"` adds every node's stats and flags. `masteries: [ids or names]` lists those masteries' effect options (`effect` id, `stats`, `takenBy` when another mastery has it). `nodes: [ids or names]` (at most 20) tells what any passives of the build's tree do, allocated or not, and leaves the lists of allocated nodes, keystones and notables out unless `detail` is `"full"`.
 - `simulate_passive_change` — temporarily allocate/deallocate by node ID or name (allocating takes the node's path with it, deallocating its dependents). Validates connectivity. Always restored. A name several candidate nodes share (e.g. "Strength") is refused with their ids; pass the id.
 - `find_best_next_nodes` — evaluates the unallocated nodes whose path from your tree costs at most `maxPoints` points (default 3, up to 10; slow what-ifs are capped and the nodes left out listed in `skipped`), so a notable two travel nodes away is found too, and ranks by gain per point (`rankBy: "perPoint"`, default) or total gain (`"total"`) of your chosen stat (Life, CombinedDPS, TotalEHP, etc.). Each result lists its `pointsCost` and `path`. ~2s on a typical end-game build (~0.4s with `maxPoints: 1`).
 - `find_worst_allocated_nodes` — finds your least valuable allocated nodes: normal, notable, keystone and empty jewel sockets, each removed together with the nodes that depend on it (so the tree stays connected), ranked by loss per refunded point (default) or total loss. Skips ascendancy nodes and masteries. Nodes whose removal needs a full recalculation (cluster jewel nodes, skill-granting nodes, nodes whose dependents include a socketed jewel) are capped at the most promising few per call; the rest are listed in `skipped`. ~2-3s.
 - `evaluate_keystone` — toggle any keystone (adding it takes its path), return full stat diff.
+- `preview_passive_tree` — `{ focus?, hops?, allocate?, deallocate?, target?, proposals?, render?, ... }`: the passive tree around your build or a focus as a graph, and what proposed changes would do to it: routes, points, what a removal takes along, refusals and the tool calls that make the change. No stats. `render: "file"` saves an interactive map for you to open. Read-only; see [Previewing passive tree changes](#previewing-passive-tree-changes).
 - `plan_passive_points` — `{ points: 10 }`: plans where to spend several points. From your tree it takes the node (with a path of at most `maxPathCost` points, default 3) that gains the most `optimizeFor` (default CombinedDPS) per point, allocates it on a temporary tree, and searches again from there until the points are spent or nothing improves. `objective` / `constraints` work as in `evaluate_changes` (a step keeps the constraints when it can); `beamWidth: 2-3` keeps several partial plans; `includeMasteries` also tries free mastery effects; `excludeNodes` keeps nodes (and paths through them) out. Returns the ordered `steps` (node, path, points, gain per point, focus stats after the step), the total stat change, and `applyChanges` / `allocateNodes`, ready to commit with `apply_changes` / `allocate_nodes`. Also `pointsRemaining` (unspent points before / after) and `warnings`. Nothing is applied. ~9 s for 10 points on the OccVortex fixture; the call holds the engine while it runs and stops after 40 s with the steps found by then (`truncated`). Unknown `optimizeFor` stats and `excludeNodes` entries are refused.
 - `plan_respec` — `{ target: [ids or unique names] }`: how to get from your tree to a target node set. Allocated nodes not in the target are removed (with their dependents) unless they are class starts, ascendancy nodes (`keepAscendancy`, default true) or needed to connect kept nodes; missing target nodes are added with PoB's shortest paths, nearest first. Returns `removed` / `added`, the points (before, after, net, remaining), the stat change and `applyChanges` (`deallocate` then `allocate`, one undoable step) or `deallocateNodes` + `allocateNodes`. Unknown, ambiguous, unreachable targets and unallocated masteries are refused, all listed at once. Nothing is applied.
 - `allocate_nodes` — `{ nodes: [ids or names] }`: allocate each node with its shortest path from your tree (as clicking it in PoB does). **Mutates** (undoable with `undo_last_change`; kept by `export_build`). Returns the nodes added (tree side first), points used, the tree's `points` (`used` / `max` / `remaining`, negative when over budget) and the stat diff. `masteries: [{ node, effect }]` allocates a mastery (with its path) with the chosen effect, or switches an allocated mastery's effect (effect by id or text; deallocate a mastery to clear it). Unknown, ambiguous, already-allocated and unreachable nodes, a mastery in `nodes`, and an effect the mastery does not offer or that another mastery already has are refused without changing anything. Typical loop: `find_best_next_nodes` → `allocate_nodes` with the winner's id → repeat.
@@ -140,6 +143,15 @@ The tool definitions an assistant always has loaded are kept short. This list co
 - **`find_worst_allocated_nodes`** gives `lossIfRemoved`, `pointsRefunded`, `lossPerPoint` and `removedNodes` (at most 25 listed; `removedNodeCount` is the total). Slow nodes are limited to 8 per call. They are picked by `minLossEstimate`, the largest loss among the measured nodes that would go with them; it is an estimate, not a bound. Nodes without an estimate are picked by the largest refund.
 - **`plan_passive_points`**: each step has `node`, `path`, `points`, `pointsUsed`, `gain`, `gainPerPoint` and the focus stats `after` it; `nodeIds` lists all nodes in the order they join. `stoppedEarly` says why fewer points were used, `skippedSlow` counts nodes over the limit for full recalculations.
 - **`plan_respec`**: `removed` and `added` are net, with `removedCount` / `addedCount`; `points` also has `refunded`, `spent`, `max` and `ascendancy`. A target equal to the tree gives `unchanged: true`. PoE2: kept nodes stay in their weapon set; two options of one choice are refused.
+- **`preview_passive_tree`** replies `{ game, graph }`, and `proposals` when the call describes changes. It needs a loaded build, gives no stats and never changes the build or the active game.
+  - **Graph.** `focus` takes 1-20 node ids or exact names; a name several nodes share uses at most the 3 closest to your tree, and `focusResolved` says so (`ambiguous`, `note`). `hops` (0-6, default 2, with `focus` 3) is how many links outwards from the focus, else from the allocated tree. `maxNodes` (10-400, default 160) caps the nodes: focus first, then the proposals' nodes, the allocated tree and its surroundings; `truncated`, `omittedCount` and `caveats` say what was left out. `includeAscendancy` (default true) shows your ascendancy's nodes. The graph has `nodes` (with positions; small unallocated passives outside the focus and the proposals come without `stats`), `edges`, `clusters`, `points` (with `weaponSets` on PoE2), the class, ascendancy and tree version.
+  - **A link is not permission.** An edge only says two nodes are connected on the map. Read each unallocated node's `reachable` (PoB has a path to it), `pathCost` (the points of that path, counted for this node on its own) and `legalRefusal` (why allocating it is refused). PoE2: without `allocate`, `weaponSet` picks the weapon set these are worked out for (`perspectiveWeaponSet`).
+  - **One proposal or several.** The top-level `allocate`, `deallocate`, `masteries`, `attribute`, `attributes`, or `target` with `keepAscendancy`, make one proposal (`label: "Proposal"`), in `weaponSet` when given (`weaponSet` on its own is not a proposal). `proposals` (1-6, each `{ label, steps }` with 1-10 steps of those same fields) compares alternatives, each starting from the current tree; pass one form or the other. A step removes first, then allocates. `target` (the whole tree to end up with, as in `plan_respec`) cannot share a step with other changes. Each list holds at most 50 nodes (`masteries` 20, `target` 300). `masteries` is PoE1 only; `weaponSet`, `attribute` and `attributes` are PoE2 only.
+  - **Planner output.** The `applyChanges` of `plan_passive_points` / `plan_respec` are the arguments of a single proposal as they are. When a respec list has more than 50 nodes, pass the `target` you gave `plan_respec` instead.
+  - **Each proposal** has `valid`; `points` (`before`, `after`, `net`, `spent`, `refunded`, `ascendancySpent`, `ascendancyRefunded`); `added` in the order of `joinOrder`; `removed` with a `reason` (`requested`, `dependent`, `weaponSetDisconnected`, `choiceReplaced`); `weaponSetChanged` (`from` / `to`, 0 = the main tree); `attributeChanged`; `masteries`; `routes` (the way PoB takes to each target, `pointsAdded`, `promotedFromWeaponSet`); `clusters` and `caveats`.
+  - **Refusals and caveats.** A step PoB refuses gives `valid: false` with `refusals` and `failedStep`, no changes, and the other proposals are still previewed. An argument the game does not have, or weapon set 3 while it is locked, fails the whole call. Needing more points than the build has is not a refusal: it is a caveat, as are several equally short ways to a node, rebuilt cluster jewel passives and free passives.
+  - **`applySteps`** are `{ tool, args }` calls (`allocate_nodes`, `deallocate_nodes`, `set_attribute_nodes` or `apply_changes`) to run in order. `args` names the `game` (for `apply_changes` beside `variant`, not in it). Each call is its own undo step. When a caveat says a step runs through a keystone or jewel socket next to weapon-set nodes, its calls may take another way or be refused.
+  - **`render`.** `"none"` (default) returns the data only. `"file"` saves the map and returns `map: { path, bytes, title, proposals }`; `"html"` returns `map: { ..., inline: true }` and the HTML as a second text part, which is long. The map is one offline page with point budgets, a tab per proposal, Diff / Proposed / Current views, zoom, node search and details, and lists of changes, clusters, routes and the calls. `title` (up to 120 characters) names it. For a map the server also reads a faint outline of the whole tree (`includeBackground` inside the server); that is not a tool argument and is not in the reply. Files go to `<config dir>/maps/`, the newest 50 are kept, and none is written inside a PoB install.
 - **`compare_items`** equips each candidate as `swap_item` would, so an off-hand or abyss jewels it cannot keep are emptied. With `activate: true` the result has `activated: true`, and the baseline is still the build as it is. PoE2: a candidate that leaves more charms active than the build has charm slots gets an `error`.
 - **`stat_weights`**: `delta` is the absolute change, `pct` the change in % of the present value. PoE2 has its own default pack of 43 lines (Spirit, deflection, block, stun threshold, recoup, extra damage, critical hits, skill levels; no suppression).
 - **`suggest_upgrades`**: rows have `kind` (`gear`, `flask`, `treeJewel`, `abyssal`, `treeGated`; PoE2 also `charm`, `jewel`, `limb`), `parentSlot`, `active`, `currentItemName`, `empty`. `suggestedMods` weights are for FullDPS 1 + TotalEHP 0.5 and are listed by what a typical roll gains. At most 16 tree jewel sockets are measured per call. PoE2: emptying a belt is measured with the charms past the remaining charm slots turned off (the row says so).
@@ -233,7 +245,7 @@ claude mcp add --scope user pob -- node "$HOME/pob-mcp-server/node_modules/pob-m
 
 `POB_PATH` (and `POB2_PATH` for Path of Exile 2) is optional. Paths resolve per game as **env var → saved config → auto-detect** (standard install folder, the installer's registry entry, common LuaJIT locations, `PATH`). If nothing is found the server still starts: just tell Claude where PoB is installed and it calls `configure_pob_path`, which saves the path to `%APPDATA%\pob-mcp-server\config.json` (macOS `~/Library/Application Support/pob-mcp-server/`, Linux `~/.config/pob-mcp-server/`).
 
-Quit Claude Desktop completely and start it again. You should see `pob` appear in the MCP tools indicator and 65 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
+Quit Claude Desktop completely and start it again. You should see `pob` appear in the MCP tools indicator and 66 tools become callable. Ask *"which Path of Building version are you using?"* — Claude calls `get_engine_info`.
 
 ### Environment variables
 
@@ -488,10 +500,81 @@ undo_last_change({})                                    // undoes that PoE1 allo
 
 A tool or argument the call's game does not have is refused with the game to pass, e.g. `set_attribute_nodes is PoE2 only; the active build is PoE1 — pass game: 'poe2' …`. The server is tested against PoB-PoE2 v0.28.0.
 
+## Previewing passive tree changes
+
+`preview_passive_tree` answers "where would those points go, and what would I lose?" before anything changes. The examples are tool calls as an MCP client sends them; they work on a new Shadow (`new_build` with `{ "game": "poe2", "className": "Shadow", "ascendancy": "Assassin", "level": 90, "treeVersion": "1_0" }`).
+
+**Look around some nodes.** No changes, so the reply is only `graph`. On PoE2 `weaponSet` says which set the `pathCost` values are for (leave it out on PoE1):
+
+```json
+{
+  "name": "preview_passive_tree",
+  "arguments": { "focus": ["Shadewalk", "Nimble Hands"], "hops": 2, "weaponSet": 1 }
+}
+```
+
+**Preview a plan and save its map.** Ask the planner first:
+
+```json
+{
+  "name": "plan_passive_points",
+  "arguments": { "points": 4, "optimizeFor": "Evasion" }
+}
+```
+
+Its `applyChanges` object is the preview's arguments; add `render` to get a map. The same shorthand works for node names you pick yourself:
+
+```json
+{
+  "name": "preview_passive_tree",
+  "arguments": { "allocate": ["Nimble Hands"], "render": "file" }
+}
+```
+
+The reply has the route with its point cost in `proposals[0]`, the calls to make it in `applySteps`, and the file in `map.path`. Open that file in a browser.
+
+**Compare weapon-set splits (PoE2).** Each proposal starts from the current tree and runs its steps in order. The last one adds an attribute node and says which attribute it gets:
+
+```json
+{
+  "name": "preview_passive_tree",
+  "arguments": {
+    "title": "Weapon-set split",
+    "render": "file",
+    "proposals": [
+      {
+        "label": "Nimble Hands in set 2",
+        "steps": [
+          { "allocate": ["Shadewalk"] },
+          { "allocate": ["Nimble Hands"], "weaponSet": 2 }
+        ]
+      },
+      {
+        "label": "Nimble Hands shared",
+        "steps": [
+          { "allocate": ["Shadewalk"] },
+          { "allocate": ["Nimble Hands"] }
+        ]
+      },
+      {
+        "label": "Set 2, then Intelligence in set 1",
+        "steps": [
+          { "allocate": ["Shadewalk"] },
+          { "allocate": ["Nimble Hands"], "weaponSet": 2 },
+          { "allocate": [5702], "weaponSet": 1, "attributes": [{ "node": 5702, "attribute": "int" }] }
+        ]
+      }
+    ]
+  }
+}
+```
+
+To keep an alternative, run its `applySteps` in order; `undo_last_change` undoes them one call at a time.
+
 ## Important behavior to know
 
 - **All work is serial**, per game. If you ask Claude to compare 5 items and find optimal links at the same time, the second tool call waits. This is intentional — PoB cannot run concurrent calculations. The PoE1 and PoE2 engines are separate processes.
-- **Mutations require explicit undo or reset.** `swap_item`, `unequip_item`, `set_config`, `allocate_nodes`, `deallocate_nodes`, `apply_changes`, the socket group edits, `set_character_level`, `set_ascendancy`, `set_flask_active`, `set_attribute_nodes` (PoE2) and `convert_tree_to_latest` push to the undo stack (each game's build has its own); `simulate_passive_change` and the other what-if tools never do. `undo_last_change` reverts one step; `reset_build` reverts everything.
+- **Mutations require explicit undo or reset.** `swap_item`, `unequip_item`, `set_config`, `allocate_nodes`, `deallocate_nodes`, `apply_changes`, the socket group edits, `set_character_level`, `set_ascendancy`, `set_flask_active`, `set_attribute_nodes` (PoE2) and `convert_tree_to_latest` push to the undo stack (each game's build has its own); `simulate_passive_change`, `preview_passive_tree` and the other what-if tools never do. `undo_last_change` reverts one step; `reset_build` reverts everything.
 - **Simulation tools never persist.** `simulate_*`, `compare_*`, `evaluate_*`, `find_*` run through PoB's calculator without changing the build; the few variants that need a real recalculation are restored exactly in `finally`, even if the operation throws, and checked against a fingerprint of the build.
 - **Build code round-trip is lossless.** `export_build({ format: "code" })` produces a string you can paste back into PoB-the-app or back into `load_build`. Same for `format: "xml"`.
 - **First call is slow, subsequent calls are fast.** ~2s engine warm + ~1s first build load. After that most ops are 50-300 ms; node searches (`find_best_next_nodes`, `find_worst_allocated_nodes`) a few seconds.
@@ -525,4 +608,4 @@ Full troubleshooting guide: [`TROUBLESHOOTING.md`](./TROUBLESHOOTING.md)
 - **Tune performance**: set `POB_TIMING=1` and inspect the per-command histogram. `bridge.getStats` and `bridge.exportXML` dominate; everything else is sub-100ms typically.
 - **New PoB releases**: let Path of Building update itself, then call `reload_engine`. This repository holds no copy of PoB to merge. `bridge.lua` only depends on stable PoB internals (`build.itemsTab`, `build.spec:CountAllocNodes`, etc.), so upstream churn rarely breaks anything.
 
-That's the whole picture: 65 tools, three layers, deterministic state, and a real PoB engine behind every number.
+That's the whole picture: 66 tools, three layers, deterministic state, and a real PoB engine behind every number.
