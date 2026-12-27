@@ -78,7 +78,7 @@ const SECONDS = {
   'jewel-sockets': 29, phase3: 28, evaluate: 28, safety: 27, phase6: 26, 'tree-restore': 25, server: 25,
   'poe2-item-data': 23, stats: 21, errors: 18, integrity: 18, 'poe2-routing': 17, session: 15,
   'config-keys': 14, 'item-data': 14, 'source-clone': 11, paths: 2, runner: 2, 'sample-store': 2,
-  url: 1, 'lua-compat': 1,
+  'poe2-calcs': 20, lookups: 19, calcs: 15, 'strict-schema': 9, url: 1, 'lua-compat': 1,
 };
 const DEFAULT_SECONDS = 60;
 // An exclusive script leaves the other slots of its machine empty. A constant
