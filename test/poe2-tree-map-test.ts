@@ -10,10 +10,13 @@
 //   3. Previews: routes stay in their weapon set, promotion to the main tree, attribute and choice nodes,
 //      refusals, a locked weapon set 3 (an error of the call, not a refused proposal), masteries.
 //   After every preview the export is byte-identical and nothing was pushed to undo or journaled.
+//   A rejected preview compares the build with the one before too: the refusal is reported as it is on
+//   an unchanged build only, an inexact restore is an internal error naming reset_build.
 // Over MCP:
 //   4. Release: a weapon-set split in several steps with alternative finishers; Core: promotions,
 //      attributes, removals. Every `applySteps`, run word for word, gives exactly the previewed tree,
 //      weapon sets and points; undo gives the build back.
+//      Sockets an item grants (Voices) come and go with the socket it is in, as the calls recalculate.
 //   5. The interactive map: proposal tabs, weapon-set budgets, details per proposal and view.
 //   6. With Path of Exile 1 active, the calls of a PoE2 preview still run on PoE2.
 import { deepStrictEqual } from 'node:assert';
@@ -24,7 +27,8 @@ import { BuildSession } from '../src/build-session.js';
 import { LuaBridge } from '../src/lua-bridge.js';
 import { resolvePaths, type ResolvedPaths } from '../src/paths.js';
 import type { TreeMapGraphResponse, TreeMapNode, TreeMapProposalPreview } from '../src/tree-map-types.js';
-import type { TreeMapStep } from '../src/tree-map.js';
+import { previewPassiveTree, type PreviewPassiveTreeArgs, type TreeMapStep } from '../src/tree-map.js';
+import { UserError } from '../src/validation.js';
 import { setupTestEnv, skipOrFail } from './_skip.js';
 import { openPage } from './tree-map-html-test.js';
 import {
@@ -52,6 +56,12 @@ const NEXT_TO_SHADEWALK = [26931, 65437];
 const ATTRIBUTE = 13411;
 /** Assassin: a choice between two options that each grant a skill. */
 const SHADOWS = 11312;
+
+/** A jewel socket, and the two detached sockets Voices grants while it is in an allocated one. */
+const VOICES_SOCKET = 60735;
+const BEFORE_VOICES = 33838;
+const GRANTED = [26178, 62152];
+const VOICES = 'Rarity: UNIQUE\nVoices\nSapphire\nLimited to: 1\nImplicits: 0\nAllocates 2 Sinister Jewel sockets\nCorrupted';
 
 // Core.xml.
 const CORE_SET1 = [20831, 29843];
@@ -269,6 +279,71 @@ async function onSession(name: Side['name']): Promise<void> {
   }
 }
 
+/** A call rejected once its first step changed the tree: the build is restored, and compared, before the refusal is reported. */
+async function rejectedPreviews(): Promise<void> {
+  log('Release: a rejected preview checks the restored build');
+  const args: PreviewPassiveTreeArgs = { proposals: [{ label: 'P', steps: [{ deallocate: [NIMBLE] }, { allocate: [SKILL_SPEED], weaponSet: 3 }] }] };
+  const locked = /^weaponSet 3 is unavailable on this build/;
+  const open = async (testFaults?: string): Promise<{ bridge: LuaBridge; session: BuildSession; p: Previewer }> => {
+    const bridge = new LuaBridge(env.paths, 60_000, { game: 'poe2', testFaults });
+    const session = new BuildSession(bridge);
+    await session.loadBuild(releaseXml);
+    await session.allocateNodes(TRUNK);
+    return { bridge, session, p: previewer(session, bridge, 'poe2') };
+  };
+  type Send = (command: object) => Promise<unknown>;
+  const failure = async (session: BuildSession): Promise<Error> => {
+    try { await previewPassiveTree(session, args, 'poe2'); } catch (e) { return e as Error; }
+    throw new Error('a locked weapon set was accepted');
+  };
+
+  const { bridge, session, p } = await open();
+  try {
+    const send = bridge.send.bind(bridge) as Send;
+    /** Runs `fn` with every command going through `hook`. */
+    const hooked = async <T>(hook: (command: { cmd: string }) => Promise<unknown>, fn: () => Promise<T>): Promise<T> => {
+      (bridge as unknown as { send: Send }).send = (c) => hook(c as { cmd: string });
+      try { return await fn(); } finally { delete (bridge as unknown as { send?: Send }).send; }
+    };
+    /** `spoil` runs once the bridge has refused the proposal and put its tree back. */
+    const spoiled = (spoil: () => Promise<unknown>) => async (c: { cmd: string }): Promise<unknown> => {
+      try { return await send(c); } catch (e) {
+        if (c.cmd === 'previewTreeProposal') await spoil();
+        throw e;
+      }
+    };
+
+    // Unchanged: the refusal itself, after a last look at the build.
+    const commands: string[] = [];
+    await p.refused(args, locked, 'weapon set 3 after a change');
+    const plain = await hooked((c) => { commands.push('fingerprint' in c ? 'fingerprint' : c.cmd); return send(c); }, () => failure(session));
+    assert(plain instanceof UserError && locked.test(plain.message), `the refusal: ${plain}`);
+    assert(commands.at(-1) === 'fingerprint' && commands.lastIndexOf('restoreSkills') > commands.indexOf('previewTreeProposal'), `restored, then compared: ${commands}`);
+
+    // Changed in a way the tree and skills restore does not cover: the refusal must not hide it.
+    const inexact = await hooked(spoiled(() => send({ cmd: 'setConfig', options: { enemyIsBoss: 'None' } })), () => failure(session));
+    assert(!(inexact instanceof UserError) && /weaponSet 3 is unavailable.*was not exact \(.*call reset_build/s.test(inexact.message), `an inexact restore: ${inexact}`);
+    assert(inexact.cause instanceof UserError && locked.test(inexact.cause.message), `its cause: ${String(inexact.cause)}`);
+    await session.resetBuild();
+    await session.allocateNodes(TRUNK);
+    await p.refused(args, locked, 'weapon set 3 after reset_build');
+  } finally {
+    await bridge.shutdown();
+  }
+
+  // The bridge's own rollback leaves a node out: no refusal either, and the session's restore puts it back.
+  const faulty = await open('treeRollbackInexact');
+  try {
+    const xml = await faulty.session.exportXML();
+    const rollback = await failure(faulty.session);
+    assert(!(rollback instanceof UserError) && /weaponSet 3 is unavailable.*rolling the passive tree back also failed: the tree is not as before/s.test(rollback.message), `an inexact rollback: ${rollback}`);
+    assert(await faulty.session.exportXML() === xml, 'the build after an inexact rollback');
+  } finally {
+    await faulty.bridge.shutdown();
+  }
+  log('  ok');
+}
+
 // ---------------------------------------------------------------------------
 // Over MCP
 // ---------------------------------------------------------------------------
@@ -369,6 +444,75 @@ async function test4Parity(server: Server): Promise<void> {
   log(`  ok (${3 + 1 + 3 + core.length} previews carried out)`);
 }
 
+/** What PoB allocates for an item follows the socket the item is in; the calls recalculate, the preview must say the same. */
+async function test4Grants(server: Server): Promise<void> {
+  log('4. Over MCP: sockets an item grants');
+  await server.call('load_build', { source: releaseXml });
+  await server.call('allocate_nodes', { nodes: [VOICES_SOCKET] });
+  await server.call('swap_item', { slot: `Jewel ${VOICES_SOCKET}`, itemText: VOICES });
+  const tree = await allocated(server, 'poe2');
+  assert(GRANTED.every((id) => tree.has(id)), `Voices grants ${GRANTED}: ${short([...tree.keys()])}`);
+  const xml = await exported(server, 'poe2');
+  const check = async (what: string, args: object): Promise<TreeMapProposalPreview> => {
+    const [p] = await previewed(server, args);
+    assert(await exported(server, 'poe2') === xml, `${what}: the preview changed the build`);
+    deepStrictEqual(await allocated(server, 'poe2'), tree, `${what}: the preview changed the tree`);
+    await assertStepsGivePreview(server, 'poe2', p, `Voices: ${what}`);
+    return p;
+  };
+  const reasons = (p: TreeMapProposalPreview): Array<[number, string]> => p.removed.map((n) => [n.id, n.reason]);
+  const refund = [{ tool: 'deallocate_nodes', args: { nodes: [VOICES_SOCKET], game: 'poe2' } }];
+
+  // Its socket goes, and with it both granted ones, which cost nothing.
+  const socket = await check('its socket', { deallocate: [VOICES_SOCKET] });
+  deepStrictEqual(reasons(socket), [[GRANTED[0], 'dependent'], [VOICES_SOCKET, 'requested'], [GRANTED[1], 'dependent']], 'the granted sockets go too');
+  deepStrictEqual([socket.points.net, socket.points.refunded, socket.applySteps], [-1, 1, refund], 'one point back');
+  deepStrictEqual(reasons(await check('the passive before its socket', { deallocate: [BEFORE_VOICES] })).map(([id]) => id), [GRANTED[0], BEFORE_VOICES, VOICES_SOCKET, GRANTED[1]], 'everything behind it goes');
+  deepStrictEqual(reasons(await check('a respec', { target: [BEFORE_VOICES] })), reasons(socket), 'a respec without its socket');
+
+  // A respec that asks for a granted socket, but not for the one Voices is in, cannot be had.
+  const [without, second, kept] = await previewed(server, { proposals: [
+    { label: 'Without', steps: [{ target: [BEFORE_VOICES, GRANTED[0]] }] },
+    { label: 'Second step', steps: [{ allocate: [NIMBLE] }, { target: [BEFORE_VOICES, ...GRANTED], keepAscendancy: false }] },
+    { label: 'Kept', steps: [{ target: [VOICES_SOCKET, GRANTED[0]] }] },
+  ] });
+  checkRefused(without, 1, /^target: 26178 \(Sinister Jewel Socket\) would not stay allocated/, 'a target its own removals take away');
+  checkRefused(second, 2, /^target: 26178 \(Sinister Jewel Socket\), 62152 \(Sinister Jewel Socket\) would not stay allocated/, 'both, in a later step');
+  assert(kept.valid && kept.removed.length === 0 && kept.applySteps.length === 0, `a target with its socket: ${short(kept)}`);
+  assert(await exported(server, 'poe2') === xml, 'the refused respecs changed the build');
+  deepStrictEqual(await allocated(server, 'poe2'), tree, 'the refused respecs changed the tree');
+
+  // A granted socket alone cannot be refunded: PoB grants it again at once.
+  for (const id of GRANTED) {
+    const alone = await check(`granted socket ${id}`, { deallocate: [id] });
+    assert(alone.removed.length === 0 && alone.applySteps.length === 0 && alone.points.net === 0, `${id} stays: ${short(alone)}`);
+    assert(alone.caveats.some((c) => c.startsWith(`Node ${id} `) && c.includes('an equipped item grants it')), `${id}: ${short(alone.caveats)}`);
+  }
+  const both = await check('its socket and a granted one', { deallocate: [GRANTED[0], VOICES_SOCKET] });
+  deepStrictEqual([reasons(both), both.applySteps], [[[GRANTED[0], 'requested'], [VOICES_SOCKET, 'requested'], [GRANTED[1], 'dependent']], refund], 'both asked for');
+
+  // Later steps start from the tree the calls before them give; alternatives from the build's.
+  const [late, alone] = await previewed(server, { proposals: [
+    { label: 'Late', steps: [{ deallocate: [VOICES_SOCKET] }, { deallocate: [GRANTED[0]] }] },
+    { label: 'Socket', steps: [{ deallocate: [VOICES_SOCKET] }] },
+  ] });
+  checkRefused(late, 2, /26178 \(Sinister Jewel Socket\) is not allocated/, 'a granted socket that is gone by then');
+  deepStrictEqual(reasons(alone), reasons(socket), 'an alternative after a refused one');
+  assert(await exported(server, 'poe2') === xml, 'the alternatives changed the build');
+
+  // The other way round: the socket is taken back with Voices still in it.
+  await server.call('deallocate_nodes', { nodes: [VOICES_SOCKET] });
+  const { proposals, graph } = await server.call('preview_passive_tree', { allocate: [VOICES_SOCKET], focus: GRANTED, hops: 0, game: 'poe2' }) as PreviewReply;
+  const [back] = proposals!;
+  deepStrictEqual(back.added.map((n) => [n.id, n.pointCost]), [[VOICES_SOCKET, 'passive'], ...GRANTED.map((id) => [id, 'none'])], 'Voices grants its sockets again');
+  assert(back.points.net === 1 && back.points.spent === 1, `one point: ${short(back.points)}`);
+  assert(GRANTED.every((id) => byId(graph, id).reachable === false), 'the preview left the granted sockets free to allocate');
+  await assertStepsGivePreview(server, 'poe2', back, 'Voices: allocating its socket');
+  await server.call('undo_last_change');
+  assert(await exported(server, 'poe2') === xml, 'the previews pushed to undo');
+  log('  ok (7 previews carried out)');
+}
+
 async function test5Map(server: Server): Promise<void> {
   log('5. Over MCP: the interactive map');
   await server.call('load_build', { source: releaseXml });
@@ -431,6 +575,7 @@ async function overMcp(): Promise<void> {
   const server = await startServer({ POB2_PATH: env.paths.pobPath, LUAJIT_PATH: env.paths.luajitPath });
   try {
     await test4Parity(server);
+    await test4Grants(server);
     await test5Map(server);
   } finally {
     await server.close();
@@ -440,6 +585,7 @@ async function overMcp(): Promise<void> {
 async function main(): Promise<void> {
   await onSession('Release');
   await onSession('Core');
+  await rejectedPreviews();
   await overMcp();
   let poe1: ResolvedPaths | null = null;
   try {

@@ -26,6 +26,10 @@
 -- can unlock the third one, which PoB only counts at its next recalculation,
 -- so the steps count it from the tree as it is (withLiveSetCount). A step for
 -- a set that is not unlocked by then is a user error, once the tree is back.
+--
+-- PoB-PoE2 allocates the sockets an equipped item grants (Voices) when it
+-- recalculates, not when the tree changes. The tools recalculate after every
+-- call, so the grants are brought up to date after every step (settleGrants).
 return function(ctx)
 	local gameCompat, nodeBatch, userError = ctx.gameCompat, ctx.nodeBatch, ctx.userError
 	local nodeLabel, USER_ERROR_PREFIX = ctx.nodeLabel, ctx.USER_ERROR_PREFIX
@@ -687,6 +691,86 @@ return function(ctx)
 		end, fn)
 	end
 
+	-- The passives items grant on the tree as it is, by id, as CalcSetup finds
+	-- them (PassiveSpec:CollectGrantedPassiveNodesFromItems, which reads two
+	-- flags of the allocated passives: whether Ring 3 and Prospero's Coins count).
+	local function itemGrants()
+		local spec, env = build.spec, build.calcsTab.mainEnv
+		local weaponSet = env and env.weaponSet
+		local passives = { Flag = function(_, cfg, name)
+			for _, node in pairs(spec.allocNodes) do
+				if not gameCompat.isGrantedPassive(node) and (modeOf(node) == 0 or modeOf(node) == weaponSet)
+					and node.modList and node.modList.Flag and node.modList:Flag(cfg, name) then return true end
+			end
+			return false
+		end }
+		return spec:CollectGrantedPassiveNodesFromItems(build.itemsTab, nil, build.configTab.input.ignoreJewelLimits, { }, passives, weaponSet)
+	end
+
+	-- The granted passives PoB has allocated, by id.
+	local function allocatedGrants()
+		local out = { }
+		for id, node in pairs(build.spec.allocNodes) do
+			if gameCompat.isGrantedPassive(node) then out[id] = node end
+		end
+		return out
+	end
+
+	-- Whether this PoB allocates what items grant (PoB-PoE2 since Voices).
+	local function hasGrants()
+		return type(build.spec.CollectGrantedPassiveNodesFromItems) == "function" and type(build.spec.SetGrantedPassiveNodes) == "function"
+	end
+
+	-- Allocate exactly `grants` as granted passives, as a recalculation does.
+	-- PoB leaves its marks on a granted node that lost its allocation another
+	-- way (a tree restore), which would make it free to allocate by hand: they
+	-- go too.
+	local function setGrants(grants)
+		if not hasGrants() then return end
+		local spec, stale = build.spec, false
+		for id, node in pairs(spec.nodes) do
+			if not node.alloc and not grants[id] and gameCompat.isGrantedPassive(node) then
+				node.isGrantedPassive, node.isFreeAllocate = nil, nil
+				stale = true
+			end
+		end
+		if not spec:SetGrantedPassiveNodes(grants) and stale then spec:BuildAllDependsAndPaths() end
+	end
+
+	-- What the recalculation after a step's calls does to the granted passives.
+	-- `calls`: how many calls the step takes. With several, PoB recalculates in
+	-- between, so a grant that others are linked to could give them another way
+	-- than the step had: refused. (PoB's own granted sockets have no links.)
+	local function settleGrants(calls)
+		if not hasGrants() then return end
+		local before = allocatedGrants()
+		setGrants(itemGrants())
+		if calls < 2 then return end
+		local now = allocatedGrants()
+		local function check(list, other)
+			for id, node in pairs(list) do
+				if not other[id] and #(node.linked or { }) > 0 then
+					userError("Node " .. nodeLabel(node) .. " is granted by an item, and the step changes that along with more than one call takes; make it in steps of their own")
+				end
+			end
+		end
+		check(before, now)
+		check(now, before)
+	end
+
+	-- The nodes a respec must end up with (`ids`): respecCore checked them before
+	-- settleGrants, which takes a granted one along with what grants it.
+	local function checkStillAllocated(ids)
+		local lost = { }
+		for _, id in ipairs(ids) do
+			if not build.spec.allocNodes[id] then lost[#lost + 1] = nodeLabel(build.spec.nodes[id] or { id = id }) end
+		end
+		if #lost > 0 then
+			userError("target: " .. table.concat(lost, ", ") .. " would not stay allocated: it depends on a passive an equipped item grants, and the target removes the socket that item is in. "
+				.. "Add that socket to the target, or leave out what it grants")
+		end
+	end
+
 	local function isUserErr(err) return type(err) == "string" and err:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX end
 
 	-- User errors for a proposal of the wrong shape or for the other game,
@@ -881,10 +965,16 @@ return function(ctx)
 			wasKey[entry.node], wasAllocated[entry.node] = keyOf(entry.node), spec.allocNodes[entry.node] ~= nil
 		end
 		local log = { routes = { }, reasons = state.reasons, requested = { }, deallocated = { } }
-		for _, node in ipairs(removeList) do log.requested[node.id] = true end
+		-- A granted passive goes only with what grants it: refunding it by
+		-- itself does nothing, and stays out of the calls.
+		change.deallocate = { }
+		for _, node in ipairs(removeList) do
+			log.requested[node.id] = true
+			if gameCompat.isGrantedPassive(node) then state.grantRefunds[node.id] = true else table.insert(change.deallocate, node.id) end
+		end
 		local joined = { }
 		watch(spec, log, function()
-			if #removeList > 0 then
+			if #change.deallocate > 0 then
 				ctx.deallocNodesBatch(change.deallocate, false, true)
 				state.changed = true
 				-- Without the nodes an earlier one of the list took along: a call
@@ -943,7 +1033,8 @@ return function(ctx)
 			-- (On the main tree PoB would leave it unallocated without a word.)
 			if node and not node.alloc and node.isOnlyWeaponSet then userError(gameCompat.allocRefusal(build.spec, node, nil)) end
 		end
-		local refused, keep = refusedOnMainTree(), { }
+		-- (Granted passives go only with what grants them: settleGrants.)
+		local refused, keep = refusedOnMainTree(), sortedKeys(allocatedGrants())
 		local log, result
 		for attempt = 0, M.RESPEC_ROUNDS do
 			local refusal, conflict = nil, nil
@@ -974,7 +1065,12 @@ return function(ctx)
 			if refused[id] then listed, separate = false, true end
 		end
 		addCalls(state.calls, { deallocate = result.deallocate, allocate = result.allocate }, result.allocate, true, separate or #result.allocate > M.APPLY_CAP)
-		return log.routes, result.allocate, listed
+		local required = { }
+		for _, id in ipairs(result.target) do required[id] = true end
+		for id, node in pairs(step.keepAscendancy ~= false and build.spec.allocNodes or { }) do
+			if node.ascendancyName and not gameCompat.isGrantedPassive(node) then required[id] = true end
+		end
+		return log.routes, result.allocate, listed, sortedKeys(required)
 	end
 
 	-- ------------------------------------------------------------------
@@ -1079,7 +1175,7 @@ return function(ctx)
 			local was, is = before.nodes[id], now[id]
 			if not is then
 				out.removed[#out.removed + 1] = { id = id, name = was.name, type = was.type, pointCost = was.pointCost, ascendancyName = was.ascendancyName,
-					weaponSet = was.weaponSet, reason = state.reasons[id] or "dependent" }
+					weaponSet = was.weaponSet, reason = state.reasons[id] or state.grantRefunds[id] and "requested" or "dependent" }
 				if was.pointCost == "passive" then points.refunded = points.refunded + 1 end
 				if was.pointCost == "ascendancy" then points.ascendancyRefunded = points.ascendancyRefunded + 1 end
 			else
@@ -1119,6 +1215,11 @@ return function(ctx)
 			caveats[#caveats + 1] = "Step " .. i .. " runs through a keystone or jewel socket next to weapon-set nodes, which the tools refuse to allocate by itself: "
 				.. "applySteps may take another equally short way or be refused"
 		end
+		for _, id in ipairs(sortedKeys(state.grantRefunds)) do
+			if now[id] then
+				caveats[#caveats + 1] = "Node " .. nodeLabel(spec.nodes[id]) .. " stays allocated: an equipped item grants it, so refunding it does nothing and applySteps leaves it out"
+			end
+		end
 		nodeCaveats(caveats, out)
 		out.applySteps = state.calls
 		for i, route in ipairs(state.routes) do out.routes[i] = route end
@@ -1150,11 +1251,17 @@ return function(ctx)
 
 	local function preview(cmd, steps)
 		local before, base, pointsBefore = capture(), pointBase(), pointTotals()
-		local state = { calls = { }, reasons = { }, routes = { }, joined = { }, unlisted = { }, changed = false }
+		local state = { calls = { }, reasons = { }, routes = { }, joined = { }, unlisted = { }, grantRefunds = { }, changed = false }
 		local failed, refusal = nil, nil
 		local ok, err = pcall(ctx.withTreeRollback, function()
 			for i, step in ipairs(steps) do
-				local fine, routes, joined, listed = pcall(step.target ~= nil and respecStep or changeStep, step, state)
+				local fine, routes, joined, listed = pcall(function()
+					local earlier = #state.calls
+					local routes, joined, listed, required = (step.target ~= nil and respecStep or changeStep)(step, state)
+					if state.changed then settleGrants(#state.calls - earlier) end
+					checkStillAllocated(required or { })
+					return routes, joined, listed
+				end)
 				if not fine then
 					if isUserErr(routes) then failed, refusal = i, routes:sub(#USER_ERROR_PREFIX + 1) end
 					-- Refused before the first change: the tree is as it was.
@@ -1180,7 +1287,16 @@ return function(ctx)
 
 	function M.previewTreeProposal(cmd)
 		local steps = withSetCount(function() return 3 end, function() return checkSteps(cmd) end)
-		return withLiveSetCount(function() return preview(cmd, steps) end)
+		return withLiveSetCount(function()
+			-- The caller's tree restore leaves granted passives to a
+			-- recalculation, and skips that when nothing else differs.
+			local grants = allocatedGrants()
+			setGrants(grants)
+			local ok, res = pcall(preview, cmd, steps)
+			setGrants(grants)
+			if not ok then error(res, 0) end
+			return res
+		end)
 	end
 
 	ctx.DISPATCH.treeGraph = { handler = M.treeGraph }

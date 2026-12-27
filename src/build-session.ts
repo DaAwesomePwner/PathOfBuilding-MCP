@@ -2575,11 +2575,12 @@ export class BuildSession {
    * Run `fn` on a temporary passive tree: the tree and the skills are
    * snapshotted once and restored exactly once at the end (`resetTree`
    * restores them mid-way), and the committed state is compared by value
-   * (`probe` with `fingerprint`) before and after; a difference is an
-   * internal error naming reset_build. The skills are part of the scope
-   * because a node that grants a skill (Radiant Crusade) adds or drops a
-   * socket group when it changes: a tree restore alone brings the group back
-   * with default fields and loses a main socket group pointing at it.
+   * (`probe` with `fingerprint`) before and after, also when `fn` fails; a
+   * difference is an internal error naming reset_build. The skills are part
+   * of the scope because a node that grants a skill (Radiant Crusade) adds or
+   * drops a socket group when it changes: a tree restore alone brings the
+   * group back with default fields and loses a main socket group pointing at
+   * it.
    */
   /** Skills last: the tree restore re-adds a granted group, the skills restore gives it its fields back. */
   private async restoreTreeAndSkillsUnlocked(tree: TreeSnapshot, skills: SkillsSnapshot): Promise<void> {
@@ -2594,10 +2595,12 @@ export class BuildSession {
     const skills = await this.snapshotSkillsUnlocked();
     // Skills last: the tree restore re-adds a granted group, the skills restore gives it its fields back.
     const restore = (): Promise<void> => this.restoreTreeAndSkillsUnlocked(tree, skills);
-    const result = await probeThenRestore(() => fn(restore), restore);
-    const diff = fingerprintDiff(before, await committedFingerprint(deps));
-    if (diff !== null) throw new Error(`${tool}: restoring the build afterwards was not exact (${diff}); call reset_build`);
-    return result;
+    // Checked whether `fn` succeeded or not: its own error is only reported as is on an unchanged build.
+    return probeThenRestore(() => fn(restore), async () => {
+      await restore();
+      const diff = fingerprintDiff(before, await committedFingerprint(deps));
+      if (diff !== null) throw new Error(`${tool}: restoring the build afterwards was not exact (${diff}); call reset_build`);
+    });
   }
 
   /**
