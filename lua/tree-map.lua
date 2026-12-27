@@ -24,7 +24,8 @@
 --
 -- Weapon sets (PoE2) are numbers throughout, 0 being the main tree. A passive
 -- can unlock the third one, which PoB only counts at its next recalculation,
--- so the steps count it from the tree as it is (withLiveSetCount).
+-- so the steps count it from the tree as it is (withLiveSetCount). A step for
+-- a set that is not unlocked by then is a user error, once the tree is back.
 return function(ctx)
 	local gameCompat, nodeBatch, userError = ctx.gameCompat, ctx.nodeBatch, ctx.userError
 	local nodeLabel, USER_ERROR_PREFIX = ctx.nodeLabel, ctx.USER_ERROR_PREFIX
@@ -689,8 +690,8 @@ return function(ctx)
 	local function isUserErr(err) return type(err) == "string" and err:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX end
 
 	-- User errors for a proposal of the wrong shape or for the other game,
-	-- before anything changes. What the tree refuses is left to the steps, a
-	-- weapon set that is not unlocked then included.
+	-- before anything changes. What the tree refuses is left to the steps, and
+	-- so is a weapon set that is not unlocked by then (checkWeaponSet).
 	local function checkSteps(cmd)
 		if cmd.label ~= nil and type(cmd.label) ~= "string" then userError("label must be a string") end
 		local steps = optList(cmd.steps, "steps", M.MAX_STEPS)
@@ -849,8 +850,18 @@ return function(ctx)
 		for _, part in ipairs(parts) do calls[#calls + 1] = toolCall(part) end
 	end
 
+	-- The step's weapon set must be unlocked in the tree as it is: a user error
+	-- of the whole command otherwise (state.lockedSet), not a refused step.
+	local function checkWeaponSet(step, state)
+		local ok, err = pcall(gameCompat.treeOptions, { weaponSet = step.weaponSet })
+		if ok then return end
+		state.lockedSet = isUserErr(err)
+		error(err, 0)
+	end
+
 	-- A step's own changes: deallocations, then allocations, as apply_changes makes them.
 	local function changeStep(step, state)
+		checkWeaponSet(step, state)
 		local spec = build.spec
 		local change = {
 			allocate = resolveRefs(step.allocate, canJoin), deallocate = resolveRefs(step.deallocate, isAllocated),
@@ -880,7 +891,7 @@ return function(ctx)
 				-- of its own would refuse them as not allocated.
 				change.deallocate = log.deallocated
 				-- The deallocations may have locked the weapon set the allocations go in.
-				gameCompat.treeOptions({ weaponSet = step.weaponSet })
+				checkWeaponSet(step, state)
 			end
 			if #addList + #masteries > 0 or attributes then
 				local result = ctx.allocNodesBatch(change.allocate, false, masteries, treeOpts, true)
@@ -1157,6 +1168,7 @@ return function(ctx)
 		end, true)
 		-- (A rollback that failed is an internal error, whatever it rolled back.)
 		if not ok and not (refusal and isUserErr(err)) then error(err, 0) end
+		if refusal and state.lockedSet then userError(refusal) end
 		if refusal then
 			local out = emptyReport(cmd.label, pointChange(pointsBefore, pointsBefore))
 			out.valid, out.refusals, out.failedStep = false, { refusal }, failed
