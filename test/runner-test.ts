@@ -1,7 +1,7 @@
 // Exercise the real CLI with a tiny package. Never run this repo's test:all recursively.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './_skip.js'; // temporary config folder
@@ -10,9 +10,9 @@ import './_skip.js'; // temporary config folder
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dir = mkdtempSync(path.join(root, '.runner-test-'));
 
-function run(expected: number, args: string[] = [], strict = false): string {
+function run(expected: number, args: string[] = [], strict = false, cwd = dir): string {
   const result = spawnSync(process.execPath, ['scripts/run-tests.mjs', ...args], {
-    cwd: dir,
+    cwd,
     env: {
       ...process.env,
       POB_MCP_CONFIG_DIR: path.join(dir, 'config'),
@@ -27,6 +27,19 @@ function run(expected: number, args: string[] = [], strict = false): string {
   const output = result.stdout + result.stderr;
   assert.equal(result.status, expected, output);
   return output;
+}
+
+/** The names --list prints. */
+function list(args: string[], cwd = dir): string[] {
+  return run(0, [...args, '--list'], false, cwd).trim().split('\n');
+}
+
+/** The parts of a split into `count`: together exactly `all`, every name once. */
+function shards(count: number, all: string[], cwd = dir): string[][] {
+  const parts = Array.from({ length: count }, (_, i) => list(['--shard', `${i + 1}/${count}`], cwd));
+  assert.ok(parts.every((part) => part.length > 0 && part[0] !== ''), `an empty shard of ${count}: ${JSON.stringify(parts)}`);
+  assert.deepEqual(parts.flat().sort(), [...all].sort(), `shards of ${count} are not the whole suite, each script once`);
+  return parts;
 }
 
 try {
@@ -65,11 +78,49 @@ try {
   assert.match(strict, /summary: 0 passed, 0 skipped, 1 failed,/);
   assert.match(run(2, ['unknown']), /no script "test:unknown"/);
 
+  // --shard runs its own part only, with the exclusive script still last and alone.
+  const names = ['startup', 'pass', 'skip', 'fail'];
+  assert.deepEqual(list([]).sort(), [...names].sort());
+  for (const count of [1, 2, 3, 4]) shards(count, names);
+  const halves = shards(2, names);
+  assert.deepEqual(shards(2, names), halves, 'the split changes between runs');
+  for (const [i, half] of halves.entries()) {
+    const output = run(half.includes('fail') ? 1 : 0, [`--shard=${i + 1}/2`]);
+    assert.match(output, new RegExp(`shard ${i + 1}/2, ${half.length} script`));
+    const ran = [...output.matchAll(/^===== test:([\w-]+) — /gm)].map((m) => m[1]);
+    assert.deepEqual([...ran].sort(), [...half].sort());
+    if (half.includes('startup')) assert.equal(ran.at(-1), 'startup');
+  }
+  assert.deepEqual([...list(['pass', 'skip', '--shard', '1/2']), ...list(['pass', 'skip', '--shard', '2/2'])].sort(), ['pass', 'skip']);
+  for (const bad of ['', '1', '0/2', '3/2', '1/0', '-1/2', '1.5/2', '1/2/3', 'a/b', ' 1/2', '01/2']) {
+    assert.match(run(2, ['--shard', bad]), /--shard must be <i>\/<n>/, `--shard "${bad}"`);
+  }
+  assert.match(run(2, ['--shard']), /--shard must be <i>\/<n>/);
+  assert.match(run(2, ['--shard', '1/5']), /only 4 script\(s\) to split/);
+  assert.match(run(2, ['pass', '--shard', '1/2']), /only 1 script\(s\) to split/);
+
   writeFileSync(path.join(dir, 'test/new-test.ts'), '');
   assert.match(run(2, ['pass']), /register test\/new-test\.ts/);
+  assert.match(run(2, ['--shard', '1/2']), /register test\/new-test\.ts/);
+  // A newly registered script joins a shard without being named anywhere else.
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', scripts: { ...scripts, 'test:new': 'tsx test/new-test.ts' } }));
+  shards(2, [...names, 'new']);
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', scripts }));
   rmSync(path.join(dir, 'test/new-test.ts'));
   rmSync(path.join(dir, 'test/pass-test.ts'));
   assert.match(run(2, ['skip']), /test:pass.*missing file test\/pass-test\.ts/);
+
+  // This repository: every script is in exactly one shard, and CI runs all shards of one split.
+  const registered = Object.keys(JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).scripts)
+    .filter((name) => name.startsWith('test:') && !['test:all', 'test:fast'].includes(name)).map((name) => name.slice('test:'.length));
+  const workflow = readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+  const matrix = /^\s*shard: \[([\d, ]+)\]$/m.exec(workflow)?.[1].split(',').map(Number);
+  assert.ok(matrix, 'ci.yml has no shard matrix');
+  assert.deepEqual(matrix, matrix.map((_, i) => i + 1), 'ci.yml: the shards are not 1 to n');
+  const totals = [...workflow.matchAll(/\$\{\{ matrix\.shard \}\}\/(\d+)/g)].map((m) => Number(m[1]));
+  assert.ok(totals.length > 0 && totals.every((n) => n === matrix.length), `ci.yml runs ${matrix.length} shards of ${totals.join(' / ')}`);
+  assert.match(workflow, /run: npm run test:all -- --shard \$\{\{ matrix\.shard \}\}\/\d+$/m);
+  for (const count of new Set([1, 2, matrix.length, registered.length])) shards(count, registered, root);
   console.log('Runner tests passed.');
 } finally {
   rmSync(dir, { recursive: true, force: true });

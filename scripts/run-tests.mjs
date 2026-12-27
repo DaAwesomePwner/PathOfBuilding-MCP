@@ -5,13 +5,15 @@
 //   node scripts/run-tests.mjs                 every test:* script
 //   node scripts/run-tests.mjs bridge phase4   only test:bridge and test:phase4
 //   node scripts/run-tests.mjs --jobs 1        one at a time (also TEST_JOBS=1)
+//   node scripts/run-tests.mjs --shard 2/5     the second of five parts of the scripts
+//   node scripts/run-tests.mjs --list          print the names (one per line), run nothing
 //
 // A script is picked up automatically when its command is `tsx test/<file>.ts`.
 // Output is buffered per script and printed when that script ends, so logs do
 // not interleave. Exit code is 1 when any script fails.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,17 +55,36 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 // machine to prove an engine swap leaves exactly one.
 const EXCLUSIVE = ['startup'];
 
-// How many of the `--jobs` slots a script takes. test:crash-recovery runs its
-// cases in three lanes, so it keeps three engines busy at once. Running more
-// engines than cores makes engine commands slow enough to hit their timeouts.
-const SLOTS = { 'crash-recovery': 3 };
+// How many of the `--jobs` slots a script takes. test:crash-recovery and
+// test:poe2-tree run their cases in three lanes, so each keeps three engines
+// busy at once. Running more engines than cores makes engine commands slow
+// enough to hit their timeouts. test:stat-weights runs one engine, but limits
+// how long a call may take in real time: with four engines on a 4-vCPU CI
+// runner (two cores) it went over that limit now and then.
+const SLOTS = { 'crash-recovery': 3, 'poe2-tree': 3, 'stat-weights': 3 };
 
-// Longest first, so the slow scripts never end up queued behind each other.
-// Scripts not listed here still run, after these.
-const SLOWEST_FIRST = [
-  'crash-recovery', 'item-restore', 'phase4', 'integrity', 'tree-restore',
-  'skills-restore', 'phase5', 'convert-tree',
-];
+// About how long each script takes in CI, in seconds (4 vCPUs, 4 slots). Only
+// the order of the queue and the split into shards use it, so a wrong or
+// missing number costs time and never a test: scripts not listed count as
+// DEFAULT_SECONDS. Scripts well under that are listed as well, or they would
+// be taken for longer ones.
+const SECONDS = {
+  'build-edit': 250, 'community-samples': 238, probe: 224, 'crash-recovery': 207, 'tree-edit': 205,
+  'poe2-items': 201, trade: 185, 'poe2-community': 152, 'tree-plan': 142, compare: 141,
+  'poe2-skills': 122, 'poe2-upgrades': 114, 'item-restore': 111, 'poe2-tree': 105, 'poe2-presets': 102,
+  'poe2-trade': 95, 'slot-search': 95, 'stat-weights': 87, 'community-gaps': 80, flasks: 80, phase7: 78,
+  'poe2-slot-search': 74, 'new-build': 70, wickerman: 67, 'poe2-core': 54, 'skills-restore': 52,
+  phase5: 49, bridge: 44, 'poe2-choices': 41, 'convert-tree': 34, phase4: 32, startup: 32,
+  'jewel-sockets': 29, phase3: 28, evaluate: 28, safety: 27, phase6: 26, 'tree-restore': 25, server: 25,
+  'poe2-item-data': 23, stats: 21, errors: 18, integrity: 18, 'poe2-routing': 17, session: 15,
+  'config-keys': 14, 'item-data': 14, 'source-clone': 11, paths: 2, runner: 2, 'sample-store': 2,
+  url: 1, 'lua-compat': 1,
+};
+const DEFAULT_SECONDS = 60;
+// An exclusive script leaves the other slots of its machine empty. A constant
+// (the slots of a CI runner), not the real number: every shard has to work out
+// the same split whatever machine it runs on.
+const EXCLUSIVE_SLOTS = 4;
 
 function fail(message) {
   console.error(`run-tests: ${message}`);
@@ -89,13 +110,40 @@ function discover() {
   return tests;
 }
 
+/** Slot-seconds a script takes: what the queue is ordered by and the shards are balanced by. */
+function cost(name) {
+  const seconds = Object.hasOwn(SECONDS, name) ? SECONDS[name] : DEFAULT_SECONDS;
+  const slots = EXCLUSIVE.includes(name) ? EXCLUSIVE_SLOTS : Object.hasOwn(SLOTS, name) ? SLOTS[name] : 1;
+  return seconds * slots;
+}
+
+/**
+ * Splits the names, costliest first, into `count` parts: each name goes to the
+ * part with the least work so far. Depends on nothing but the names, so the
+ * parts of separate machines together hold every name exactly once.
+ */
+function partition(names, count) {
+  const parts = Array.from({ length: count }, () => ({ names: [], cost: 0 }));
+  for (const name of names) {
+    const part = parts.reduce((least, p) => (p.cost < least.cost ? p : least));
+    part.names.push(name);
+    part.cost += cost(name);
+  }
+  return parts.map((p) => p.names);
+}
+
 function parseArgs(argv, tests) {
   let jobs = process.env.TEST_JOBS;
+  let shard;
+  let list = false;
   const wanted = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--jobs' || arg === '-j') jobs = argv[++i] ?? '';
     else if (arg.startsWith('--jobs=')) jobs = arg.slice('--jobs='.length);
+    else if (arg === '--shard') shard = argv[++i] ?? '';
+    else if (arg.startsWith('--shard=')) shard = arg.slice('--shard='.length);
+    else if (arg === '--list') list = true;
     else if (arg.startsWith('-')) fail(`unknown option ${arg}`);
     else wanted.push(arg.replace(/^test:/, ''));
   }
@@ -107,10 +155,19 @@ function parseArgs(argv, tests) {
     jobCount = Number(jobs);
     if (!Number.isInteger(jobCount) || jobCount < 1) fail(`--jobs / TEST_JOBS must be a positive integer, got "${jobs}"`);
   }
-  const names = wanted.length > 0 ? [...new Set(wanted)] : [...tests.keys()];
-  const rank = (n) => { const i = SLOWEST_FIRST.indexOf(n); return i === -1 ? SLOWEST_FIRST.length : i; };
-  names.sort((a, b) => rank(a) - rank(b));
-  return { names, jobCount };
+  let names = wanted.length > 0 ? [...new Set(wanted)] : [...tests.keys()];
+  // Costliest first, so the slow scripts never end up queued behind each other
+  // and one that needs several slots starts while they are free. Equal costs go
+  // by name (not by locale, which could differ between the shards' machines).
+  names.sort((a, b) => cost(b) - cost(a) || (a < b ? -1 : 1));
+  if (shard !== undefined) {
+    const m = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
+    if (!m || Number(m[1]) > Number(m[2])) fail(`--shard must be <i>/<n> with 1 <= i <= n, got "${shard}"`);
+    // A shard without a script would pass without testing anything.
+    if (Number(m[2]) > names.length) fail(`--shard ${shard}: only ${names.length} script(s) to split`);
+    names = partition(names, Number(m[2]))[Number(m[1]) - 1];
+  }
+  return { names, jobCount, shard, list };
 }
 
 function runOne(name, file) {
@@ -163,11 +220,15 @@ function report(result) {
 }
 
 const tests = discover();
-const { names, jobCount } = parseArgs(process.argv.slice(2), tests);
+const { names, jobCount, shard, list } = parseArgs(process.argv.slice(2), tests);
+if (list) {
+  writeSync(1, `${names.join('\n')}\n`); // console.log may lose a pipe's tail on exit
+  process.exit(0);
+}
 const startedAll = Date.now();
 const queue = names.filter((n) => !EXCLUSIVE.includes(n));
 const alone = names.filter((n) => EXCLUSIVE.includes(n));
-console.log(`run-tests: ${names.length} script(s), ${jobCount} slot(s)${alone.length > 0 && queue.length > 0 ? `, then ${alone.map((n) => `test:${n}`).join(', ')} alone` : ''}`);
+console.log(`run-tests: ${shard ? `shard ${shard}, ` : ''}${names.length} script(s), ${jobCount} slot(s)${alone.length > 0 && queue.length > 0 ? `, then ${alone.map((n) => `test:${n}`).join(', ')} alone` : ''}`);
 
 const results = [];
 async function run(name) {
