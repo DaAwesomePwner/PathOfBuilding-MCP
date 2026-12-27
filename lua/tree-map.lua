@@ -13,16 +13,18 @@
 -- recalculation (build.buildFlag stays set) and without any undo, journal or
 -- edit record: the caller runs it between a tree and skills snapshot and
 -- their exact restore (BuildSession.withPlanTreeScopeUnlocked). A step the
--- tree refuses puts the tree back as it was before the first step and is
--- reported (`valid = false`); arguments the game or the command does not take
--- are user errors before anything changes.
+-- tree refuses puts the tree back as it was before the first step, without a
+-- recalculation too, and is reported (`valid = false`); arguments the game or
+-- the command does not take are user errors before anything changes.
 --
 -- PoB's PassiveSpec:AllocNode and DeallocNode are watched while the steps run
 -- (watch), by functions of the same name on the spec itself, always removed:
 -- the route PoB takes to a node, and what a removal takes along, are only
 -- known at that moment.
 --
--- Weapon sets (PoE2) are numbers throughout, 0 being the main tree.
+-- Weapon sets (PoE2) are numbers throughout, 0 being the main tree. A passive
+-- can unlock the third one, which PoB only counts at its next recalculation,
+-- so the steps count it from the tree as it is (withLiveSetCount).
 return function(ctx)
 	local gameCompat, nodeBatch, userError = ctx.gameCompat, ctx.nodeBatch, ctx.userError
 	local nodeLabel, USER_ERROR_PREFIX = ctx.nodeLabel, ctx.USER_ERROR_PREFIX
@@ -113,7 +115,7 @@ return function(ctx)
 			max = 99 + build.maxWeaponSets + extra
 			weaponSets = {
 				set1 = set1, set2 = set2,
-				set3 = set3 and (set3 > 0 or ctx.weaponSetCount() >= 3) and set3 or nil,
+				set3 = set3 and (set3 > 0 or ctx.slotChecks.weaponSetCount() >= 3) and set3 or nil,
 				max = build.maxWeaponSets + weaponSetExtra,
 			}
 		end
@@ -124,16 +126,16 @@ return function(ctx)
 	-- Nodes
 	-- ------------------------------------------------------------------
 
-	-- Whether an unallocated node can be allocated under `opts`
+	-- Whether an unallocated node can be allocated under `view.opts`
 	-- (gameCompat.treeOptions): `reachable` (PoB has a path to it), `pathCost`
 	-- (points that path costs) and `legalRefusal` (why allocating it is refused).
-	local function legality(node, opts, own)
+	local function legality(node, view)
 		if isStart(node) then
 			return false, nil, "Node " .. nodeLabel(node) .. " is a class start and cannot be allocated"
 		end
-		local spec = build.spec
+		local spec, opts = view.spec, view.opts
 		if not node.path then
-			local why = node.ascendancyName and not own[node.ascendancyName] and (". It belongs to " .. node.ascendancyName .. ", which this build does not have")
+			local why = node.ascendancyName and not view.own[node.ascendancyName] and (". It belongs to " .. node.ascendancyName .. ", which this build does not have")
 				or gameCompat.noPathReason(node)
 			return false, nil, "Node " .. nodeLabel(node) .. " cannot be allocated: no path from the allocated tree reaches it" .. why
 		end
@@ -163,11 +165,17 @@ return function(ctx)
 		if withStats or desc.alloc or node.type ~= "Normal" or node.isMultipleChoiceVariant or node.isMultipleChoiceOption or gameCompat.isAttributeNode(node) then
 			if #desc.stats > 0 then row.stats = desc.stats end
 		end
-		if not desc.alloc then row.reachable, row.pathCost, row.legalRefusal = legality(node, view.opts, view.own) end
+		if not desc.alloc then row.reachable, row.pathCost, row.legalRefusal = legality(node, view) end
 		return row
 	end
 
-	local function makeView(opts) return { opts = opts, own = ownAscendancies(), groupOf = groupIds() } end
+	-- `spec`: the build's spec to read paths from. PoB searches them in the
+	-- weapon set of spec.allocMode, which gameCompat sets around each search:
+	-- on this table, never on the build's spec.
+	local function makeView(opts)
+		return { opts = opts, own = ownAscendancies(), groupOf = groupIds(),
+			spec = setmetatable({ allocMode = opts and opts.weaponSet or 0 }, { __index = build.spec }) }
+	end
 
 	-- { [key] = { minId, maxId } } of the links between the nodes in `ids` (a set).
 	local function addEdges(edges, ids)
@@ -384,9 +392,12 @@ return function(ctx)
 		return value
 	end
 
+	-- A node id or a name (or an effect id or its text).
+	local function isRef(ref) return isInt(ref, 0, math.huge) or type(ref) == "string" and ref:match("%S") ~= nil end
+
 	local function checkRefs(list, name)
 		for i, ref in ipairs(list) do
-			if not isInt(ref, 0, math.huge) and not (type(ref) == "string" and ref:match("%S")) then
+			if not isRef(ref) then
 				userError(name .. "[" .. i .. "] must be a node id or a name")
 			end
 		end
@@ -603,9 +614,9 @@ return function(ctx)
 	end
 
 	-- Watch PoB's AllocNode and DeallocNode while `fn` runs. `log.routes` gets
-	-- the routes, `log.reasons` why each node was removed; log.requested (ids):
-	-- the nodes the step names, or nil in a respec, where PoB removes only what
-	-- the plan picked.
+	-- the routes, `log.reasons` why each node was removed, `log.deallocated` the
+	-- nodes DeallocNode was called on; log.requested (ids): the nodes the step
+	-- names, or nil in a respec, where PoB removes only what the plan picked.
 	local function watch(spec, log, fn)
 		local alloc, dealloc = spec.AllocNode, spec.DeallocNode
 		local savedAlloc, savedDealloc = rawget(spec, "AllocNode"), rawget(spec, "DeallocNode")
@@ -614,6 +625,7 @@ return function(ctx)
 			return alloc(self, node, altPath, ...)
 		end
 		spec.DeallocNode = function(self, node, ...)
+			table.insert(log.deallocated, node.id)
 			local before, depends = { }, { }
 			for id, other in pairs(self.allocNodes) do before[id] = modeOf(other) end
 			for _, other in ipairs(node.depends or { }) do depends[other.id] = true end
@@ -636,10 +648,49 @@ return function(ctx)
 	-- previewTreeProposal: the steps
 	-- ------------------------------------------------------------------
 
+	-- Run `fn` with the bridge's weapon set count (slotChecks.weaponSetCount)
+	-- replaced by `count`.
+	local function withSetCount(count, fn)
+		local saved = ctx.slotChecks.weaponSetCount
+		ctx.slotChecks.weaponSetCount = count
+		local ok, res = pcall(fn)
+		ctx.slotChecks.weaponSetCount = saved
+		if not ok then error(res, 0) end
+		return res
+	end
+
+	local THIRD_SET = "AdditionalWeaponSet"
+	local function unlocksSet(node) return node.modList ~= nil and node.modList.Flag ~= nil and node.modList:Flag(nil, THIRD_SET) and true or false end
+
+	-- Run `fn` with the weapon sets counted from the tree as it is: PoB's
+	-- ItemsTab:GetWeaponSetCount gives a third one while it is selected or its
+	-- last calculation has the flag, which passives carry. What gives it
+	-- without an allocated passive stays.
+	local function withLiveSetCount(fn)
+		local fixed = ctx.slotChecks.weaponSetCount()
+		if fixed > 2 then
+			local tab, env = build.itemsTab, build.calcsTab and build.calcsTab.mainEnv
+			local other = tab.activeItemSet and tab.activeItemSet.weaponSet == 3
+			for _, entry in ipairs(env and env.modDB and env.modDB:Tabulate("FLAG", nil, THIRD_SET) or { }) do
+				local node = build.spec.allocNodes[tonumber(tostring(entry.mod.source):match("^Tree:(%d+)")) or false]
+				other = other or not (node and unlocksSet(node))
+			end
+			if not other then fixed = 2 end
+		end
+		return withSetCount(function()
+			if fixed > 2 then return fixed end
+			for _, node in pairs(build.spec.allocNodes) do
+				if unlocksSet(node) then return 3 end
+			end
+			return fixed
+		end, fn)
+	end
+
 	local function isUserErr(err) return type(err) == "string" and err:sub(1, #USER_ERROR_PREFIX) == USER_ERROR_PREFIX end
 
 	-- User errors for a proposal of the wrong shape or for the other game,
-	-- before anything changes. What the tree refuses is left to the steps.
+	-- before anything changes. What the tree refuses is left to the steps, a
+	-- weapon set that is not unlocked then included.
 	local function checkSteps(cmd)
 		if cmd.label ~= nil and type(cmd.label) ~= "string" then userError("label must be a string") end
 		local steps = optList(cmd.steps, "steps", M.MAX_STEPS)
@@ -651,7 +702,7 @@ return function(ctx)
 			checkRefs(optList(step.allocate, label .. ".allocate", ctx.MAX_NODE_LIST), label .. ".allocate")
 			checkRefs(optList(step.deallocate, label .. ".deallocate", ctx.MAX_NODE_LIST), label .. ".deallocate")
 			for j, entry in ipairs(optList(step.attributes, label .. ".attributes", ctx.MAX_NODE_LIST)) do
-				if type(entry) ~= "table" or type(entry.attribute) ~= "string" and type(entry.attribute) ~= "number" then
+				if type(entry) ~= "table" or not isRef(entry.attribute) then
 					userError(label .. ".attributes[" .. j .. "] must be { node, attribute }")
 				end
 				checkRefs({ entry.node ~= nil and entry.node or false }, label .. ".attributes[" .. j .. "].node")
@@ -659,7 +710,9 @@ return function(ctx)
 			local masteries = optList(step.masteries, label .. ".masteries", nodeBatch.MAX_MASTERIES)
 			if #masteries > 0 then gameCompat.refusePoE1Only("Masteries are PoE1 only: the Path of Exile 2 passive tree has no masteries") end
 			for j, entry in ipairs(masteries) do
-				if type(entry) ~= "table" or entry.node == nil or entry.effect == nil then userError(label .. ".masteries[" .. j .. "] must be { node, effect }") end
+				if type(entry) ~= "table" or not isRef(entry.node) or not isRef(entry.effect) then
+					userError(label .. ".masteries[" .. j .. "] must be { node, effect }: a mastery's node id or name, and an effect id or its text")
+				end
 			end
 			local changes = #(step.allocate or { }) + #(step.deallocate or { }) + #(step.attributes or { }) + #masteries
 			optBool(step.keepAscendancy, label .. ".keepAscendancy")
@@ -816,13 +869,18 @@ return function(ctx)
 		for _, entry in ipairs(attributes or { }) do
 			wasKey[entry.node], wasAllocated[entry.node] = keyOf(entry.node), spec.allocNodes[entry.node] ~= nil
 		end
-		local log = { routes = { }, reasons = state.reasons, requested = { } }
+		local log = { routes = { }, reasons = state.reasons, requested = { }, deallocated = { } }
 		for _, node in ipairs(removeList) do log.requested[node.id] = true end
 		local joined = { }
 		watch(spec, log, function()
 			if #removeList > 0 then
 				ctx.deallocNodesBatch(change.deallocate, false, true)
 				state.changed = true
+				-- Without the nodes an earlier one of the list took along: a call
+				-- of its own would refuse them as not allocated.
+				change.deallocate = log.deallocated
+				-- The deallocations may have locked the weapon set the allocations go in.
+				gameCompat.treeOptions({ weaponSet = step.weaponSet })
 			end
 			if #addList + #masteries > 0 or attributes then
 				local result = ctx.allocNodesBatch(change.allocate, false, masteries, treeOpts, true)
@@ -854,6 +912,17 @@ return function(ctx)
 
 	local RETRY = { }
 
+	-- What nodeBatch.respecCore finds only once the tree has changed: the
+	-- target does not fit what is kept, or its removals cut it off. Plain
+	-- errors there (plan_respec reports them so), refusals of the step here.
+	local RESPEC_CONFLICTS = { "was to be kept but is no longer allocated", "no longer exists after the removals", "no path reaches target node", "could not be allocated" }
+	local function isRespecConflict(err)
+		for _, text in ipairs(type(err) == "string" and RESPEC_CONFLICTS or { }) do
+			if err:find(text, 1, true) then return true end
+		end
+		return false
+	end
+
 	-- The step's tree becomes `target`, as plan_respec plans it: when a path
 	-- takes a removed node back, the step starts over with that node kept.
 	local function respecStep(step, state)
@@ -866,19 +935,24 @@ return function(ctx)
 		local refused, keep = refusedOnMainTree(), { }
 		local log, result
 		for attempt = 0, M.RESPEC_ROUNDS do
-			local refusal = nil
-			log = { routes = { }, reasons = setmetatable({ }, { __index = state.reasons }) }
+			local refusal, conflict = nil, nil
+			log = { routes = { }, reasons = setmetatable({ }, { __index = state.reasons }), deallocated = { } }
 			local ok, err = pcall(ctx.withTreeRollback, function()
 				local fine, why = pcall(watch, build.spec, log, function()
 					result = nodeBatch.respecCore({ target = step.target, keepAscendancy = step.keepAscendancy, keep = keep }, true)
 				end)
 				-- A refusal comes before any change: nothing to roll back.
 				if not fine and isUserErr(why) then refusal = why return end
-				if not fine then error(why, 0) end
+				if not fine then
+					if isRespecConflict(why) then conflict = why end
+					error(why, 0)
+				end
 				if #result.readded > 0 and attempt < M.RESPEC_ROUNDS then error(RETRY, 0) end
-			end)
+			end, true)
 			if refusal then error(refusal, 0) end
 			if ok then break end
+			-- (A failed rollback raises an error of its own.)
+			if conflict and err == conflict then userError("target: " .. conflict) end
 			if err ~= RETRY then error(err, 0) end
 			for _, id in ipairs(result.readded) do keep[#keep + 1] = id end
 		end
@@ -1063,10 +1137,7 @@ return function(ctx)
 		return out
 	end
 
-	function M.previewTreeProposal(cmd)
-		local steps = checkSteps(cmd)
-		-- A refused step's rollback recalculates: no slot is emptied for it.
-		gameCompat.holdSlots(true)
+	local function preview(cmd, steps)
 		local before, base, pointsBefore = capture(), pointBase(), pointTotals()
 		local state = { calls = { }, reasons = { }, routes = { }, joined = { }, unlisted = { }, changed = false }
 		local failed, refusal = nil, nil
@@ -1083,7 +1154,7 @@ return function(ctx)
 				for _, id in ipairs(joined) do table.insert(state.joined, id) end
 				if not listed then table.insert(state.unlisted, i) end
 			end
-		end)
+		end, true)
 		-- (A rollback that failed is an internal error, whatever it rolled back.)
 		if not ok and not (refusal and isUserErr(err)) then error(err, 0) end
 		if refusal then
@@ -1093,6 +1164,11 @@ return function(ctx)
 		end
 		build.buildFlag = true
 		return report(state, before, cmd.label, pointChange(pointsBefore, pointTotals(base)))
+	end
+
+	function M.previewTreeProposal(cmd)
+		local steps = withSetCount(function() return 3 end, function() return checkSteps(cmd) end)
+		return withLiveSetCount(function() return preview(cmd, steps) end)
 	end
 
 	ctx.DISPATCH.treeGraph = { handler = M.treeGraph }
