@@ -195,10 +195,41 @@ export interface ProbeVariantResult {
   userError?: boolean;
 }
 
+/** PoE2: how the committed main skill's DPS counts its projectiles (lua/poe2/calcs.lua projectileDpsInfo). */
+export interface ProjectileDpsInfo {
+  projectileCount: number;
+  /** The DPS grows with the projectile count (projectiles fired one after another); else `note` says what it leaves out. */
+  projectilesCountedInDps: boolean;
+  /** Left out when 1. */
+  dpsMultiplier?: number;
+  quantityMultiplier?: number;
+  note?: string;
+}
+
+/**
+ * The projectile note for a comparison by DPS, or undefined. Given only when
+ * the DPS does not count projectiles and that can matter here: a what-if
+ * changes the count, an item line PoB does not count is about projectiles, or
+ * the skill fires more than one.
+ */
+export function projectileDpsNote(info: ProjectileDpsInfo | undefined, countChanges: boolean, ignoredMods: string[]): string | undefined {
+  if (info?.projectilesCountedInDps !== false) return undefined;
+  return countChanges || info.projectileCount > 1 || ignoredMods.some((line) => /projectile|arrow/i.test(line)) ? info.note : undefined;
+}
+
+/** `notes` as one text; undefined when there is none. */
+export function joinNotes(notes: Array<string | undefined>): string | undefined {
+  const given = notes.filter((n): n is string => n !== undefined);
+  return given.length > 0 ? given.map((n, i) => (i < given.length - 1 && !n.endsWith('.') ? `${n}.` : n)).join(' ') : undefined;
+}
+
 export interface ProbeResponse {
   /** Requested stats of the committed build. */
   base: Stats;
   results: ProbeVariantResult[];
+  /** "<slot>: <line>" for every mod line PoB does not count on the items now equipped in the slots the variants' `items` name. */
+  baselineIgnoredMods?: string[];
+  projectileDps?: ProjectileDpsInfo;
 }
 
 export const MAX_PROBE_VARIANTS = 500;
@@ -457,14 +488,18 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
   const treeSteps = new Map<number, number>();
   const fallbacks: PendingFallback[] = [];
   let base: Stats | undefined;
+  let projectileDps: ProjectileDpsInfo | undefined;
+  const baselineIgnoredMods = new Set<string>();
   for (const chunk of variantChunks(toEngine, variants)) {
-    const res = await deps.send<{ ok: true; base: Stats; results: BridgeProbeResult[] }>({
+    const res = await deps.send<{ ok: true } & Omit<ProbeResponse, 'results'> & { results: BridgeProbeResult[] }>({
       cmd: 'probe',
       classifyOnly: true,
       stats: request.stats,
       variants: chunk.map((i) => variants[i]),
     });
     base ??= res.base;
+    projectileDps ??= res.projectileDps;
+    for (const line of res.baselineIgnoredMods ?? []) baselineIgnoredMods.add(line);
     chunk.forEach((i, j) => {
       const raw = res.results?.[j] ?? {};
       if (raw.error !== undefined) results[i] = { stats: {}, error: raw.error, userError: raw.userError === true };
@@ -478,7 +513,7 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
   if (request.maxFallbacks === undefined) checkFallbackCap(fallbacks.length);
   if (base === undefined) {
     // No variant reached the engine: a variant-less probe only reads the base.
-    base = (await deps.send<{ ok: true; base: Stats }>({ cmd: 'probe', stats: request.stats, variants: [] })).base;
+    ({ base, projectileDps } = await deps.send<{ ok: true } & ProbeResponse>({ cmd: 'probe', stats: request.stats, variants: [] }));
   }
 
   for (const chunk of variantChunks(fast, variants, (i) => probeCost(treeSteps.get(i)))) {
@@ -519,5 +554,7 @@ export async function runProbe(deps: ProbeDeps, input: unknown): Promise<ProbeRe
   return {
     base,
     results: results.map((r) => r ?? { stats: {}, error: 'variant was not run' }),
+    ...(baselineIgnoredMods.size > 0 ? { baselineIgnoredMods: [...baselineIgnoredMods] } : {}),
+    ...(projectileDps ? { projectileDps } : {}),
   };
 }

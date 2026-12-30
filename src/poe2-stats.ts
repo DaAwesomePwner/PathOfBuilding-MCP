@@ -24,6 +24,8 @@ export const POE2_STAT_CATEGORIES: Record<string, string[]> = {
     'WithBleedDPS', 'WithPoisonDPS', 'WithIgniteDPS',
     'CullingDPS', 'ReservationDPS', 'CorruptingBloodDPS',
     'ManaCost', 'FullDPS',
+    // A count: DPS is multiplied by the two multipliers, not by it.
+    'ProjectileCount', 'DpsMultiplier', 'QuantityMultiplier',
   ],
   defense: [
     'Life', 'EnergyShield', 'Mana', 'Evasion', 'Armour',

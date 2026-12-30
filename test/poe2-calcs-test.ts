@@ -20,10 +20,19 @@
 //   11. convertedFrom names what really added damage: gains come from what a
 //      type has after conversion. PoB's rounding is its own factor.
 //   12. Affinity slots on weapon sets 2 and 3.
-import { readFileSync } from 'node:fs';
+//   13. Projectiles: the count is shown and not multiplied into the DPS
+//      (Lightning Arrow, Spark, Blazing Vortex per stat set), Barrage's
+//      repeats are a DPS multiplier, melee and damage over time have none of
+//      it, and diffCalcs compares it.
+//   14. Projectiles fired one after another without Barrage's repeats, which
+//      PoB counts in the DPS: no skill of PoB-PoE2 0.28 does that, so a
+//      temporary mirror of the install has a custom modifier for it.
+import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { BuildSession, type SkillBreakdown } from '../src/build-session.js';
-import type { CalcsDamageEntry, SkillCalcs } from '../src/compare-calcs.js';
+import { diffCalcs, type CalcsDamageEntry, type SkillCalcs } from '../src/compare-calcs.js';
 import { LuaBridge } from '../src/lua-bridge.js';
 import { setupTestEnv } from './_skip.js';
 
@@ -97,6 +106,202 @@ async function testAffinitySlots({ session, read }: Live): Promise<void> {
     assert(calcs.affinities?.length === 4 && calcs.affinities.every((a) => a.count === 1 && isDeepStrictEqual(a.slots, [slot])), `weapon set ${set}: ${JSON.stringify(calcs.affinities)}`);
   }
   log(`PASS (${numeric ? 3 : 2} weapon sets)`);
+}
+
+const DPS = ['AverageDamage', 'TotalDPS', 'CombinedDPS'] as const;
+/** The projectile fields of a breakdown: its stats and its hit channel. */
+function projectiles(b: SkillBreakdown & { calcs: SkillCalcs }) {
+  const { projectileCount: count, projectilesCountedInDps: counted, dpsMultiplier, quantityMultiplier, note } = b.calcs.damage?.hit ?? {};
+  return { stat: b.stats?.ProjectileCount, count, counted, dpsMultiplier, quantityMultiplier, note, dps: DPS.map((key) => b.stats?.[key]) };
+}
+const PER_PROJECTILE = /^DPS is per projectile, not multiplied by the projectile count .*does not assume that extra projectiles, overlaps, or copied or secondary projectile effects hit one target$/;
+
+async function testProjectiles({ session, read }: Live, bridge: LuaBridge): Promise<void> {
+  log('Test 13: projectiles and DPS multipliers');
+  await session.loadBuild(fixtureXml);
+  const mods = (text: string): Promise<unknown> => session.setConfigWithUndo({ customMods: text });
+  /** `skill` with one and two more arrows (or projectiles): the count grows, the damage does not. */
+  const grows = async (label: string, one: string, two: string): Promise<void> => {
+    await mods('');
+    const plain = projectiles(await read());
+    assert(plain.count! >= 1 && plain.stat === plain.count && plain.counted === false && PER_PROJECTILE.test(plain.note ?? '') && plain.dpsMultiplier === undefined &&
+      plain.quantityMultiplier === undefined, `${label}: ${JSON.stringify(plain)}`);
+    for (const [text, more] of [[one, 1], [two, 2]] as const) {
+      await mods(text);
+      same(projectiles(await read()), { ...plain, stat: plain.count! + more, count: plain.count! + more }, `${label} with "${text}"`);
+    }
+    await mods('');
+  };
+  const ARROWS = ['Bow Attacks fire an additional Arrow', 'Bow Attacks fire 2 additional Arrows'] as const;
+  for (const [set, label] of [[1, 'Projectile'], [2, 'Beam']] as const) {
+    await session.setMainSkill(MAIN, 1, set);
+    assert((await read()).calcs.note === undefined, `Lightning Arrow ${label}: a top-level note`);
+    await grows(`Lightning Arrow ${label}`, ...ARROWS);
+  }
+  const make = async (name: string): Promise<number> => {
+    await session.createSocketGroup({ gems: [{ name }], setAsMain: true });
+    return (await session.getSkillBreakdown()).index;
+  };
+  await make('Spark');
+  await grows('Spark', 'Skills fire an additional Projectile', 'Skills fire an additional Projectile\nSpells fire an additional Projectile');
+
+  // Skills whose added projectiles become something else, or that take none.
+  await session.setMainSkill(await make('Ice Shot'), 1, 2);
+  const shards = projectiles(await read());
+  assert(shards.counted === false && /^Modifiers that add projectiles do not apply to this skill or stat set\. DPS is per projectile/.test(shards.note ?? ''), `Ice Shot Shards: ${JSON.stringify(shards)}`);
+
+  await session.setMainSkill(MAIN, 1, 1);
+  await mods(`Modifiers to number of Projectiles instead apply to the number of targets Projectiles Split towards\n${ARROWS[1]}`);
+  const splits = projectiles(await read());
+  assert(splits.count === 1 && splits.counted === false && /^Projectiles added to this skill become splits instead\. DPS is per projectile/.test(splits.note ?? ''), `splits: ${JSON.stringify(splits)}`);
+  await mods('');
+
+  // Barrage: its repeats are in the DPS multiplier, the count is not.
+  await make('Ice Shot');
+  const alone = projectiles(await read());
+  const before = (await read()).calcs;
+  await session.createSocketGroup({ gems: [{ name: 'Barrage' }] });
+  const barrage = projectiles(await read());
+  assert(barrage.counted === false && barrage.count === 1 && barrage.dpsMultiplier! > 1 &&
+    /^DPS includes the DPS multiplier \(dpsMultiplier, with Barrage's repeats\), but is not multiplied by the projectile count \(projectileCount\)/.test(barrage.note ?? ''), `Barrage: ${JSON.stringify(barrage)}`);
+  assert(barrage.dps[0] === alone.dps[0] && Math.abs(Number(barrage.dps[1]) / Number(alone.dps[1]) / barrage.dpsMultiplier! - 1) < 1e-4, `Barrage DPS: ${JSON.stringify([alone, barrage])}`);
+  const repeats = (await read()).calcs;
+  await mods(ARROWS[1]);
+  const arrows = (await read()).calcs;
+  same(projectiles(await read()), { ...barrage, stat: 3, count: 3 }, 'Barrage with 2 more arrows');
+  await mods('');
+
+  // diffCalcs: { a, b } for equal builds, what differs otherwise.
+  same(Object.keys(diffCalcs(repeats, structuredClone(repeats))), ['a', 'b'], 'equal builds');
+  same((diffCalcs(repeats, arrows).damage as { hit: unknown }).hit, { projectileCount: { a: 1, b: 3 }, note: barrage.note }, 'another count');
+  const buffed = (diffCalcs(before, repeats).damage as { hit: Record<string, unknown> }).hit;
+  same([buffed.dpsMultiplier, buffed.note], [{ a: 1, b: barrage.dpsMultiplier }, { a: alone.note, b: barrage.note }], 'a DPS multiplier on one side');
+  // The channel's note does not hide what its left out fields stand for.
+  const always = structuredClone(before);
+  delete always.damage!.hit!.hitChance;
+  same((diffCalcs(before, always).damage as { hit: Record<string, unknown> }).hit.hitChance, { a: before.damage!.hit!.hitChance, b: 100 }, 'hitChance left out');
+
+  // Blazing Vortex: the shot hits, its tornado deals damage over time only. (Loaded again: no Barrage.)
+  await session.loadBuild(fixtureXml);
+  await session.swapItemWithDiff('Weapon 1', ['Rarity: RARE', 'Vortex Bow', 'Recurve Bow', 'Item Level: 70', 'Grants Skill: Level 20 Blazing Vortex'].join('\n'));
+  const vortex = (await session.listSkillGroups()).find((g) => JSON.stringify(g).includes('Blazing Vortex'));
+  assert(vortex, 'no Blazing Vortex group');
+  await session.setMainSkill(vortex.index, 1, 1);
+  assert((await read()).calcs.skill?.statSet?.label === 'Impact', 'Blazing Vortex Impact');
+  await grows('Blazing Vortex Impact', ...ARROWS);
+  await session.setMainSkill(vortex.index, 1, 2);
+  const tornado = await read();
+  assert(tornado.calcs.skill?.statSet?.label === 'Tornado' && tornado.calcs.damage?.hit === undefined && Number(tornado.calcs.damage?.dot?.dps) > 0 &&
+    !JSON.stringify(tornado.calcs).includes('rojectile'), `Blazing Vortex Tornado: ${JSON.stringify(tornado.calcs)}`);
+
+  // No projectile fields without a projectile's hit.
+  await session.setMainSkill(await make('Essence Drain'), 1, 2);
+  const drain = (await read()).calcs;
+  assert(drain.damage?.dot && !JSON.stringify(drain).includes('rojectile'), `Essence Drain, damage over time: ${JSON.stringify(drain)}`);
+  await make('Despair');
+  assert(!JSON.stringify((await read()).calcs).includes('rojectile'), 'Despair');
+  await session.swapItemWithDiff('Weapon 1', ['Rarity: NORMAL', 'Wooden Club'].join('\n'));
+  await make('Earthquake');
+  const slam = await read();
+  assert(slam.calcs.damage?.hit && slam.stats?.ProjectileCount === undefined, `Earthquake: ${JSON.stringify(slam)}`);
+  same(projectiles(slam), { stat: undefined, count: undefined, counted: undefined, dpsMultiplier: undefined, quantityMultiplier: undefined, note: undefined, dps: projectiles(slam).dps }, 'Earthquake');
+
+  // Reading it changes nothing.
+  for (const name of ['Spark', 'Earthquake']) {
+    await make(name);
+    const state = async (): Promise<string> => JSON.stringify([await session.exportXML(), session.undoStackDepth(), await bridge.send({ cmd: 'probe', fingerprint: true })]);
+    const was = await state();
+    const first = await read();
+    same(await read(), first, 'a second read');
+    assert((await state()) === was, 'reading the projectiles changed the build');
+  }
+  log('PASS');
+}
+
+/** Removes a mirror without following its links; false when one could not be removed. */
+function removeMirror(dir: string): boolean {
+  for (const name of readdirSync(dir)) {
+    const entry = path.join(dir, name);
+    const stat = lstatSync(entry);
+    if (stat.isSymbolicLink()) {
+      try {
+        unlinkSync(entry);
+      } catch {
+        try { rmdirSync(entry); } catch { return false; }
+      }
+    } else if (stat.isDirectory()) {
+      if (!removeMirror(entry)) return false;
+    } else {
+      unlinkSync(entry);
+    }
+  }
+  rmdirSync(dir);
+  return true;
+}
+
+async function testSequential(): Promise<void> {
+  log('Test 14: projectiles Path of Building counts in the DPS');
+  const mirror = mkdtempSync(path.join(os.tmpdir(), 'pob-mcp-sequential-'));
+  // `Modules` is copied, other folders are linked: nothing is written into the install.
+  const build = (from: string, to: string): void => {
+    mkdirSync(to, { recursive: true });
+    for (const entry of readdirSync(from, { withFileTypes: true })) {
+      const [src, dst] = [path.join(from, entry.name), path.join(to, entry.name)];
+      const lower = entry.name.toLowerCase();
+      if (entry.isFile()) copyFileSync(src, dst);
+      else if (lower === 'modules') cpSync(src, dst, { recursive: true, dereference: true });
+      else if (lower === 'src') build(src, dst);
+      else symlinkSync(src, dst, 'junction');
+    }
+  };
+  const child = (dir: string, want: string): string | undefined => {
+    const hit = readdirSync(dir).find((n) => n.toLowerCase() === want);
+    return hit ? path.join(dir, hit) : undefined;
+  };
+  try {
+    build(env.paths.pobPath, mirror);
+    const srcDir = child(mirror, 'src');
+    const modulesDir = (srcDir && child(srcDir, 'modules')) ?? child(mirror, 'modules');
+    assert(modulesDir, `no Modules directory in mirror ${mirror}`);
+    const parser = child(modulesDir, 'modparser.lua');
+    assert(parser, `no ModParser.lua in ${modulesDir}`);
+    const rel = path.relative(realpathSync(mirror), realpathSync(path.dirname(parser)));
+    assert(!rel.startsWith('..') && !path.isAbsolute(rel), `parser parent escapes mirror: ${parser}`);
+    const anchor = '["bow attacks fire an additional arrow"] = {';
+    const source = readFileSync(parser, 'utf8');
+    assert(source.includes(anchor), `the installed ModParser no longer has ${anchor}`);
+    unlinkSync(parser);
+    writeFileSync(parser, source.replace(anchor, `["fire projectiles one after another"] = { flag("SequentialProjectiles") },\n\t${anchor}`), { flag: 'wx' });
+
+    const bridge = new LuaBridge({ ...env.paths, pobPath: mirror }, 60_000, { game: 'poe2' });
+    try {
+      const session = new BuildSession(bridge);
+      const read = async () => projectiles((await session.getSkillBreakdown()) as SkillBreakdown & { calcs: SkillCalcs });
+      const SEQUENTIAL = 'Fire Projectiles one after another';
+      await session.loadBuild(fixtureXml);
+      // PoB's own numbers: the count goes in its DPS multiplier (as a percentage in 0.28) and the attack time.
+      await session.setConfigWithUndo({ customMods: `${SEQUENTIAL}\nBow Attacks fire 2 additional Arrows` });
+      const counted = await read();
+      assert(counted.count === 3 && counted.counted === true && counted.dpsMultiplier! > 1 && counted.note === undefined, `sequential: ${JSON.stringify(counted)}`);
+      const ring = (name: string) => ['Rarity: RARE', name, 'Ruby Ring', '+40 to maximum Life'].join('\n');
+      const compared = await session.compareItems('Ring 1', [ring('One'), `${ring('Two')}\nBow Attacks fire an additional Arrow`]);
+      assert(compared.candidates[1].diff.ProjectileCount?.delta === 1 && compared.candidates[1].diff.TotalDPS !== undefined && compared.note === undefined, `compare_items: ${JSON.stringify([compared.note, compared.candidates[1].diff])}`);
+      // Barrage's repeats replace the count.
+      await session.createSocketGroup({ gems: [{ name: 'Barrage' }] });
+      const barrage = await read();
+      assert(barrage.count === 3 && barrage.counted === false && barrage.dpsMultiplier! > 1 && /Barrage's repeats/.test(barrage.note ?? ''), `with Barrage: ${JSON.stringify(barrage)}`);
+    } finally {
+      await bridge.dispose();
+    }
+  } finally {
+    // A cleanup failure never masks the test's own error.
+    try {
+      if (!removeMirror(mirror)) console.error(`left ${mirror} in place: a link could not be removed safely`);
+    } catch (e) {
+      console.error(`left ${mirror} in place: ${(e as Error).message}`);
+    }
+  }
+  log('PASS');
 }
 
 async function main(): Promise<void> {
@@ -279,6 +484,8 @@ async function main(): Promise<void> {
 
     await testGainSources({ session, read });
     await testAffinitySlots({ session, read });
+    await testProjectiles({ session, read }, bridge);
+    await testSequential();
 
     console.log('\nALL POE2 CALCS TESTS PASSED');
   } finally {

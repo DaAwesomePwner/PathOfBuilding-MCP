@@ -83,6 +83,13 @@ export interface SkillCalcs {
       hitChance?: number;
       averageDamage?: number;
       dps?: number;
+      /** PoE2: `dps` = averageDamage x speed x these two; left out when 1. */
+      dpsMultiplier?: number;
+      quantityMultiplier?: number;
+      /** PoE2 projectile skills: the count, whether `dps` grows with it, and what `dps` leaves out (`note`). */
+      projectileCount?: number;
+      projectilesCountedInDps?: boolean;
+      note?: string;
       types: CalcsDamageTypes;
       offHandTypes?: CalcsDamageTypes;
     };
@@ -122,6 +129,7 @@ type Row = Record<string, unknown>;
 /** What a field that is left out stands for, on a row that is there. */
 const DEFAULTS: Record<string, number> = {
   conversionMult: 1, hitMult: 1, rollMult: 1, auraMult: 1, takenMoreMult: 1, penetration: 0, hitChance: 100,
+  dpsMultiplier: 1, quantityMultiplier: 1,
 };
 /** Never a difference: why factors are left out, and rounding. */
 const NOT_COMPARED = ['note', 'roundingMult'];
@@ -131,18 +139,18 @@ function diffRow(a: Row, b: Row, skip: readonly string[] = []): Row | null {
   const out: Row = {};
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
     if (skip.includes(key) || NOT_COMPARED.includes(key)) continue;
-    // An entry without factors (`note`) says nothing about the ones it leaves out.
+    // An entry without factors (`note`) says nothing about the ones it leaves out; a channel's note is about its DPS.
     const value = (row: Row): unknown => {
       if (row[key] !== undefined) return row[key];
       if (key === 'effectiveResist') return row.resist ?? null;
-      return row.note === undefined && key in DEFAULTS ? DEFAULTS[key] : null;
+      return (row.note === undefined || 'types' in row) && key in DEFAULTS ? DEFAULTS[key] : null;
     };
     const [va, vb] = [value(a), value(b)];
     if (JSON.stringify(va) === JSON.stringify(vb)) continue;
     out[key] = { a: va, b: vb };
   }
   if (Object.keys(out).length === 0) return null;
-  const note = a.note ?? b.note;
+  const note = 'types' in a && a.note !== b.note ? { a: a.note ?? null, b: b.note ?? null } : (a.note ?? b.note);
   return note !== undefined ? { ...out, note } : out;
 }
 
