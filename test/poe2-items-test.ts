@@ -26,6 +26,9 @@
 //      probe fingerprint covers charm flags.
 //   5. End to end over MCP with game: 'poe2': tags, swap_item,
 //      list_equipped_items, set_flask_active on a charm, evaluate_changes.
+//   6. A quiver line PoB does not count (`ignoredMods` of the equipped item)
+//      and what the DPS of a projectile skill leaves out: listings,
+//      compare_items and evaluate_changes over MCP; the build is unchanged.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -816,6 +819,86 @@ interface ToolResult {
   isError?: boolean;
 }
 
+/** PoB-PoE2 does not parse the "Bow Attacks have" form; without the prefix it does. */
+const UNPARSED = 'Bow Attacks have +48% Surpassing chance to fire an additional Projectile';
+const quiver = (...mods: string[]): string => ['Rarity: RARE', 'Test Rack', 'Broadhead Quiver', 'Item Level: 80', ...mods].join('\n');
+const PROJECTILE_NOTE = /DPS is per projectile, not multiplied by the projectile count .*not assume that extra projectiles/;
+const EQUIPPED_NOTE = /equipped item has mod lines Path of Building does not count \(`baseline\.ignoredMods`\)/;
+
+async function test6Projectiles(call: (name: string, args?: Record<string, unknown>) => Promise<Record<string, any>>, state: () => Promise<string>): Promise<void> {
+  log('Test 6: uncounted lines of equipped items and projectile DPS');
+  const wanted = JSON.stringify([UNPARSED]);
+  const FAST = quiver('10% increased Attack Speed');
+  const RINGS = [RING, RING.replace('+40', '+50')];
+  // No quiver, one arrow, clean items: neither field nor note.
+  const clean = await call('compare_items', { slot: 'Ring 1', items: RINGS });
+  assert(clean.note === undefined && !('ignoredMods' in clean.baseline) && clean.candidates.every((c: any) => c.stats.ProjectileCount === 1 && c.diff.ProjectileCount === undefined),
+    `a clean ring: ${JSON.stringify([clean.baseline, clean.note])}`);
+  const cleanRow = await call('evaluate_changes', { variants: [{ items: [{ slot: 'Ring 1', itemText: RING }] }] });
+  assert(cleanRow.note === undefined && cleanRow.baselineIgnoredMods === undefined && !('ProjectileCount' in cleanRow.base), `a clean ring evaluated: ${JSON.stringify(cleanRow)}`);
+  const first = await call('get_stats', { categories: ['offense'] });
+  assert(first.offense.ProjectileCount === 1 && first.offense.DpsMultiplier === 1, `get_stats: ${JSON.stringify(first.offense)}`);
+
+  await call('swap_item', { slot: 'Weapon 2', itemText: quiver('+30 to maximum Life', UNPARSED) });
+  const before = await state();
+  const equipped = (await call('list_equipped_items')).items as any[];
+  for (const [label, item] of [
+    ['get_item_in_slot', (await call('get_item_in_slot', { slot: 'Weapon 2' })).item],
+    ['list_equipped_items', equipped.find((i) => i.slot === 'Weapon 2')],
+    ['list_equipped_items full', (await call('list_equipped_items', { detail: 'full' })).items.find((i: any) => i.slot === 'Weapon 2')],
+  ]) assert(JSON.stringify(item.ignoredMods) === wanted, `${label}: ${JSON.stringify(item)}`);
+  assert(equipped.every((i) => i.slot === 'Weapon 2' || !('ignoredMods' in i)) && !('ignoredMods' in (await call('get_item_in_slot', { slot: 'Weapon 1' })).item), 'clean items have no ignoredMods');
+
+  // A clean, faster quiver against it; the parsed form of the line; a whole arrow more.
+  const SURPASSING = quiver('+30 to maximum Life', UNPARSED.replace('Bow Attacks have ', ''));
+  const ARROW = quiver('+30 to maximum Life', 'Bow Attacks fire an additional Arrow');
+  const compared = await call('compare_items', { slot: 'Weapon 2', items: [FAST, SURPASSING, ARROW] });
+  assert(JSON.stringify(compared.baseline.ignoredMods) === wanted && compared.candidates.every((c: any) => c.error === null && c.ignoredMods === undefined) &&
+    EQUIPPED_NOTE.test(compared.note) && PROJECTILE_NOTE.test(compared.note), `compare_items: ${JSON.stringify([compared.baseline, compared.note])}`);
+  const [fast, surpassing, arrow] = compared.candidates;
+  assert(fast.diff.CombinedDPS?.delta > 0 && fast.diff.ProjectileCount === undefined, `the faster quiver: ${JSON.stringify(fast.diff)}`);
+  for (const [c, delta] of [[surpassing, 0.48], [arrow, 1]]) {
+    assert(Math.abs(c.diff.ProjectileCount?.delta - delta) < 1e-9 && c.diff.CombinedDPS === undefined && c.diff.TotalDPS === undefined, `+${delta} projectiles: ${JSON.stringify(c.diff)}`);
+  }
+  // The clean candidate alone: only the baseline has the line.
+  const alone = await call('compare_items', { slot: 'Weapon 2', items: [FAST, FAST] });
+  assert(JSON.stringify(alone.baseline.ignoredMods) === wanted && EQUIPPED_NOTE.test(alone.note) && PROJECTILE_NOTE.test(alone.note), `clean candidates: ${JSON.stringify(alone.note)}`);
+
+  const variants = [{ label: 'fast', items: [{ slot: 'Weapon 2', itemText: FAST }] }, { label: 'arrow', items: [{ slot: 'Weapon 2', itemText: ARROW }] }];
+  const evaluated = await call('evaluate_changes', { variants });
+  assert(JSON.stringify(evaluated.baselineIgnoredMods) === JSON.stringify([`Weapon 2: ${UNPARSED}`]) && /`baselineIgnoredMods`/.test(evaluated.note) && PROJECTILE_NOTE.test(evaluated.note) &&
+    !('ProjectileCount' in evaluated.base) && evaluated.results[0].label === 'fast' && evaluated.results[0].ignoredMods === undefined, `evaluate_changes: ${JSON.stringify(evaluated)}`);
+  const weighted = await call('evaluate_changes', { variants, objective: { weights: { TotalDPS: 1, Life: 0.5 } } });
+  assert(PROJECTILE_NOTE.test(weighted.note), `an objective with DPS: ${JSON.stringify(weighted)}`);
+  // Not ranked by DPS: the lines are still named, the projectile note is not given.
+  for (const by of [{ rankBy: 'Life' }, { objective: { weights: { Life: 1, CombinedDPS: 0 } } }]) {
+    const byLife = await call('evaluate_changes', { variants, ...by });
+    assert(byLife.note === undefined && byLife.baselineIgnoredMods?.length === 1, `ranked by Life: ${JSON.stringify(byLife)}`);
+  }
+  // A slot the variants leave alone is not reported.
+  const elsewhere = await call('evaluate_changes', { variants: [{ items: [{ slot: 'Ring 1', itemText: RING }] }, { items: [{ slot: 'Ring 1', unequip: true }] }] });
+  assert(elsewhere.baselineIgnoredMods === undefined && elsewhere.note === undefined, `another slot: ${JSON.stringify(elsewhere)}`);
+  assert((await state()) === before, 'the what-ifs changed the build');
+
+  // A quiver with one more arrow: the change of the count alone, and more than one arrow, give the note.
+  await call('undo_last_change');
+  await call('swap_item', { slot: 'Weapon 2', itemText: quiver('+30 to maximum Life') });
+  const oneMore = await call('evaluate_changes', { variants: [variants[1]] });
+  assert(oneMore.baselineIgnoredMods === undefined && PROJECTILE_NOTE.test(oneMore.note) && !/baselineIgnoredMods/.test(oneMore.note) && oneMore.results[0].delta.CombinedDPS === 0, `one more arrow: ${JSON.stringify(oneMore)}`);
+  const swapped = await call('swap_item', { slot: 'Weapon 2', itemText: ARROW });
+  assert(swapped.diff.offense?.ProjectileCount?.delta === 1 && swapped.diff.offense.CombinedDPS === undefined, `swap_item: ${JSON.stringify(swapped)}`);
+  const two = await call('compare_items', { slot: 'Ring 1', items: RINGS });
+  assert(two.baseline.ignoredMods === undefined && PROJECTILE_NOTE.test(two.note) && !EQUIPPED_NOTE.test(two.note), `two arrows: ${JSON.stringify(two.note)}`);
+
+  // No projectiles: only the uncounted line is explained.
+  await call('swap_item', { slot: 'Ring 1', itemText: RING.replace('maximum Life', 'maximum Lief') });
+  await call('create_socket_group', { gems: [{ name: 'Despair' }], setAsMain: true });
+  const curse = await call('compare_items', { slot: 'Ring 1', items: RINGS });
+  assert(JSON.stringify(curse.baseline.ignoredMods) === '["+40 to maximum Lief"]' && EQUIPPED_NOTE.test(curse.note) && !/projectile/i.test(curse.note) &&
+    curse.candidates.every((c: any) => !('ProjectileCount' in c.stats)), `without projectiles: ${JSON.stringify(curse)}`);
+  for (let i = 0; i < 4; i++) await call('undo_last_change');
+}
+
 async function test5Mcp(): Promise<void> {
   log('Test 5: end to end over MCP with game: \'poe2\'');
   for (const t of ['list_equipped_items', 'list_valid_slots', 'get_item_in_slot', 'swap_item', 'unequip_item', 'compare_items', 'set_flask_active', 'set_weapon_set']) {
@@ -901,6 +984,14 @@ async function test5Mcp(): Promise<void> {
     assert(undo.game === 'poe2', 'undo over MCP');
     const back = await call('get_item_in_slot', { slot: 'Charm 2' });
     assert(back.empty === false && back.item.baseName === 'Ruby Charm', 'the charm is still equipped after undoing its activation');
+
+    const wholeState = async (): Promise<string> => {
+      const r = (await client.callTool({ name: 'export_build', arguments: { game: 'poe2', format: 'xml' } })) as ToolResult;
+      return JSON.stringify([canonical(r.content?.[0]?.text ?? ''), await call('get_stats')]);
+    };
+    const untouched = await wholeState();
+    await test6Projectiles(call, wholeState);
+    assert((await wholeState()) === untouched, 'test 6 did not put the build back');
   } finally {
     await client.close();
     rmSync(configDir, { recursive: true, force: true });

@@ -41,12 +41,13 @@
 --   gameCompat.calculatedSkills / grantedSkills: the skills a group's selected
 --     active skill is counted in (compare_builds only).
 --   gameCompat.critsRaiseAilment: whether crits raise ailments (diagnose_build).
---   gameCompat.BREAKDOWN_STATS: Spirit in get_skill_breakdown.
+--   gameCompat.BREAKDOWN_STATS: Spirit, the projectile count and the DPS
+--     multipliers in get_skill_breakdown.
 return function(ctx)
 	local gameCompat = ctx.gameCompat
 
 	gameCompat.hasStatSets = true
-	gameCompat.BREAKDOWN_STATS = { "Spirit", "SpiritReserved", "SpiritUnreserved" }
+	gameCompat.BREAKDOWN_STATS = { "Spirit", "SpiritReserved", "SpiritUnreserved", "ProjectileCount", "DpsMultiplier", "QuantityMultiplier" }
 
 	-- PoB-PoE2 bases an ailment on the hit that inflicts it, critical damage
 	-- bonus included, unless a mod says ailments never count as from crits.

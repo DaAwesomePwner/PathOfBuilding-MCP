@@ -20,7 +20,9 @@
 --   flags(skill), selection(env, skill, row), uncappedLevel(output, sum),
 --   rolledHit(hit, type), hitMult(hit), luck(hit, type),
 --   mitigation(hit, type, average), dotBase(output, skillData, type),
---   dotInc(skill, names, inc), auraMult(skill, cfg), affinities(env).
+--   dotInc(skill, names, inc), auraMult(skill, cfg), affinities(env),
+--   hitExtra(env, skill, flags, channel).
+-- gameCompat.projectileDpsInfo is PoE2's too.
 -- `hit` is one damage pass: { env, skill, flags, cfg, output (the pass's, a
 -- hand's for attacks), global (the player's output) }.
 return function(ctx)
@@ -55,6 +57,7 @@ return function(ctx)
 		v = num(v)
 		return v ~= 1 and v or nil
 	end
+	calcs.num, calcs.factor = num, factor
 	local function near(a, b) return math.abs(a - b) <= TOLERANCE * math.abs(b) end
 	local function positive(v) return type(v) == "number" and v > 0 end
 	local function roundInt(v) return math.floor(v + 0.5) end
@@ -148,6 +151,11 @@ return function(ctx)
 	function calcs.selection(_env, _skill, _row) end
 	-- PoE2's Affinities; nil on PoE1.
 	function calcs.affinities(_env) return nil end
+	-- Fields the hit channel adds (PoE2: DPS multipliers and projectiles).
+	function calcs.hitExtra(_env, _skill, _flags, _channel) end
+	-- How the main skill's DPS counts its projectiles (get_skill_breakdown,
+	-- compare_items, evaluate_changes); nil on PoE1 and where it does not apply.
+	function gameCompat.projectileDpsInfo(_env) return nil end
 
 	function calcs.uncappedLevel(_output, sum)
 		return sum("GemLevel") + sum("GemItemLevel") + sum("GemGlobalLevel") + sum("GemSupportLevel")
@@ -369,6 +377,7 @@ return function(ctx)
 		channel.hitChance = (flags.attack or out.HitChance ~= 100) and num(out.HitChance) or nil
 		channel.averageDamage = num(out.AverageDamage)
 		channel.dps = num(out.TotalDPS)
+		calcs.hitExtra(env, skill, flags, channel)
 		return channel
 	end
 
