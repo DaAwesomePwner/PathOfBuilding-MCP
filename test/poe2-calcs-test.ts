@@ -27,7 +27,7 @@
 //   14. Projectiles fired one after another without Barrage's repeats, which
 //      PoB counts in the DPS: no skill of PoB-PoE2 0.28 does that, so a
 //      temporary mirror of the install has a custom modifier for it.
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -247,15 +247,26 @@ async function testSequential(): Promise<void> {
     mkdirSync(to, { recursive: true });
     for (const entry of readdirSync(from, { withFileTypes: true })) {
       const [src, dst] = [path.join(from, entry.name), path.join(to, entry.name)];
+      const lower = entry.name.toLowerCase();
       if (entry.isFile()) copyFileSync(src, dst);
-      else if (entry.name === 'Modules') cpSync(src, dst, { recursive: true, dereference: true });
-      else if (entry.name === 'src') build(src, dst);
+      else if (lower === 'modules') cpSync(src, dst, { recursive: true, dereference: true });
+      else if (lower === 'src') build(src, dst);
       else symlinkSync(src, dst, 'junction');
     }
   };
+  const child = (dir: string, want: string): string | undefined => {
+    const hit = readdirSync(dir).find((n) => n.toLowerCase() === want);
+    return hit ? path.join(dir, hit) : undefined;
+  };
   try {
     build(env.paths.pobPath, mirror);
-    const parser = path.join(mirror, ...(existsSync(path.join(mirror, 'src', 'Modules')) ? ['src'] : []), 'Modules', 'ModParser.lua');
+    const srcDir = child(mirror, 'src');
+    const modulesDir = (srcDir && child(srcDir, 'modules')) ?? child(mirror, 'modules');
+    assert(modulesDir, `no Modules directory in mirror ${mirror}`);
+    const parser = child(modulesDir, 'modparser.lua');
+    assert(parser, `no ModParser.lua in ${modulesDir}`);
+    const rel = path.relative(realpathSync(mirror), realpathSync(path.dirname(parser)));
+    assert(!rel.startsWith('..') && !path.isAbsolute(rel), `parser parent escapes mirror: ${parser}`);
     const anchor = '["bow attacks fire an additional arrow"] = {';
     const source = readFileSync(parser, 'utf8');
     assert(source.includes(anchor), `the installed ModParser no longer has ${anchor}`);

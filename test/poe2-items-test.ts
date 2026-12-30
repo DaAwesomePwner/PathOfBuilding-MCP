@@ -868,6 +868,21 @@ async function test6Projectiles(call: (name: string, args?: Record<string, unkno
   const evaluated = await call('evaluate_changes', { variants });
   assert(JSON.stringify(evaluated.baselineIgnoredMods) === JSON.stringify([`Weapon 2: ${UNPARSED}`]) && /`baselineIgnoredMods`/.test(evaluated.note) && PROJECTILE_NOTE.test(evaluated.note) &&
     !('ProjectileCount' in evaluated.base) && evaluated.results[0].label === 'fast' && evaluated.results[0].ignoredMods === undefined, `evaluate_changes: ${JSON.stringify(evaluated)}`);
+  const parsedControls = await call('evaluate_changes', {
+    variants: [
+      { label: 'surpassing', items: [{ slot: 'Weapon 2', itemText: SURPASSING }] },
+      { label: 'arrow', items: [{ slot: 'Weapon 2', itemText: ARROW }] },
+    ],
+    stats: ['ProjectileCount', 'CombinedDPS'],
+  });
+  assert(JSON.stringify(parsedControls.baselineIgnoredMods) === JSON.stringify([`Weapon 2: ${UNPARSED}`]) &&
+    /`baselineIgnoredMods`/.test(parsedControls.note) && PROJECTILE_NOTE.test(parsedControls.note),
+    `parsed controls note: ${JSON.stringify(parsedControls)}`);
+  for (const [label, delta] of [['surpassing', 0.48], ['arrow', 1]] as const) {
+    const row = parsedControls.results.find((r: any) => r.label === label);
+    assert(row && row.ignoredMods === undefined && Math.abs(row.delta.ProjectileCount - delta) < 1e-9 && row.delta.CombinedDPS === 0,
+      `evaluate_changes ${label}: ${JSON.stringify(row)}`);
+  }
   const weighted = await call('evaluate_changes', { variants, objective: { weights: { TotalDPS: 1, Life: 0.5 } } });
   assert(PROJECTILE_NOTE.test(weighted.note), `an objective with DPS: ${JSON.stringify(weighted)}`);
   // Not ranked by DPS: the lines are still named, the projectile note is not given.
