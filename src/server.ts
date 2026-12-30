@@ -29,7 +29,7 @@ import { registerTreePlanTools } from './tree-plan.js';
 import type { ProbeMasteryChoice } from './probe.js';
 import { createPathPrompt, registerEngineTools } from './engine-tools.js';
 import { attributeArg, attributesArg, attributeSchema, registerPoE2TreeTools, weaponSetArg, weaponSetSchema, type WeaponSet } from './poe2-tree.js';
-import { treeOptionsOf, type AttributeChoice, type AttributeKey } from './probe.js';
+import { joinNotes, treeOptionsOf, type AttributeChoice, type AttributeKey } from './probe.js';
 import { EngineRegistry } from './engine-registry.js';
 import { GAMES, type Game } from './game.js';
 import { routeLoadBuild } from './build-source.js';
@@ -251,7 +251,7 @@ tools.engine<{
         .min(1)
         .max(200)
         .optional()
-        .describe('E.g. ["CombinedDPS","Life"], instead of `categories`. Unknown keys come back as null.'),
+        .describe('E.g. ["CombinedDPS","Life"], instead of `categories`. Unknown keys give null.'),
     },
   },
   async ({ categories, stats: keys }, session, { game }) => {
@@ -270,9 +270,10 @@ tools.engine<{ skillIndex?: number }>(
   'get_skill_breakdown',
   {
     description:
-      'Gems of one socket group, plus its DPS stats when it is the main skill group (for the DPS of another group use evaluate_changes `mainSkill`). ' +
-      '`calcs`: how that DPS comes about: gem level and its cap, factors per damage channel (hit, dot) and type, enemy, curses, buffs, PoE2 Affinities. ' +
-      'PoE2: a `superseded` support does nothing, as a later one of its family replaces it.',
+      'Gems of one socket group, plus its DPS stats when it is the main skill group (for another group\'s DPS use evaluate_changes `mainSkill`). ' +
+      '`calcs`: where that DPS comes from: gem level, factors per channel (hit, dot) and type, enemy, curses, buffs, PoE2 Affinities. ' +
+      'PoE2 `hit`: the DPS covers `projectileCount` only if `projectilesCountedInDps`; see `note`. ' +
+      'PoE2: a `superseded` support does nothing: a later one of its family replaces it.',
     inputSchema: {
       skillIndex: z
         .number()
@@ -317,9 +318,9 @@ tools.engine<{ detail?: 'summary' | 'full'; includeItemText?: boolean }>(
   'list_equipped_items',
   {
     description:
-      'List the equipped items by slot: rarity, base, mods with their values (`range`: what the mod can roll), quality, item level, sockets. ' +
-      'Read each `note`: an item can count for nothing where it is (flask or charm slot off, weapon set not in use, tree socket not allocated). ' +
-      '`effectiveWeaponSet` is the weapon set that counts; set_weapon_set changes it, but on PoE2 the main skill can override it.',
+      'List the equipped items by slot: rarity, base, mods with their values (`range`: possible rolls), quality, item level, sockets. ' +
+      'Read each `note`: an item can count for nothing (flask or charm slot off, weapon set not in use, tree socket not allocated). `ignoredMods`: lines not counted. ' +
+      '`effectiveWeaponSet` is the one that counts; set_weapon_set changes it (PoE2: the main skill can override it).',
     inputSchema: {
       detail: detailSchema.optional().describe('Default "summary"; "full" gives every field and the item text.'),
       includeItemText: z.boolean().optional().describe('Add the item texts as `raw`.'),
@@ -357,6 +358,10 @@ function summarizeStatDiff(result: StatDiffResult, game: Game = 'poe1'): unknown
 }
 
 function summarizeComparison(result: ComparisonResult): unknown {
+  const note = joinNotes([
+    result.activated ? 'The slot is inactive in the build; the candidates were evaluated with it active (the baseline is the build as it is).' : undefined,
+    result.note,
+  ]);
   return {
     baseline: {
       slot: result.baseline.item.slot,
@@ -364,9 +369,10 @@ function summarizeComparison(result: ComparisonResult): unknown {
       hasItem: result.baseline.item.itemText !== null,
       keyStats: keyStats(result.baseline.stats),
       ...(result.flaskSlotActive !== undefined ? { slotActive: result.flaskSlotActive } : {}),
+      ...(result.baseline.ignoredMods ? { ignoredMods: result.baseline.ignoredMods } : {}),
     },
-    ...(result.activated ? { activated: true, note: 'The slot is inactive in the build; the candidates were evaluated with it active (the baseline is the build as it is).' } : {}),
-    ...(result.note !== undefined ? { note: result.note } : {}),
+    ...(result.activated ? { activated: true } : {}),
+    ...(note !== undefined ? { note } : {}),
     candidates: result.candidates.map((c) => ({
       index: c.index,
       error: c.error,
@@ -400,7 +406,7 @@ tools.engine<{ slot: string }>(
   'get_item_in_slot',
   {
     description:
-      'The item in one slot, with its mod lines; `item.raw` is the full text to use in other tools. `empty: true` when there is none.',
+      'The item in one slot, with its mod lines; `item.raw` is the text for other tools, `item.ignoredMods` the lines not counted.',
     inputSchema: {
       slot: z.string().min(1).describe('E.g. "Ring 1", "Body Armour".'),
     },
@@ -422,14 +428,14 @@ tools.engine<{ slot: string; itemText: string }>(
   {
     description:
       'Equip an item and return the stat change. Changes the build; undo_last_change reverts it. To try items first use compare_items. ' +
-      'Get the text from get_item_text or build_item, or from the user. `ignoredMods`: item lines Path of Building does not count. ' +
-      'Pass on `note`: the item may count for nothing where it is (slot off, tree socket not allocated, weapon set not in use).',
+      'Get the text from get_item_text or build_item, or from the user. `ignoredMods`: item lines not counted. ' +
+      'Pass on `note`: the item may count for nothing (slot off, tree socket not allocated, weapon set not in use).',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
       itemText: z
         .string()
         .min(1)
-        .describe('Full item text in Path of Building format: "Rarity:" line (not for Viscera copied from the game), name, base, mods.'),
+        .describe('Full text in Path of Building format: "Rarity:" line (not for Viscera copied from the game), name, base, mods.'),
     },
   },
   async ({ slot, itemText }, session) => {
@@ -460,8 +466,8 @@ tools.engine<{ slot: string; items: string[]; activate?: boolean }>(
   'compare_items',
   {
     description:
-      'Compare 2-5 items you have the text of against the one equipped in a slot. The build is not changed. Keep one with swap_item. To rank all uniques use find_best_for_slot; to combine kinds of changes evaluate_changes. ' +
-      '`ignoredMods`: item lines Path of Building does not count.',
+      'Compare 2-5 item texts with the item equipped in a slot. The build is not changed. Keep one with swap_item. To rank all uniques use find_best_for_slot; to combine changes evaluate_changes. ' +
+      '`ignoredMods`: item lines not counted (`baseline.ignoredMods`: the equipped item\'s). Pass on `note` (PoE2: uncounted projectiles).',
     inputSchema: {
       slot: z.string().min(1).describe('As list_valid_slots names it.'),
       items: z

@@ -13,9 +13,15 @@
 --   - An Affinity's bonuses are mods with a MultiplierThreshold tag on
 --     `AffinityItem<tag>`, the number of equipped items with a modifier of
 --     that tag (CalcSetup counts them; gameCompat.affinityTags reads the same).
+--   - TotalDPS = AverageDamage x hit rate x DpsMultiplier x QuantityMultiplier.
+--     `output.ProjectileCount` is only a count: PoB puts it in DpsMultiplier
+--     for skills that fire their projectiles one after another ("Barrage
+--     Repeats"), unless Barrage's own repeats are there instead. Copies of
+--     projectiles that another skill makes are not modelled.
 --
 -- What it replaces: gameCompat.calcs.flags, selection, uncappedLevel,
--- rolledHit, hitMult, luck, mitigation, dotBase, dotInc, auraMult, affinities.
+-- rolledHit, hitMult, luck, mitigation, dotBase, dotInc, auraMult, affinities,
+-- hitExtra; gameCompat.projectileDpsInfo.
 return function(ctx)
 	local gameCompat = ctx.gameCompat
 	local calcs = gameCompat.calcs
@@ -138,6 +144,78 @@ return function(ctx)
 		end
 		row.effMult = (1 + inc / 100) * more * (1 - row.effectiveResist / 100)
 		return row
+	end
+
+	-- ------------------------------------------------------------------
+	-- Projectiles and DPS multipliers
+	-- ------------------------------------------------------------------
+
+	-- Flags that turn added projectiles into something else.
+	local CONVERSIONS = {
+		{ "AdditionalProjectilesAddSplitsInstead", "splits" },
+		{ "AdditionalProjectilesAddChainsInstead", "chains" },
+		{ "AdditionalProjectilesAddBouncesInstead", "bounces" },
+	}
+
+	-- What the DPS leaves out, without numbers: diffCalcs gives one note for
+	-- two builds.
+	local function projectileNote(mods, cfg, multiplied, barrageRepeats)
+		local text = { }
+		local into = { }
+		for _, conversion in ipairs(CONVERSIONS) do
+			if mods:Flag(cfg, conversion[1]) then into[#into + 1] = conversion[2] end
+		end
+		if #into > 0 then
+			text[1] = "Projectiles added to this skill become " .. table.concat(into, " and ") .. " instead."
+		elseif mods:Flag(cfg, "NoAdditionalProjectiles") then
+			text[1] = "Modifiers that add projectiles do not apply to this skill or stat set."
+		end
+		if multiplied then
+			text[#text + 1] = "DPS includes the DPS multiplier (dpsMultiplier" .. (barrageRepeats > 0 and ", with Barrage's repeats" or "")
+				.. "), but is not multiplied by the projectile count (projectileCount):"
+		else
+			text[#text + 1] = "DPS is per projectile, not multiplied by the projectile count (projectileCount):"
+		end
+		text[#text + 1] = "Path of Building does not assume that extra projectiles, overlaps, or copied or secondary projectile effects hit one target"
+		return table.concat(text, " ")
+	end
+
+	-- From the finished calculation (`env`, default calcsTab.mainEnv); the
+	-- conditions are those of CalcOffence's "Barrage Repeats". nil unless the
+	-- main skill's stat set deals hit damage with projectiles.
+	-- `projectilesCountedInDps`: the DPS grows with the projectile count.
+	function gameCompat.projectileDpsInfo(env)
+		env = env or build.calcsTab and build.calcsTab.mainEnv
+		local skill = env and env.player and env.player.mainSkill
+		local out, mods = env and env.player and env.player.output, skill and skill.skillModList
+		if not (out and mods and skill.activeEffect) then return nil end
+		local function positive(v) return type(v) == "number" and v > 0 end
+		local flags, cfg = calcs.flags(skill), skill.skillCfg
+		if flags.disable or flags.fakeHit or not flags.projectile or not positive(out.ProjectileCount)
+			or not (positive(out.AverageDamage) or positive(out.TotalDPS)) then
+			return nil
+		end
+		local sequential = skill.skillTypes[SkillType.Barrageable] and mods:Flag(nil, "SequentialProjectiles") and not mods:Flag(nil, "OneShotProj")
+			and not mods:Flag(nil, "NoAdditionalProjectiles") and not mods:Flag(nil, "TriggeredBySnipe") and true or false
+		local barrageRepeats = sequential and mods:Sum("BASE", cfg, "BarrageRepeats") or 0
+		local counted = sequential and barrageRepeats <= 0
+		local dpsMultiplier = calcs.factor(out.DpsMultiplier)
+		return {
+			projectileCount = calcs.num(out.ProjectileCount),
+			projectilesCountedInDps = counted,
+			dpsMultiplier = dpsMultiplier,
+			quantityMultiplier = calcs.factor(out.QuantityMultiplier),
+			note = not counted and projectileNote(mods, cfg, dpsMultiplier ~= nil, barrageRepeats) or nil,
+		}
+	end
+
+	function calcs.hitExtra(env, _skill, _flags, channel)
+		local out = env.player.output
+		channel.dpsMultiplier, channel.quantityMultiplier = calcs.factor(out.DpsMultiplier), calcs.factor(out.QuantityMultiplier)
+		local info = gameCompat.projectileDpsInfo(env)
+		if info then
+			channel.projectileCount, channel.projectilesCountedInDps, channel.note = info.projectileCount, info.projectilesCountedInDps, info.note
+		end
 	end
 
 	-- Extra damage while the enemy has Decay counts for the part of the time it has.

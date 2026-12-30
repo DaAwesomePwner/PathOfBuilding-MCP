@@ -494,6 +494,23 @@ return function(ctx)
 		return out
 	end
 
+	-- The same for the items now equipped in the slots the variants' `items`
+	-- name, each slot once: what the base (and so every delta) leaves out.
+	local function baselineIgnoredMods(variants)
+		local parsed, seen, tab = { }, { }, build.itemsTab
+		for _, variant in ipairs(variants) do
+			for _, entry in ipairs(type(variant) == "table" and type(variant.items) == "table" and variant.items or { }) do
+				local name = type(entry) == "table" and entry.slot
+				local slot = type(name) == "string" and not seen[name] and tab.slots[name]
+				if slot then
+					seen[name] = true
+					parsed[#parsed + 1] = { slot = slot, item = tab.items[slot.selItemId or 0] }
+				end
+			end
+		end
+		return ignoredMods(parsed)
+	end
+
 	-- `flasks` [{ slot, active }]: flask slots to turn on or off (PoB's
 	-- activate check box). The slot must hold a flask or tincture once the
 	-- variant's items are in (PoB disables the box on an empty slot). Unless
@@ -1709,12 +1726,15 @@ return function(ctx)
 				if ok then results[i].ignoredMods = ignoredMods(res.items) end
 			end
 			-- The base too, so a call whose variants all need the fallback
-			-- never builds a calculator just to read it.
-			return { base = committedStats(keys), results = results }
+			-- never builds a calculator just to read it. With it, what the
+			-- committed build's numbers leave out (its items' lines PoB does
+			-- not count, PoE2's projectiles).
+			return { base = committedStats(keys), results = results, baselineIgnoredMods = baselineIgnoredMods(variants),
+				projectileDps = ctx.gameCompat.projectileDpsInfo() }
 		end
 		if #variants == 0 then
 			-- Base only: no calculator is built.
-			return { base = committedStats(keys), results = { } }
+			return { base = committedStats(keys), results = { }, projectileDps = ctx.gameCompat.projectileDpsInfo() }
 		end
 		local calcsTab = build.calcsTab
 		local calcFunc, calcBase = calcsTab:GetMiscCalculator()

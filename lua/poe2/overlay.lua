@@ -28,7 +28,7 @@
 --     set 1 loses their set on save. The missing elements are added, from
 --     spec.allocNodes and each node's allocMode exactly as that Save collects
 --     them, for the duration of one save (no PoB file is changed).
---   statKeys: PoE2 outputs (Spirit, deflection).
+--   statKeys: PoE2 outputs (Spirit, deflection, projectile count).
 --   lua/poe2/campaign.lua: quest inputs on load and the live reward list.
 --   lua/poe2/tree.lua: weapon-set passives, attribute node choices, the
 --     setAttributeNodes command (gameCompat.treeOptions and the allocation
@@ -269,6 +269,7 @@ return function(ctx)
 	for _, key in ipairs({
 		"Spirit", "SpiritUnreserved", "DeflectionRating", "DeflectChance",
 		"LifeLeechRateTotal", "EnergyShieldLeechRateTotal", "ManaLeechRateTotal",
+		"ProjectileCount",
 	}) do
 		if not have[key] then table.insert(ctx.statKeys, key) end
 	end

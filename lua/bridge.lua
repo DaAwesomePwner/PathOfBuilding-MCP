@@ -105,7 +105,8 @@ function gameCompat.refreshGemAssignments(_tab) end
 -- Skill warnings Path of Building would show (PoE2: lineage supports over
 -- their limit), a list of strings, or nil.
 function gameCompat.skillWarnings() return nil end
--- Stat keys get_skill_breakdown adds for the main group (PoE2: Spirit).
+-- Stat keys get_skill_breakdown adds for the main group (PoE2: Spirit, the
+-- projectile count and the DPS multipliers).
 gameCompat.BREAKDOWN_STATS = { }
 -- The class and ascendancy of `spec` by internal id (PoB-PoE2's
 -- classInternalId / ascendancyInternalId), or nil (PoE1).
@@ -4372,6 +4373,7 @@ local function listEquippedItems()
 						implicits = gameCompat.describeModLines(item, item.implicitModLines),
 						explicits = gameCompat.describeModLines(item, item.explicitModLines),
 						enchants = gameCompat.describeModLines(item, item.enchantModLines),
+						ignoredMods = slotChecks.ignoredMods(item),
 						raw = item.raw,
 					}
 					slotChecks.weaponRow(slot, row)
@@ -6782,7 +6784,12 @@ local DISPATCH = {
 
 	-- Items
 	getItemInSlot = {
-		handler = function(cmd) return { item = getItemInSlot(cmd.slot) } end,
+		handler = function(cmd)
+			local row = getItemInSlot(cmd.slot)
+			local item = build.itemsTab.items[row.itemId]
+			row.ignoredMods = item and slotChecks.ignoredMods(item)
+			return { item = row }
+		end,
 	},
 	listEquippedItems = {
 		handler = function(_cmd) return slotChecks.weaponSetStatus({ items = listEquippedItems() }) end,
@@ -6903,6 +6910,8 @@ local DISPATCH = {
 		-- With `whatIf`, so is an inactive flask slot unless `activate` (the
 		-- candidates are then evaluated with the slot active); `activate` is
 		-- for flask slots only. `flaskActive`: the flask slot's state now.
+		-- `projectileDps`: how the committed main skill's DPS counts its
+		-- projectiles (gameCompat.projectileDpsInfo; PoE2).
 		handler = function(cmd)
 			local slot = slotChecks.usableSlot(cmd.slot, true)
 			local nodeId = cmd.whatIf and slotChecks.unallocatedSocket(slot)
@@ -6915,18 +6924,19 @@ local DISPATCH = {
 				userError(slotChecks.inactiveFlaskText(cmd.slot, "Pass activate: true to compare the candidates with the slot "
 					.. "active, or turn the slot on first with set_flask_active"))
 			end
-			if isFlask then return { flaskActive = slot.active == true } end
+			local projectileDps = gameCompat.projectileDpsInfo()
+			if isFlask then return { flaskActive = slot.active == true, projectileDps = projectileDps } end
 			-- A PoE2 candidate can itself change the effective weapon set.
 			local weaponSet = cmd.whatIf and slotChecks.inactiveWeaponSet(slot)
 			if weaponSet then
 				if gameCompat.weaponProbeReason and gameCompat.weaponProbeReason(slot) then
-					return { note = slotChecks.weaponNote(slot)
+					return { projectileDps = projectileDps, note = slotChecks.weaponNote(slot)
 						.. ". A candidate can change which weapon set the main skill uses" }
 				end
-				return { note = slotChecks.inactiveWeaponSetText(cmd.slot, weaponSet)
+				return { projectileDps = projectileDps, note = slotChecks.inactiveWeaponSetText(cmd.slot, weaponSet)
 					.. ": the candidates show no difference until the build uses that weapon set" }
 			end
-			return { }
+			return { projectileDps = projectileDps }
 		end,
 	},
 	-- set_flask_active: PoB's "Activate this flask" check box on a flask slot

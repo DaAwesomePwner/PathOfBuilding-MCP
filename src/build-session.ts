@@ -16,6 +16,8 @@ import {
   checkVariant,
   committedFingerprint,
   fingerprintDiff,
+  joinNotes,
+  projectileDpsNote,
   runProbe,
   variantChunks,
   withoutNulls,
@@ -28,6 +30,7 @@ import {
   type ProbeResponse,
   type ProbeVariant,
   type ProbeVariantResult,
+  type ProjectileDpsInfo,
 } from './probe.js';
 import { toNumber } from './stat-values.js';
 import { DEFAULT_MAX_POINTS, findBestNextNodes, findWorstAllocatedNodes, type RankBy, type TreeSearchResult } from './tree-search.js';
@@ -183,6 +186,8 @@ export interface ItemSnapshot {
   slot: string;
   itemText: string | null;
   itemId: number | null;
+  /** Its mod lines Path of Building does not count; left out when it counts them all. */
+  ignoredMods?: string[];
 }
 
 /**
@@ -710,13 +715,13 @@ export class BuildSession {
   private async snapshotSlotUnlocked(slot: string): Promise<ItemSnapshot> {
     const result = await this.bridge.send<{
       ok: true;
-      item: { slot: string; itemId: number; raw?: string | null };
+      item: { slot: string; itemId: number; raw?: string | null; ignoredMods?: string[] };
     }>({ cmd: 'getItemInSlot', slot });
     const item = result.item;
     if (!item || !item.itemId || item.itemId === 0 || !item.raw) {
       return { slot, itemText: null, itemId: null };
     }
-    return { slot, itemText: item.raw, itemId: item.itemId };
+    return { slot, itemText: item.raw, itemId: item.itemId, ...(item.ignoredMods ? { ignoredMods: item.ignoredMods } : {}) };
   }
 
   async restoreSlot(snapshot: ItemSnapshot): Promise<void> {
@@ -1084,7 +1089,7 @@ export class BuildSession {
       toRun.forEach((index, j) => {
         results[index] = probed.results[j];
       });
-      return { base: probed.base, results: results.map((r) => r ?? { stats: {}, error: 'variant was not run' }) };
+      return { ...probed, results: results.map((r) => r ?? { stats: {}, error: 'variant was not run' }) };
     });
   }
 
@@ -1496,7 +1501,7 @@ export class BuildSession {
       // So is an unallocated passive-tree jewel socket (a jewel there counts for nothing),
       // and an inactive flask slot unless `activate` (the candidates are then
       // evaluated with the slot turned on); `activate` is for flask slots only.
-      const check = await this.bridge.send<{ ok: true; flaskActive?: boolean; note?: string }>({
+      const check = await this.bridge.send<{ ok: true; flaskActive?: boolean; note?: string; projectileDps?: ProjectileDpsInfo }>({
         cmd: 'checkSlotUsable',
         slot,
         whatIf: true,
@@ -1539,10 +1544,18 @@ export class BuildSession {
         return bestIdx;
       };
 
+      const { ignoredMods } = baselineItem;
+      const note = joinNotes([
+        check.note,
+        ignoredMods && 'The equipped item has mod lines Path of Building does not count (`baseline.ignoredMods`): the baseline DPS and every diff leave them out',
+        projectileDpsNote(check.projectileDps, results.some((r) => r.diff.ProjectileCount !== undefined), [
+          ...(ignoredMods ?? []), ...results.flatMap((r) => r.ignoredMods ?? []),
+        ]),
+      ]);
       return {
-        baseline: { item: baselineItem, stats: baselineStats },
+        baseline: { item: baselineItem, stats: baselineStats, ...(ignoredMods ? { ignoredMods } : {}) },
         ...(check.flaskActive !== undefined ? { flaskSlotActive: check.flaskActive, activated } : {}),
-        ...(check.note !== undefined ? { note: check.note } : {}),
+        ...(note !== undefined ? { note } : {}),
         candidates: results,
         bestForDPS: bestForKey('CombinedDPS'),
         bestForEHP: bestForKey('TotalEHP'),
@@ -3943,6 +3956,8 @@ export interface EquippedItem {
   implicits: ItemModLine[];
   explicits: ItemModLine[];
   enchants: ItemModLine[];
+  /** Mod lines Path of Building does not count; left out when it counts them all. */
+  ignoredMods?: string[];
   raw?: string;
 }
 
@@ -3975,6 +3990,8 @@ export interface SlotItem {
   implicits?: ItemModLine[];
   explicits?: ItemModLine[];
   enchants?: ItemModLine[];
+  /** Mod lines Path of Building does not count; left out when it counts them all. */
+  ignoredMods?: string[];
 }
 
 export interface StatDiffResult {
@@ -4005,12 +4022,16 @@ export interface ComparisonCandidate {
 }
 
 export interface ComparisonResult {
-  baseline: { item: ItemSnapshot; stats: Stats };
+  /** `ignoredMods`: mod lines of the equipped item Path of Building does not count (every diff leaves them out). */
+  baseline: { item: ItemSnapshot; stats: Stats; ignoredMods?: string[] };
   /** Flask slots: whether the slot is active in the build. */
   flaskSlotActive?: boolean;
   /** Flask slots: the candidates were evaluated with the (inactive) slot turned on (compare_items `activate`). */
   activated?: boolean;
-  /** A weapon slot (or abyssal socket on one) of the weapon set the build does not use: PoB ignores an item there. */
+  /**
+   * What the numbers leave out: a weapon slot (or abyssal socket on one) of the weapon set the build does not use (PoB
+   * ignores an item there), `baseline.ignoredMods`, and on PoE2 the projectiles the DPS does not count (projectileDpsNote).
+   */
   note?: string;
   candidates: ComparisonCandidate[];
   bestForDPS: number | null;

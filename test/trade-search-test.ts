@@ -319,8 +319,15 @@ async function test13WeaponSwap(): Promise<void> {
   const cmp = await ok<{ note?: string; candidates: { error: string | null }[] }>('compare_items', { slot: 'Weapon 1 Swap', items: [wand, wand] });
   assert(/weapon set 2, which the build does not use/.test(cmp.note ?? '') && cmp.candidates.every((c) => c.error === null),
     `compare_items into an unused swap slot: ${JSON.stringify(cmp).slice(0, 300)}`);
-  const inUse = await ok<{ note?: string }>('compare_items', { slot: 'Weapon 1', items: [wand, wand] });
-  assert(inUse.note === undefined, 'no note for the weapon set in use');
+  const inUse = await ok<{ note?: string; baseline?: { ignoredMods?: string[] } }>('compare_items', { slot: 'Weapon 1', items: [wand, wand] });
+  assert(
+    inUse.note === 'The equipped item has mod lines Path of Building does not count (`baseline.ignoredMods`): the baseline DPS and every diff leave them out' &&
+      inUse.baseline?.ignoredMods?.includes('+6 Life gained on Kill'),
+    `Weapon 1 gets only the baseline.ignoredMods note: ${JSON.stringify(inUse.note)}`,
+  );
+  const shield = 'Rarity: RARE\nSwap Shield\nVaal Spirit Shield\nItem Level: 80\n+30 to maximum Life';
+  const cleanInUse = await ok<{ note?: string }>('compare_items', { slot: 'Weapon 2', items: [shield, shield] });
+  assert(cleanInUse.note === undefined, `no note for clean weapon set 1 slot in use: ${JSON.stringify(cleanInUse.note)}`);
   assert((await keyState()) === before, 'refusals and compare_items changed the build');
   log('PASS');
 }

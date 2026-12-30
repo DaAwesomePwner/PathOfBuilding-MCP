@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { BuildSession, NamedProbeVariant } from './build-session.js';
 import type { Stats } from './lua-bridge.js';
 import { attributeArg, attributesArg, weaponSetArg } from './poe2-tree.js';
-import { MAX_FALLBACK_VARIANTS, MAX_PROBE_VARIANTS, type ProbeVariantResult } from './probe.js';
+import { joinNotes, MAX_FALLBACK_VARIANTS, MAX_PROBE_VARIANTS, projectileDpsNote, type ProbeVariantResult } from './probe.js';
 import type { ToolRegistrar } from './tool-registry.js';
 import { UserError } from './validation.js';
 
@@ -27,6 +27,9 @@ export const MAX_VARIANT_GEMS = 20;
 export const MAX_VARIANT_CONFIG_KEYS = 50;
 export const MAX_VARIANT_MASTERIES = 20;
 export const MAX_LABEL = 100;
+
+/** Stats that count a skill's hits: ranked by one, the reply says what it leaves out of a PoE2 projectile skill. */
+const HIT_DPS_STATS = ['CombinedDPS', 'TotalDPS', 'AverageDamage', 'CombinedAvg', 'FullDPS'];
 
 export interface EvaluateChangesVariant extends NamedProbeVariant {
   label?: string;
@@ -98,6 +101,10 @@ export interface EvaluateChangesResult {
   fallbacks: number;
   /** Present with `constraints`: the evaluated variants that break one (dropped from `results` with onlyPassing). */
   violating?: number;
+  /** "<slot>: <line>" for mod lines Path of Building does not count on the items now equipped in the slots the variants' items go in: `base` and every delta leave them out. */
+  baselineIgnoredMods?: string[];
+  /** PoE2, ranked by a DPS stat: what the DPS leaves out of a projectile skill (projectileDpsNote). */
+  note?: string;
   results: EvaluateChangesRow[];
 }
 
@@ -328,7 +335,19 @@ export async function evaluateChanges(session: BuildSession, input: EvaluateChan
   const order = input.order ?? 'desc';
   const keys = requestedStats(input, rankBy);
   const variants: NamedProbeVariant[] = input.variants.map(({ label: _label, ...variant }) => variant);
-  const probed = await session.probeNamed({ stats: keys, variants });
+  const byHitDps = rankBy !== undefined ? HIT_DPS_STATS.includes(rankBy) : HIT_DPS_STATS.some((stat) => input.objective?.weights[stat]);
+  // Read for the note only: not a stat of the reply unless asked for.
+  const readCount = byHitDps && session.game === 'poe2' && !keys.includes('ProjectileCount');
+  const probed = await session.probeNamed({ stats: readCount ? [...keys, 'ProjectileCount'] : keys, variants });
+  const { baselineIgnoredMods } = probed;
+  const countChanges = probed.results.some((r) => r.error === undefined && !!statDelta(probed.base.ProjectileCount, r.stats.ProjectileCount));
+  const projectileNote = byHitDps
+    ? projectileDpsNote(probed.projectileDps, countChanges, [...(baselineIgnoredMods ?? []), ...probed.results.flatMap((r) => r.ignoredMods ?? [])])
+    : undefined;
+  const note = projectileNote && joinNotes([
+    baselineIgnoredMods && 'Equipped items have mod lines Path of Building does not count (`baselineIgnoredMods`): `base` and every `delta` leave them out',
+    projectileNote,
+  ]);
   const constraints = input.constraints ?? [];
   const { scorer, ranked: ok, failed: failedRows, scores, broken } = rankVariants(probed.base, probed.results, {
     rankBy, order, objective: input.objective, constraints,
@@ -347,6 +366,8 @@ export async function evaluateChanges(session: BuildSession, input: EvaluateChan
     failed: failedRows.length,
     fallbacks: probed.results.filter((r) => r.fallback).length,
     ...(constraints.length > 0 ? { violating } : {}),
+    ...(baselineIgnoredMods ? { baselineIgnoredMods } : {}),
+    ...(note !== undefined ? { note } : {}),
     results: [...shown, ...failedRows].map((i) =>
       toRow(i, input.variants[i].label, probed.results[i], probed.base, keys, rankBy, { score: scores.get(i), violates: broken.get(i) ?? [] }),
     ),
@@ -464,10 +485,11 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
     'evaluate_changes',
     {
       description:
-        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix of changes), ranked by a stat or weighted \`objective\`. The build is not changed. Keep one with apply_changes. ` +
+        `Compare up to ${MAX_PROBE_VARIANTS} what-if variants (any mix), ranked by a stat or weighted \`objective\`. The build is not changed. Keep one with apply_changes. ` +
         'For ideas: find_best_for_slot, find_best_next_nodes or find_optimal_links. ' +
-        'Rows: `delta` is the change of each stat, `value` the ranked stat (use it with `mainSkill`: `delta` is against the current main skill). `ignoredMods`: item lines not counted; `emptied`: other slots cleared. ' +
-        `\`fallback\`: a slower full recalculation (\`fallbackReason\`: tree jewels, granted skills, mastery + nodes), at most ${MAX_FALLBACK_VARIANTS} per call.`,
+        'Rows: `delta` is the change of each stat, `value` the ranked stat (use it with `mainSkill`: `delta` is against the current main skill). `ignoredMods`: item lines not counted (`baselineIgnoredMods`: the equipped items\'); `emptied`: other slots cleared. ' +
+        `\`fallback\`: a slower full recalculation (\`fallbackReason\`), at most ${MAX_FALLBACK_VARIANTS} per call. ` +
+        'Pass on `note` (PoE2: uncounted projectiles).',
       inputSchema: {
         variants: z.array(variantSchema).min(1).max(MAX_PROBE_VARIANTS),
         stats: z
@@ -475,7 +497,7 @@ export function registerEvaluateChanges(tools: ToolRegistrar): void {
           .min(1)
           .max(MAX_EVALUATE_STATS)
           .optional()
-          .describe('Stat keys to report (default CombinedDPS, TotalEHP, Life, EnergyShield, Mana, the four resistances, e.g. FireResist); unknown keys give null.'),
+          .describe('Stat keys to report (default CombinedDPS, TotalEHP, Life, EnergyShield, Mana, resistances, e.g. FireResist); unknown keys give null.'),
         rankBy: z.string().min(1).optional().describe('Default CombinedDPS.'),
         order: z.enum(['desc', 'asc']).optional().describe('Default "desc".'),
         objective: z

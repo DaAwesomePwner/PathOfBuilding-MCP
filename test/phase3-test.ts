@@ -222,6 +222,31 @@ async function main(): Promise<void> {
       `anoints: ${JSON.stringify(anoints.results.map((r) => r.ignoredMods))}`);
     log('PASS: typos and a made-up anoint named, real mods not');
 
+    log('Test 3c: ignoredMods of the equipped item');
+    type Named = { ignoredMods?: string[] };
+    const read = async <T>(name: string, args: Record<string, unknown> = {}): Promise<T> => JSON.parse(extractText(await call(client, name, args))) as T;
+    const ring = async (): Promise<Named[]> => [
+      (await read<{ item: Named }>('get_item_in_slot', { slot: 'Ring 1' })).item,
+      (await read<{ items: Array<Named & { slot: string }> }>('list_equipped_items')).items.find((i) => i.slot === 'Ring 1')!,
+    ];
+    type Compared = { note?: string; baseline: Named; candidates: Array<Named & { stats: Record<string, unknown> }> };
+    const versus = (): Promise<Compared> => read<Compared>('compare_items', { slot: 'Ring 1', items: [ALT_RING_RAW, ALT_RING_2] });
+    type Evaluated = { note?: string; baselineIgnoredMods?: string[]; base: Record<string, unknown> };
+    const evaluated = (): Promise<Evaluated> => read<Evaluated>('evaluate_changes', { variants: [{ items: [{ slot: 'Ring 1', itemText: ALT_RING_RAW }] }] });
+    for (const [mods, lines] of [[['+40 to maximum Life', '20% increased Banana Damage'], ['20% increased Banana Damage']], [['+40 to maximum Life'], undefined]] as const) {
+      await call(client, 'swap_item', { slot: 'Ring 1', itemText: typoRing(...mods) });
+      const want = JSON.stringify(lines ?? null);
+      assert((await ring()).every((i) => JSON.stringify(i.ignoredMods ?? null) === want), `equipped: ${JSON.stringify(await ring())}`);
+      const { baseline: equipped, note, candidates } = await versus();
+      assert(JSON.stringify(equipped.ignoredMods ?? null) === want && candidates.every((c) => c.ignoredMods === undefined && !('ProjectileCount' in c.stats)) &&
+        (lines ? /baseline\.ignoredMods/.test(note ?? '') && !/projectile/i.test(note!) : note === undefined), `compare_items: ${JSON.stringify([equipped, note])}`);
+      const row = await evaluated();
+      assert(JSON.stringify(row.baselineIgnoredMods ?? null) === JSON.stringify(lines?.map((l) => `Ring 1: ${l}`) ?? null) && row.note === undefined &&
+        !('ProjectileCount' in row.base), `evaluate_changes: ${JSON.stringify(row)}`);
+      await call(client, 'undo_last_change');
+    }
+    log('PASS: named on the equipped item, left out on a clean one; no projectile stats on PoE1');
+
     log('Test 4: swap_item + undo round-trip');
     const swapResp = JSON.parse(extractText(await call(client, 'swap_item', { slot: 'Ring 1', itemText: ALT_RING_RAW }))) as {
       keyDeltas: { Life: number };
